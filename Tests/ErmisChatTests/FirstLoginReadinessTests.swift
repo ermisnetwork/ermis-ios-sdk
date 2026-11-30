@@ -54,8 +54,10 @@ final class FirstLoginReadinessTests: XCTestCase {
         var syncReply: (() -> Void)?
         var events: [String: [[String: Any]]] = [:]
         var groupInfo: [String: Any]?
+        var acceptedMembership: [String: Any]?
         var onSubmission: (([String: Any]) throws -> Void)?
         var syncPayload: ((E2eSyncRequestBody) -> [String: Any])?
+        var onScopeSync: ((E2eSyncRequestBody) -> Void)?
         var submitted: [String: Any]?
         var holdSubmission = false, holdReceipt = false
         var receiptAcceptedAt: UInt64?
@@ -87,6 +89,9 @@ final class FirstLoginReadinessTests: XCTestCase {
                 catch { completion(.failure(error)) }
             }
             switch endpoint.path {
+            case .updateChannel:
+                if let acceptedMembership { reply(acceptedMembership) }
+                else { completion(.failure(ClientError("No fixture membership response"))) }
             case .channels:
                 guard let query = endpoint.body as? ChannelListQuery,
                       let encoded = try? JSONEncoder.ermis.encode(query),
@@ -115,6 +120,7 @@ final class FirstLoginReadinessTests: XCTestCase {
                 if holdScope == cid.rawValue { lock.lock(); scopeReply = send; lock.unlock() } else { send() }
             case .e2eSync:
                 guard let body = endpoint.body as? E2eSyncRequestBody else { completion(.failure(ClientError("Invalid sync fixture"))); return }
+                onScopeSync?(body)
                 if !syncFailures.isDisjoint(with: body.cursors.keys) { completion(.failure(URLError(.notConnectedToInternet))); return }
                 var scopes: [String: Any] = [:]
                 lock.lock()
@@ -237,9 +243,10 @@ final class FirstLoginReadinessTests: XCTestCase {
         query.shouldLoadAllChannels = true; query.sessionReadinessProjectId = "project"
         return query
     }
-    private func awaitState(_ f: Fixture, _ condition: @escaping () -> Bool) {
+    private func awaitState(_ f: Fixture, file: StaticString = #filePath, line: UInt = #line,
+                            _ condition: @escaping () -> Bool) {
         let done = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 8), .completed)
+        XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 8), .completed, file: file, line: line)
     }
 
     private final class Peer {
@@ -346,7 +353,10 @@ final class FirstLoginReadinessTests: XCTestCase {
         f.repo.eventsController(controller, didReceiveEvent: unbound)
         f.repo.eventsController(controller, didReceiveEvent: event)
         let inbox = E2eeDurableInboxStore(database: f.db)
-        awaitState(f) { (try? inbox.commitPersistenceProof(accountId: self.user, scopeCid: cid, eventId: id)?.mlsStatePersisted) == true }
+        awaitState(f) {
+            (try? inbox.commitPersistenceProof(accountId: self.user, scopeCid: cid, eventId: id)?.mlsStatePersisted) == true
+                && (try? inbox.loadPendingEvents(accountId: self.user, scopeCid: cid).isEmpty) == true
+        }
         XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), peer.group.epoch())
         XCTAssertTrue(f.api.synced.isEmpty)
         XCTAssertNil(try inbox.fetchCursor(accountId: user, scopeCid: cid))
@@ -612,6 +622,167 @@ final class FirstLoginReadinessTests: XCTestCase {
         let active = try peer.message(activeId, at: "2026-11-19T00:00:04Z", text: "fixture-after-activation")
         f.api.setEvents([pre, commit, post, duringReceipt, active], scope: tail); try injectSocket(active, into: f)
         awaitState(f) { self.hasPlaintext(f, id: activeId, text: "fixture-after-activation") }
+    }
+
+    private func persistInvitationAccount(in f: Fixture) throws {
+        let now = Date()
+        let account = CurrentUserPayload(
+            id: user, projectId: "project", name: "Invite recipient", imageURL: nil,
+            phone: nil, email: nil, role: .user, createdAt: now, updatedAt: now,
+            deactivatedAt: nil, lastActiveAt: now, isOnline: false, isInvisible: false,
+            isBanned: false, isBlocked: false, language: nil, isEmailVerified: true,
+            bellBoyId: "", aboutMe: ""
+        )
+        try f.db.writeAndWait { session in
+            try session.saveCurrentUser(payload: account, projectId: "project")
+        }
+    }
+
+    func testAcceptedInvitationFetchesWelcomeBeforeJoiningAndDecryptsExistingHistory() throws {
+        let cid = "team:project:accepted-invitation", peer = try Peer(cid)
+        let base = Date().addingTimeInterval(60), formatter = ISO8601DateFormatter()
+        let times = (0...2).map { formatter.string(from: base.addingTimeInterval(Double($0))) }
+        let id = try ChannelId(cid: cid)
+        var welcome: [String: Any] = [:]
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            welcome = try peer.welcome(client, user: self.user, at: times[1]).0
+        })
+        let first = "00000000-0000-4000-8000-000000000003"
+        let message = try peer.message(first, at: times[2], text: "fixture-before-accept")
+        try persistInvitationAccount(in: f)
+        f.api.acceptedMembership = row(cid)
+        f.api.setEvents([welcome, message], scope: cid)
+        f.repo.loginTime = formatter.date(from: "2026-11-18T00:00:00Z")
+        let invitationDate = formatter.date(from: "2026-11-19T00:00:00Z")
+        f.api.onScopeSync = { body in
+            XCTAssertEqual(body.cursors[cid].flatMap { DateFormatter.Ermis.rfc3339Date(from: $0.createdAt) }, invitationDate)
+        }
+        f.api.holdSyncScope = cid
+        f.repo.reconcileAcceptedMembership(in: id)
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.syncReply != nil }
+        XCTAssertEqual(f.api.externalJoins, 0)
+        XCTAssertFalse(f.client.isGroupLoaded(cid: cid))
+        f.api.lock.lock()
+        let syncReply = f.api.syncReply; f.api.syncReply = nil; f.api.holdSyncScope = nil
+        f.api.lock.unlock()
+        try XCTUnwrap(syncReply)()
+        awaitState(f) { f.repo.readiness(for: id) == .ready }
+        let historyMessage = try XCTUnwrap(message["data"] as? [String: Any])
+        let cipher = try XCTUnwrap((historyMessage["mls_ciphertext"] as? String).flatMap { Data(base64Encoded: $0) })
+        var historyRow = row(cid)
+        historyRow["messages"] = [historyMessage]
+        let history = try payload([historyRow])
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            let cached = try XCTUnwrap(MessageDecryptDTO.load(messageId: first, context: context))
+            XCTAssertEqual(cached.text, "fixture-before-accept")
+            XCTAssertEqual(cached.ciphertextHash, Data(SHA256.hash(data: cipher)))
+            // The scope sync caches plaintext. A regular page materializes its timeline row.
+            _ = try session.saveChannel(payload: history.channels[0], query: nil, cache: nil)
+            let displayed = try XCTUnwrap(session.message(id: first))
+            XCTAssertEqual(try displayed.asModel().text, "fixture-before-accept")
+        }
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        XCTAssertEqual(try inbox.applyCursor(accountId: user, scopeCid: cid)?.eventId, first)
+        XCTAssertEqual(try inbox.loadApplicationEvents(accountId: user, scopeCid: cid, disposition: .decrypted).map(\.eventId), [first])
+        XCTAssertEqual(f.repo.readiness(for: id), .ready)
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), peer.group.epoch())
+        XCTAssertEqual(f.api.externalJoins, 0)
+        XCTAssertEqual(f.api.synced, [Set([cid])], "Welcome delivery covers the normal bootstrap catch-up")
+    }
+
+    func testRealtimeCiphertextSurvivesChannelMetadataProjectionBeforeDecrypt() throws {
+        let cid = "team:project:realtime-projection"
+        let channelId = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let formatter = ISO8601DateFormatter()
+        let base = Date().addingTimeInterval(60)
+        let welcomeTime = formatter.string(from: base)
+        let messageTime = formatter.string(from: base.addingTimeInterval(1))
+        var welcome: [String: Any] = [:]
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            welcome = try peer.welcome(client, user: self.user, at: welcomeTime).0
+        })
+        try persistInvitationAccount(in: f)
+        f.api.acceptedMembership = row(cid)
+        f.api.setEvents([welcome], scope: cid)
+        f.repo.loginTime = formatter.date(from: "2026-11-18T00:00:00Z")
+        f.repo.reconcileAcceptedMembership(in: channelId)
+        awaitState(f) { f.repo.readiness(for: channelId) == .ready }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 1)
+        let syncsBeforeDelivery = f.api.synced
+        XCTAssertEqual(syncsBeforeDelivery, [Set([cid])])
+
+        let uuid = "00000000-0000-4000-8000-000000000006"
+        let envelope = try peer.message(uuid, at: messageTime, text: "fixture-first-realtime")
+        let message = try XCTUnwrap(envelope["data"] as? [String: Any])
+        let ciphertext = try XCTUnwrap((message["mls_ciphertext"] as? String).flatMap { Data(base64Encoded: $0) })
+        var preview = message
+        preview.removeValue(forKey: "mls_ciphertext")
+        preview.removeValue(forKey: "mls_epoch")
+        preview.removeValue(forKey: "group_generation")
+        preview.removeValue(forKey: "content_type")
+        let eventUser = try XCTUnwrap(message["user"])
+        let channel = try XCTUnwrap(row(cid)["channel"])
+        func decode(_ type: String, message: [String: Any]) throws -> Event {
+            let bytes = try JSONSerialization.data(withJSONObject: [
+                "type": type, "cid": cid, "channel": channel, "user": eventUser,
+                "created_at": messageTime, "message": message,
+            ])
+            return try EventDecoder().decode(from: bytes)
+        }
+        // Both events are materialized before the posting queue lets MLS read the committed row.
+        let newMessage = try decode("message.new", message: message)
+        let metadataUpdate = try decode("channel.updated", message: preview)
+        let posted = expectation(description: "Realtime and metadata events committed together")
+        f.center.process([newMessage, metadataUpdate]) { posted.fulfill() }
+        wait(for: [posted], timeout: 5)
+
+        try f.db.writeAndWait { session in
+            let stored = try XCTUnwrap(session.message(id: uuid))
+            XCTAssertEqual(stored.encryptedData, ciphertext)
+            XCTAssertEqual(stored.mlsEpoch, 1)
+        }
+        awaitState(f) { self.hasPlaintext(f, id: uuid, text: "fixture-first-realtime") }
+        try f.db.writeAndWait { session in
+            let stored = try XCTUnwrap(session.message(id: uuid))
+            XCTAssertEqual(stored.decryptedMessage?.ciphertextHash, Data(SHA256.hash(data: ciphertext)))
+            XCTAssertEqual(try stored.asModel().text, "fixture-first-realtime")
+        }
+
+        let nextId = "00000000-0000-4000-8000-000000000007"
+        let next = try peer.message(nextId, at: formatter.string(from: base.addingTimeInterval(2)), text: "fixture-next-realtime")
+        try injectSocket(next, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: nextId, text: "fixture-next-realtime") }
+        XCTAssertEqual(f.api.synced, syncsBeforeDelivery)
+        XCTAssertEqual(f.api.externalJoins, 0)
+    }
+
+    func testFailedInvitationFetchKeepsExternalJoinBlockedUntilCatchupCanRetry() throws {
+        let cid = "team:project:invite-sync-failure", id = try ChannelId(cid: cid)
+        let f = try fixture(rows: [row(cid)], groups: [])
+        try persistInvitationAccount(in: f)
+        f.api.acceptedMembership = row(cid)
+        f.api.holdSyncScope = cid
+        f.api.heldSyncFailure = true
+        f.repo.reconcileAcceptedMembership(in: id)
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.syncReply != nil }
+        f.api.lock.lock()
+        let first = f.api.syncReply; f.api.syncReply = nil
+        f.api.lock.unlock()
+        try XCTUnwrap(first)()
+        awaitState(f) { f.repo.readiness(for: id) == .infrastructureRetryable }
+        XCTAssertEqual(f.api.externalJoins, 0)
+        XCTAssertFalse(f.client.isGroupLoaded(cid: cid))
+        f.repo.ensureE2eeReady(for: id) { _ in }
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.syncReply != nil }
+        XCTAssertEqual(f.api.synced, [Set([cid]), Set([cid])])
+        f.api.lock.lock()
+        let retry = f.api.syncReply; f.api.syncReply = nil
+        f.api.lock.unlock()
+        try XCTUnwrap(retry)()
+        awaitState(f) { f.repo.readiness(for: id) == .infrastructureRetryable }
+        XCTAssertEqual(f.api.externalJoins, 0)
     }
 
     func testFirstBatchAfterFreshJoinIncludesItsCanonicalCommitWithoutPresyncOrOpen() throws {
