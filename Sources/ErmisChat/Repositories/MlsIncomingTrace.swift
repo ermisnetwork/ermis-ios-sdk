@@ -45,6 +45,22 @@ public enum MlsIncomingTrace {
         case captionCheckpointMissing = "caption_checkpoint_missing"
         case captionCheckpointRestored = "caption_checkpoint_restored"
     }
+    enum RealtimeDeferral: String {
+        case scopeUnavailable = "scope_unavailable"
+        case storedMessageMismatch = "stored_message_mismatch"
+        case generationMismatch = "generation_mismatch"
+        case groupEpochUnavailable = "group_epoch_unavailable"
+        case beforeFirstEpoch = "before_first_epoch"
+        case beforeJoinBoundary = "before_join_boundary"
+        case joinReceipt = "join_receipt"
+    }
+
+    static func recordRealtimeDeferral(_ reason: RealtimeDeferral, uuid: String, ciphertext: Data) {
+        guard UUID(uuidString: uuid) != nil else { return }
+        let digest = SHA256.hash(data: ciphertext).map { String(format: "%02x", $0) }.joined()
+        log.info("mls_realtime_receive uuid=\(uuid.lowercased()) cipher_sha256=\(digest) reason=\(reason.rawValue)", subsystems: .mls)
+    }
+
     static func errorClass(_ error: Error?) -> String {
         guard let error else { return "none" }
         switch error {

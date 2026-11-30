@@ -40,6 +40,11 @@ enum MlsTransportTrace {
     }
 
     static func message(_ event: Event, stage: MlsIncomingTrace.Stage) {
+        let posted = (event as? MessageNewEvent)?.message ?? (event as? NotificationMessageNewEvent)?.message
+        if let posted, let encrypted = posted.encryptedData {
+            MlsIncomingTrace.record(stage, uuid: posted.id, ciphertext: encrypted)
+            return
+        }
         let message = (event as? MessageNewEventDTO)?.message ?? (event as? NotificationMessageNewEventDTO)?.message
         guard let message, let encrypted = message.encryptedData else { return }
         MlsIncomingTrace.record(stage, uuid: message.id, ciphertext: Data(encrypted))

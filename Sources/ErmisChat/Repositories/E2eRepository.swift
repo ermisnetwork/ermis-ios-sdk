@@ -139,6 +139,7 @@ final class E2eeBootstrapQueue {
     private var admitted: [String: UUID] = [:]
     private var promoted = Set<UUID>()
     private var deferredSync = Set<String>()
+    private var invitationSyncRequired = Set<String>()
     private var active: Entry?
     private var isRunning = false
     private var prepared: [Entry] = []
@@ -208,7 +209,9 @@ final class E2eeBootstrapQueue {
             next = pending[head]; head += 1; priorityStreak = 0
         } else {
             pending.removeAll(keepingCapacity: true); urgent.removeAll(keepingCapacity: true)
-            head = 0; urgentHead = 0; priorityStreak = 0; active = nil; isRunning = preparedHead < prepared.count
+            head = 0; urgentHead = 0; priorityStreak = 0; active = nil
+            // A point read can consume a prepared entry without advancing preparedHead.
+            isRunning = !preparedIds.isEmpty
             return nil
         }
         active = next; return next.cid
@@ -275,6 +278,21 @@ final class E2eeBootstrapQueue {
         deferredSync.insert(cid.rawValue); return true
     }
 
+    func requireInvitationSync(_ cid: ChannelId) {
+        lock.lock(); defer { lock.unlock() }
+        invitationSyncRequired.insert(cid.rawValue)
+    }
+
+    func needsInvitationSync(_ cid: ChannelId) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return invitationSyncRequired.contains(cid.rawValue)
+    }
+
+    func completeInvitationSync(_ cid: ChannelId) {
+        lock.lock(); defer { lock.unlock() }
+        invitationSyncRequired.remove(cid.rawValue)
+    }
+
     func contains(_ cid: ChannelId) -> Bool {
         lock.lock(); defer { lock.unlock() }; return admitted[cid.rawValue] != nil
     }
@@ -298,6 +316,7 @@ final class E2eeBootstrapQueue {
         lock.lock(); defer { lock.unlock() }
         pending.removeAll(); urgent.removeAll(); head = 0; urgentHead = 0; priorityStreak = 0
         admitted.removeAll(); promoted.removeAll(); deferredSync.removeAll(); active = nil; isRunning = false
+        invitationSyncRequired.removeAll()
         prepared.removeAll(); preparedHead = 0; preparedIds.removeAll(); pointReads.removeAll(); syncing.removeAll()
         preparedPoints.removeAll(); preparedPointHead = 0
         fullSyncRequested = false
@@ -430,10 +449,14 @@ private enum E2eeSyncApplyDisposition {
 
 /// Observable lifecycle state for one channel's effective MLS group.
 public enum E2eeChannelReadiness: String, Equatable, Sendable {
+    /// Posted with the owning client's sessionSyncProgress as the object.
+    public static let changed = Notification.Name("io.ermis.e2ee.channel.readiness")
+
     case restoring
     case syncing
     case joining
     case waitingForRepair = "waiting_for_repair"
+    case manualInterventionRequired = "manual_intervention_required"
     case rebootstrapping
     case recovered
     case historyIncomplete = "history_incomplete"
@@ -540,7 +563,7 @@ class E2eRepository: EventsControllerDelegate {
     private let historyPageLock = NSLock()
     private var historyPageSession = UUID()
     private var channelListPreviews: [String: (ChannelId, MessagePayload)] = [:]
-    private var lastRequestedHistoryPage: (ChannelId, [E2eeArchiveWire])?
+    private var lastRequestedHistoryPage: (ChannelId, [E2eeArchiveWire], Bool)?
     // True = active, false = settled for this session; fingerprints only.
     private var historyPagesInFlight: [String: Bool] = [:]
     let sessionProgress = SessionSyncProgress()
@@ -818,6 +841,7 @@ class E2eRepository: EventsControllerDelegate {
     private var bootstrapStartedAt: [String: TimeInterval] = [:]
     private var lastBootstrapConnectionId: String?
     private var activeBootstrapCid: String?
+    private var foregroundProofs: Set<String> = []
     private var readinessCallbacks: [String: [(E2eeChannelReadiness) -> Void]] = [:]
 
     /// Missing-group bootstraps are serialized because every external commit mutates the same
@@ -828,7 +852,9 @@ class E2eRepository: EventsControllerDelegate {
 
     /// Also used by local accept when realtime delivery is missing or arrives later.
     func reconcileAcceptedMembership(in cid: ChannelId) {
-        membershipRefresh?.refresh(mlsGroupCid(for: cid), recheckIfInFlight: true)
+        let scope = mlsGroupCid(for: cid)
+        bootstrapQueue.requireInvitationSync(scope)
+        membershipRefresh?.refresh(scope, recheckIfInFlight: true)
     }
 
     /// Dedicated private-queue context for E2EE decrypt reads (decrypt cache + pending-message
@@ -933,6 +959,9 @@ class E2eRepository: EventsControllerDelegate {
     }
     
     func eventsController(_ controller: EventsController, didReceiveEvent event: any Event) {
+        if let invitation = event as? E2eeInviteAcceptedSignalEvent, invitation.targetUserId == mlsClient.userId {
+            bootstrapQueue.requireInvitationSync(mlsGroupCid(for: invitation.cid))
+        }
         if membershipRefresh?.handleMemberEvent(event, cachedMlsEnabled: { [weak self] cid in
             guard let self else { return false }
             var enabled = false
@@ -1390,7 +1419,7 @@ class E2eRepository: EventsControllerDelegate {
         // A fresh metadata observation may retry a settled partial head; in-flight
         // admission still coalesces the same envelope.
         for preview in previews {
-            requestHistoryPage(messages: [preview.message], cid: preview.cid, pageOwner: owner, retry: true)
+            requestHistoryPage(messages: [preview.message], cid: preview.cid, pageOwner: owner, retry: true, isPreview: true)
         }
     }
 
@@ -1400,14 +1429,18 @@ class E2eRepository: EventsControllerDelegate {
         let snapshot = Array(channelListPreviews.values)
         historyPageLock.unlock()
         let pending = snapshot.filter { scope == nil || mlsGroupCid(for: $0.0).rawValue == scope }
-        for (cid, message) in pending { requestHistoryPage(messages: [message], cid: cid, pageOwner: owner) }
+        for (cid, message) in pending {
+            requestHistoryPage(messages: [message], cid: cid, pageOwner: owner, isPreview: true)
+        }
     }
 
-    func requestHistoryPage(messages: [MessagePayload], cid: ChannelId, pageOwner: (() throws -> Void)? = nil, retry: Bool = false) {
+    func requestHistoryPage(messages: [MessagePayload], cid: ChannelId, pageOwner: (() throws -> Void)? = nil, retry: Bool = false, isPreview: Bool = false, showHistoryProgress: Bool = false) {
         do { try pageOwner?() } catch { return }
         guard messages.count <= 50 else { return }
         var missing = messages
+        var encrypted = false
         e2eReadContext.performAndWait {
+            encrypted = ChannelDTO.load(cid: cid, context: e2eReadContext)?.isE2eeEnabled == true
             missing = messages.filter { message in
                 guard let bytes = message.encryptedData,
                       let row = MessageDTO.load(id: message.id, context: e2eReadContext),
@@ -1432,24 +1465,67 @@ class E2eRepository: EventsControllerDelegate {
             return .object(raw)
         }
         guard !page.isEmpty else { return }
-        scheduleHistoryPage(cid: cid, page: page, retry: retry, pageOwner: pageOwner)
+        scheduleHistoryPage(cid: cid, page: page, retry: retry, pageOwner: pageOwner, isPreview: isPreview, showHistoryProgress: showHistoryProgress && encrypted)
     }
 
-    func retryRequestedHistoryPage(afterUnlock: Bool = false) {
+    func diagnoseMessageDecryption(_ message: ChatMessage, cid: ChannelId) async -> E2eeMessageInfoReason {
+        guard let recovery = archiveRecovery else { return .unavailable }
+        guard let cipher = message.encryptedData, !cipher.isEmpty,
+              let epoch = message.mlsEpoch, epoch >= 0,
+              let generation = message.mlsGroupGeneration, generation >= 0 else { return .invalidEnvelope }
+        let assertOwner = captureHistorySessionOwner()
+        guard (try? assertOwner()) != nil else { return .unavailable }
+
+        var scope: String?
+        var hasPlaintext = false
+        e2eReadContext.performAndWait {
+            guard let row = MessageDTO.load(id: message.id, context: e2eReadContext),
+                  row.cid == cid.rawValue, row.encryptedData == cipher, row.mlsEpoch == Int64(epoch),
+                  row.mlsGroupGeneration == Int64(generation), row.updatedAt.bridgeDate == message.updatedAt,
+                  row.deletedAt == nil else { return }
+            scope = cid.type == .topic ? ChannelDTO.load(cid: cid, context: e2eReadContext)?.mlsGroupCid : cid.rawValue
+            if let cached = row.decryptedMessage {
+                hasPlaintext = cached.ciphertextHash == Data(SHA256.hash(data: cipher)) && (try? cached.asPayload()) != nil
+            }
+        }
+        guard (try? assertOwner()) != nil else { return .unavailable }
+        guard let scope, !scope.isEmpty else { return .invalidEnvelope }
+        if hasPlaintext { return .recovered }
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var envelope: [String: E2eeArchiveWire] = [
+            "cid": .string(cid.rawValue), "e2ee_group_id": .string(scope), "message_id": .string(message.id),
+            "mls_ciphertext": .bytes(cipher), "mls_epoch": .uint(UInt64(epoch)), "group_generation": .uint(UInt64(generation)),
+            "created_at": .string(formatter.string(from: message.createdAt)),
+            "updated_at": .string(formatter.string(from: message.updatedAt)),
+            "user_id": .string(message.author.id), "user": .object(["id": .string(message.author.id)]),
+            "type": .string(message.type.rawValue)
+        ]
+        if let parent = message.parentMessageId { envelope["parent_id"] = .string(parent) }
+        if let quote = message.quotedMessageId { envelope["quoted_message_id"] = .string(quote) }
+        let reason = await recovery.diagnoseHistoryMessage(cid: scope, message: .object(envelope))
+        return (try? assertOwner()) != nil ? reason : .unavailable
+    }
+
+    func retryRequestedHistoryPage(afterUnlock: Bool = false, for visibleCid: ChannelId? = nil) {
         historyPageLock.lock()
         if afterUnlock { historyPagesInFlight = historyPagesInFlight.filter { $0.value } }
         let requested = lastRequestedHistoryPage; historyPageLock.unlock()
-        if let (cid, page) = requested { scheduleHistoryPage(cid: cid, page: page, retry: true) }
+        if let (cid, page, initial) = requested, visibleCid == nil || visibleCid == cid {
+            scheduleHistoryPage(cid: cid, page: page, retry: true, showHistoryProgress: visibleCid == nil && initial,
+                                rememberPage: visibleCid == nil)
+        }
         if afterUnlock { restoreChannelListPreviews() }
     }
 
-    private func scheduleHistoryPage(cid: ChannelId, page: [E2eeArchiveWire], retry: Bool = false, pageOwner: (() throws -> Void)? = nil) {
+    private func scheduleHistoryPage(cid: ChannelId, page: [E2eeArchiveWire], retry: Bool = false, pageOwner: (() throws -> Void)? = nil, isPreview: Bool = false, showHistoryProgress: Bool = false, rememberPage: Bool = true) {
         do { try pageOwner?() } catch { return }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         guard let encoded = try? encoder.encode(E2eeArchiveWire.array(page)), encoded.count <= 16 * 1024 * 1024 else { return }
         let key = Data(SHA256.hash(data: encoded)).base64EncodedString()
         historyPageLock.lock()
-        lastRequestedHistoryPage = (cid, page)
+        if !isPreview, rememberPage { lastRequestedHistoryPage = (cid, page, showHistoryProgress) }
         if retry, historyPagesInFlight[key] == false { historyPagesInFlight.removeValue(forKey: key) }
         let admitted = historyPagesInFlight[key] == nil
         if admitted { historyPagesInFlight[key] = true }
@@ -1461,30 +1537,45 @@ class E2eRepository: EventsControllerDelegate {
         }
         let sessionOwner = captureHistorySessionOwner()
         let assertOwner = { try sessionOwner(); try pageOwner?() }
-        let progress = sessionProgress.begin("restoring_page")
         Task {
-            var partial = false
+            var progress: UUID?
+            var skippedInitialPage = false
             defer {
                 self.historyPageLock.lock()
                 if self.historyPageSession == requestSession {
-                    self.historyPagesInFlight[key] = false
+                    if skippedInitialPage { self.historyPagesInFlight.removeValue(forKey: key) }
+                    else { self.historyPagesInFlight[key] = false }
                     if self.historyPagesInFlight.count > 128 {
                         let retired = self.historyPagesInFlight.filter { !$0.value && $0.key != key }.keys
                         for old in retired.prefix(self.historyPagesInFlight.count - 128) { self.historyPagesInFlight.removeValue(forKey: old) }
                     }
                 }
                 self.historyPageLock.unlock()
-                self.sessionProgress.end(progress, partial: partial, retry: { [weak self] in self?.retryRequestedHistoryPage() })
+                if let progress {
+                    self.sessionProgress.endHistoryPage(progress)
+                }
             }
             do {
                 try assertOwner()
+                if showHistoryProgress && !isPreview, await recovery.currentStatus().unlocked {
+                    try assertOwner()
+                    progress = self.beginHistoryPageProgress(cid: cid, session: requestSession)
+                    guard progress != nil else { skippedInitialPage = true; return }
+                }
                 let grouped = Dictionary(grouping: page) { $0["e2ee_group_id"].string ?? cid.rawValue }
                 for (scope, messages) in grouped {
-                    try assertOwner(); let result = try await recovery.restoreHistoryPage(cid: scope, messages: messages)
-                    partial = partial || result.unavailable > 0 || result.requiresPin; try assertOwner()
+                    try assertOwner()
+                    _ = try await recovery.restoreHistoryPage(cid: scope, messages: messages)
                 }
-            } catch { partial = true; log.warning("archive_page stage=partial", subsystems: .mls) }
+            } catch { log.warning("archive_page stage=partial", subsystems: .mls) }
         }
+    }
+
+    private func beginHistoryPageProgress(cid: ChannelId, session: UUID) -> UUID? {
+        historyPageLock.lock()
+        defer { historyPageLock.unlock() }
+        guard historyPageSession == session else { return nil }
+        return sessionProgress.beginHistoryPage(cid: cid.rawValue)
     }
 
     func applyArchivedApplication(scopeCid: String, generation: UInt64, archive: Data, snapshot: Data, envelope: E2eeArchiveWire, historicalPage: Bool = false, pageOwner: (() throws -> Void)? = nil) throws {
@@ -1613,11 +1704,17 @@ class E2eRepository: EventsControllerDelegate {
     /// Does not manufacture a scope event/cursor or fetch offline history on a cache miss.
     private func receiveStoredRealtimeApplication(messageId: MessageId, encryptedData: Data,
         cid: ChannelId, assertOwner: () throws -> Void) throws {
+        func deferred(_ reason: MlsIncomingTrace.RealtimeDeferral) {
+            MlsIncomingTrace.recordRealtimeDeferral(reason, uuid: messageId, ciphertext: encryptedData)
+        }
         try assertOwner()
         let scope = mlsGroupCid(for: cid)
         guard !isScopeBlocked(scope.rawValue),
               mlsClient.loadPendingGenerationJoin(cid: scope.rawValue) == nil,
-              !mlsClient.hasNonOperationalGroup(cid: scope.rawValue) else { return }
+              !mlsClient.hasNonOperationalGroup(cid: scope.rawValue) else {
+            deferred(.scopeUnavailable)
+            return
+        }
         var generation: Int64?, epoch: Int64?, createdAt: Date?
         e2eReadContext.performAndWait {
             guard let row = MessageDTO.load(id: messageId, context: e2eReadContext),
@@ -1625,15 +1722,32 @@ class E2eRepository: EventsControllerDelegate {
                   row.deletedAt == nil, !row.isHardDeleted, row.type != "deleted" else { return }
             generation = row.mlsGroupGeneration; epoch = row.mlsEpoch; createdAt = row.createdAt.bridgeDate
         }
-        guard let generation, generation >= 0, UInt64(generation) == (mlsClient.loadGenerationMarker(cid: scope.rawValue)?.generation ?? 0),
-              let epoch, epoch >= 0, let createdAt,
-              let group = try? mlsClient.loadGroup(with: scope.rawValue), UInt64(epoch) <= group.epoch() else { return }
-        let firstEpoch = firstDecryptableEpoch(for: scope)
-        if let firstEpoch, epoch < firstEpoch { return }
+        guard let generation, let epoch, let createdAt else {
+            deferred(.storedMessageMismatch)
+            return
+        }
+        guard generation >= 0, UInt64(generation) == (mlsClient.loadGenerationMarker(cid: scope.rawValue)?.generation ?? 0) else {
+            deferred(.generationMismatch)
+            return
+        }
+        guard epoch >= 0, let group = try? mlsClient.loadGroup(with: scope.rawValue), UInt64(epoch) <= group.epoch() else {
+            deferred(.groupEpochUnavailable)
+            return
+        }
+        if let firstEpoch = firstDecryptableEpoch(for: scope), epoch < firstEpoch {
+            deferred(.beforeFirstEpoch)
+            return
+        }
         if let account = mlsClient.userId,
            let boundary = try durableInboxStore.localJoinBoundary(accountId: account, scopeCid: scope.rawValue),
-           createdAt < boundary.createdAt { return }
-        guard !hasLocalJoinReceipt(for: scope.rawValue) else { return }
+           createdAt < boundary.createdAt {
+            deferred(.beforeJoinBoundary)
+            return
+        }
+        guard !hasLocalJoinReceipt(for: scope.rawValue) else {
+            deferred(.joinReceipt)
+            return
+        }
         try assertOwner()
         // The plaintext-first native receive helper also closes a crash between decoded DB
         // persistence and provider save. A display cache alone must not skip that proof step.
@@ -2374,7 +2488,10 @@ class E2eRepository: EventsControllerDelegate {
             sessionProgress.excludeScope(cid.rawValue, owner: owner)
         }
         sessionProgress.excludeChannels(removed, owner: owner)
-        if mlsGroupCid(for: cid) == cid { setReadiness(.needsRetry, for: cid.rawValue) }
+        if mlsGroupCid(for: cid) == cid {
+            bootstrapQueue.completeInvitationSync(cid)
+            setReadiness(.needsRetry, for: cid.rawValue)
+        }
     }
 
     private func observedScopeMembership(_ cid: String) -> Bool? {
@@ -2528,6 +2645,74 @@ class E2eRepository: EventsControllerDelegate {
         readinessCallbacks[groupCid.rawValue, default: []].append(completion)
         readinessLock.unlock()
         if bootstrapQueue.enqueuePriority(groupCid) { runNextBootstrap() }
+    }
+
+    func refreshForegroundHistory(_ cid: ChannelId) {
+        let assertOwner = captureHistorySessionOwner()
+        syncThrottleQueue.async { [weak self] in
+            guard (try? assertOwner()) != nil else { return }
+            self?.retryRequestedHistoryPage(for: cid)
+        }
+    }
+
+    /// Resolve only metadata committed for the visible timeline. A missing topic row
+    /// cannot authorize treating that topic as an independently encrypted group.
+    private func foregroundGroup(for cid: ChannelId) -> (id: ChannelId, minimumEpoch: UInt64)? {
+        var group: (ChannelId, UInt64)?
+        e2eReadContext.performAndWait {
+            guard let row = ChannelDTO.load(cid: cid, context: e2eReadContext),
+                  row.isE2eeEnabled, row.deletedAt == nil else { return }
+            if let member = row.membership {
+                guard member.isJoined, !member.isBanned, !member.isBlocked,
+                      member.user.userId == mlsClient.userId else { return }
+            }
+            guard let id = try? ChannelId(cid: row.mlsGroupCid) else { return }
+            let scope = id == cid ? row : ChannelDTO.load(cid: id, context: e2eReadContext)
+            group = (id, UInt64(max(scope?.mlsEpoch ?? 0, row.mlsEpoch, 0)))
+        }
+        guard let group, observedScopeMembership(group.0.rawValue) == true else { return nil }
+        return group
+    }
+
+    func prepareForegroundConversation(
+        _ cid: ChannelId, completion: @escaping (E2eeChannelReadiness?) -> Void
+    ) {
+        let owner = sessionProgress.owner
+        let assertOwner = captureHistorySessionOwner()
+        syncThrottleQueue.async { [weak self] in
+            guard let self, self.sessionProgress.owns(owner), (try? assertOwner()) != nil else { return }
+            guard let group = self.foregroundGroup(for: cid) else { completion(nil); return }
+            let raw = group.id.rawValue
+            self.readinessLock.lock()
+            guard self.sessionProgress.owns(owner) else { self.readinessLock.unlock(); return }
+            self.activeBootstrapCid = raw
+            self.dormantBootstrapScopes.remove(raw)
+            self.readinessCallbacks[raw, default: []].append { state in
+                guard (try? assertOwner()) != nil else { return }
+                completion(state)
+            }
+            let shouldCheck = self.foregroundProofs.insert(raw).inserted
+            self.readinessLock.unlock()
+            guard shouldCheck else { return }
+
+            self.mutationExecutor.enqueue(scopeIds: [raw], priority: .high) { [weak self] in
+                guard let self, self.sessionProgress.owns(owner), (try? assertOwner()) != nil else { return }
+                let state = self.trackedReadiness(for: raw)
+                if state == .clientUpgradeRequired || state == .manualInterventionRequired {
+                    self.setReadiness(state ?? .needsRetry, for: raw)
+                } else if let user = self.mlsClient.userId,
+                          (try? self.durableInboxStore.loadPendingPrefix(accountId: user, scopeCid: raw, limit: 1).isEmpty) == true,
+                          self.canPublishReady(scope: raw, owner: owner, minimumEpoch: group.minimumEpoch) {
+                    self.setReadiness(.ready, for: raw)
+                }
+
+                self.readinessLock.lock()
+                let pending = self.sessionProgress.owns(owner) && self.readinessCallbacks[raw]?.isEmpty == false
+                if !pending { self.foregroundProofs.remove(raw) }
+                self.readinessLock.unlock()
+                if pending, self.bootstrapQueue.enqueuePriority(group.id) { self.runNextBootstrap() }
+            }
+        }
     }
 
     private func syncExistingGroupsInBatches(
@@ -2771,7 +2956,7 @@ class E2eRepository: EventsControllerDelegate {
                 do {
                     let control = try self.observeRecoveryControl(state, cid: cid)
                     if control?.control.action == .manualInterventionRequired {
-                        self.finishBootstrap(cid: cid, state: .needsRetry)
+                        self.finishBootstrap(cid: cid, state: .manualInterventionRequired)
                         return
                     }
                 } catch {
@@ -2858,9 +3043,10 @@ class E2eRepository: EventsControllerDelegate {
 
     private func continueBootstrapAfterGenerationDiscovery(
         cid: ChannelId,
-        trace: E2eeJoinTrace.Context
+        trace: E2eeJoinTrace.Context,
+        invitationSyncCompleted: Bool = false
     ) {
-        // Intake/durable Welcome processing precedes admission without a per-scope HTTP sync.
+        // Drain a retained Welcome before deciding if an accepted invitation needs a fetch.
         replayDurablePendingEvents(scopeCids: [cid.rawValue])
         afterBootstrapDurableTurns(cid) { [weak self] in
             guard let self else { return }
@@ -2896,6 +3082,12 @@ class E2eRepository: EventsControllerDelegate {
                     subsystems: .mls
                 )
                 self.finishBootstrap(cid: cid, state: .needsRetry)
+                return
+            }
+            if !invitationSyncCompleted, !groupLoaded, !hasReceipt, !hasTypedPrerequisite,
+               self.bootstrapQueue.needsInvitationSync(cid),
+               self.mlsClient.loadPendingGenerationJoin(cid: cid.rawValue) == nil {
+                self.fetchInvitationWelcomeBeforeAdmission(cid: cid, trace: trace)
                 return
             }
             guard self.mlsRolloutControls.partialWelcomeFallbackEnabled else {
@@ -2967,6 +3159,32 @@ class E2eRepository: EventsControllerDelegate {
                 self.setReadiness(.syncing, for: cid.rawValue)
                 self.prepareBootstrapBatchSync(cid)
             }
+        }
+    }
+
+    private func fetchInvitationWelcomeBeforeAdmission(cid: ChannelId, trace: E2eeJoinTrace.Context) {
+        let owner = sessionProgress.owner
+        let scope = cid.rawValue
+        let scopes: Set<String> = [scope]
+        guard observedScopeMembership(scope) == true,
+              let invitationDate = syncMembershipDates(scopes)[scope] else {
+            finishBootstrap(cid: cid, state: .needsRetry)
+            return
+        }
+        performE2eChannelSync(cids: scopes) { [weak self] in
+            guard let self, self.sessionProgress.owns(owner) else { return }
+            guard self.observedScopeMembership(scope) == true,
+                  self.syncMembershipDates(scopes)[scope] == invitationDate,
+                  !self.isScopeBlocked(scope) else {
+                self.finishBootstrap(cid: cid, state: .needsRetry)
+                return
+            }
+            guard self.hasVerifiedLiveSync(scope) else {
+                self.finishBootstrap(cid: cid, state: .infrastructureRetryable)
+                return
+            }
+            self.bootstrapQueue.completeInvitationSync(cid)
+            self.continueBootstrapAfterGenerationDiscovery(cid: cid, trace: trace)
         }
     }
 
@@ -3312,7 +3530,7 @@ class E2eRepository: EventsControllerDelegate {
                         self.removeMlsRebootstrapCheckpoint(cid: cid.rawValue)
                         self.removeMlsRebootstrapClaimIntent(cid: cid.rawValue)
                         if control.control.action == .manualInterventionRequired {
-                            self.finishBootstrap(cid: cid, state: .needsRetry)
+                            self.finishBootstrap(cid: cid, state: .manualInterventionRequired)
                         } else {
                             self.continueBootstrapAfterGenerationDiscovery(cid: cid, trace: trace)
                         }
@@ -3520,9 +3738,11 @@ class E2eRepository: EventsControllerDelegate {
         readinessLock.lock(); let started = bootstrapStartedAt.removeValue(forKey: cid.rawValue); readinessLock.unlock()
         let alias = SHA256.hash(data: Data(cid.rawValue.utf8)).map { String(format: "%02x", $0) }.joined()
         let elapsed = Int((ProcessInfo.processInfo.systemUptime - (started ?? ProcessInfo.processInfo.systemUptime)) * 1000)
-        let result = [.ready, .recovered, .historyIncomplete].contains(actual) ? "ready" : [.failed, .infrastructureRetryable].contains(actual) ? "failed" : "blocked"
+        let ready = [.ready, .recovered, .historyIncomplete].contains(actual)
+        if ready { bootstrapQueue.completeInvitationSync(cid) }
+        let result = ready ? "ready" : [.failed, .infrastructureRetryable].contains(actual) ? "failed" : "blocked"
         log.info("session_bootstrap scope_sha256=\(alias) stage=settled result=\(result) elapsed_ms=\(elapsed)", subsystems: .mls)
-        if ![.ready, .recovered, .historyIncomplete].contains(actual) {
+        if !ready {
             // A terminal queue turn can leave an intentional wait/rebootstrap state.
             // That is settled partial work, never an endlessly spinning success ticket.
             sessionProgress.record(scope: cid.rawValue,
@@ -3552,23 +3772,27 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
+    private func canPublishReady(scope: String, owner: UUID, minimumEpoch: UInt64? = nil) -> Bool {
+        (try? performMlsMutation(cidString: scope) {
+            guard self.sessionProgress.owns(owner), self.recoveryControlAllowsReady(cid: scope),
+                  let cid = try? ChannelId(cid: scope),
+                  self.bootstrapCompletionState(for: cid) == .ready,
+                  let group = try? self.mlsClient.loadGroup(with: scope) else { return false }
+            if let minimumEpoch, !group.isOperational() || group.epoch() < minimumEpoch { return false }
+            return self.canEncrypt(in: group, scopeCid: scope)
+        }) ?? false
+    }
+
     private func setReadiness(_ requestedState: E2eeChannelReadiness, for cidString: String) {
         let owner = sessionProgress.owner
         let successStates: Set<E2eeChannelReadiness> = [.ready, .recovered, .historyIncomplete]
         var state = requestedState
-        if successStates.contains(requestedState) {
-            let verified = (try? performMlsMutation(cidString: cidString) {
-                guard self.sessionProgress.owns(owner), self.recoveryControlAllowsReady(cid: cidString),
-                      let cid = try? ChannelId(cid: cidString),
-                      self.bootstrapCompletionState(for: cid) == .ready,
-                      let group = try? self.mlsClient.loadGroup(with: cidString) else { return false }
-                return self.canEncrypt(in: group, scopeCid: cidString)
-            }) ?? false
-            if !verified { state = .needsRetry }
+        if successStates.contains(requestedState), !canPublishReady(scope: cidString, owner: owner) {
+            state = .needsRetry
         }
         guard sessionProgress.owns(owner) else { return }
         readinessLock.lock()
-        readinessByCid[cidString] = state
+        let previousState = readinessByCid.updateValue(state, forKey: cidString)
         let terminalStates: Set<E2eeChannelReadiness> = [
             .ready,
             .recovered,
@@ -3576,12 +3800,14 @@ class E2eRepository: EventsControllerDelegate {
             .clientUpgradeRequired,
             .infrastructureRetryable,
             .waitingForRepair,
+            .manualInterventionRequired,
             .needsRetry,
             .failed,
         ]
         let callbacks = terminalStates.contains(state)
             ? readinessCallbacks.removeValue(forKey: cidString) ?? []
             : []
+        if terminalStates.contains(state) { foregroundProofs.remove(cidString) }
         readinessLock.unlock()
         let progressResult: SessionSyncProgress.ScopeResult
         if successStates.contains(state) { progressResult = .ready }
@@ -3599,6 +3825,9 @@ class E2eRepository: EventsControllerDelegate {
             groupLoaded: mlsClient.isGroupLoaded(cid: cidString)
         )
         log.debug("[E2EReadiness] state=\(state.rawValue)", subsystems: .mls)
+        if state != previousState {
+            NotificationCenter.default.post(name: E2eeChannelReadiness.changed, object: sessionProgress)
+        }
         callbacks.forEach { $0(state) }
     }
 
@@ -3903,7 +4132,7 @@ class E2eRepository: EventsControllerDelegate {
                     cidString: cidString,
                     mlsJoinedAt: dto.mlsGroupJoinedAt,
                     memberCreatedAt: dto.membership?.memberCreatedAt,
-                    deviceLoginTime: deviceLoginTime
+                    deviceLoginTime: self.bootstrapQueue.needsInvitationSync(cid) ? nil : deviceLoginTime
                 ) {
                     cursors[cidString] = cursor
                     membershipDates[cidString] = dto.membership?.memberCreatedAt?.bridgeDate
@@ -3983,7 +4212,14 @@ class E2eRepository: EventsControllerDelegate {
                 var retryCursors: [String: ScopeSyncCursorPayload] = [:]
                 var nextRetries = materializationRetries
 
-                for (cidString, channelPayload) in payload.channels {
+                self.readinessLock.lock()
+                let active = self.activeBootstrapCid
+                self.readinessLock.unlock()
+                var channels = payload.channels.filter { $0.key != active }.map { ($0.key, $0.value) }
+                if let active, let foreground = payload.channels[active] {
+                    channels.insert((active, foreground), at: 0)
+                }
+                for (cidString, channelPayload) in channels {
                     guard let cid = try? ChannelId(cid: cidString) else {
                         self.sessionProgress.markPartial()
                         failedScopes.insert(cidString)
@@ -4317,7 +4553,12 @@ class E2eRepository: EventsControllerDelegate {
         let work = syncProgressTicket?.work
         syncLock.unlock()
         guard let work else { return }
-        for raw in cids {
+        readinessLock.lock()
+        let foreground = activeBootstrapCid
+        readinessLock.unlock()
+        var ordered = cids.filter { $0 != foreground }.map { $0 }
+        if let foreground, cids.contains(foreground) { ordered.insert(foreground, at: 0) }
+        for raw in ordered {
             readinessLock.lock(); let dormant = dormantBootstrapScopes.contains(raw); readinessLock.unlock()
             if dormant { continue }
             guard let cid = try? ChannelId(cid: raw) else { continue }
@@ -7573,6 +7814,7 @@ class E2eRepository: EventsControllerDelegate {
                     try current()
                     let receipt = try first.get()
                     if receipt.state != "outcome_unknown" { settle(first); return }
+                    guard !gi.isEmpty, gi.count <= 1024 * 1024 else { throw ClientError.Unexpected("Invalid external join GroupInfo size") }
                     log.info("session_join operation_id=\(operation.lowercased()) stage=submit", subsystems: .mls)
                     self?.apiClient.request(endpoint: Endpoint<ChannelPayload>(path: .externalJoin(cid), method: .post,
                         body: encoded, needDeviceId: true)) { [weak self] _ in
@@ -8213,6 +8455,8 @@ class E2eRepository: EventsControllerDelegate {
         bootstrapStartedAt.removeAll()
         lastBootstrapConnectionId = nil
         readinessCallbacks.removeAll()
+        foregroundProofs.removeAll()
+        activeBootstrapCid = nil
         readinessLock.unlock()
         mutationExecutor.cancelAllAndWait()
         durableApplyLock.lock()

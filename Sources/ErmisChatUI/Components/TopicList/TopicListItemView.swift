@@ -167,6 +167,9 @@ open class TopicListItemView: _View,
         }
 
         if let previewMessage = content.channel.previewMessage {
+            if !components.isPollsEnabled, previewMessage.poll != nil || previewMessage.type == .poll {
+                return L10n.ui("ui.unsupported-message-type")
+            }
             if isLastMessageVoiceRecording {
                 return previewMessageForAudioRecordingMessage(messageText: previewMessage.textContentAfterParseMention ?? previewMessage.text)
             }

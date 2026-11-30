@@ -98,6 +98,15 @@ final class MlsFieldLogDestinationTests: XCTestCase {
         try test(directory)
     }
 
+    func testRealtimeReceiveDeferralKeepsOnlyCorrelationAndFixedReason() {
+        let prefix = "mls_realtime_receive uuid=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa cipher_sha256="
+            + String(repeating: "a", count: 64) + " reason="
+        let marker = prefix + "before_first_epoch"
+        XCTAssertEqual(MlsFieldMarkerProjector.project(marker + " plaintext=private-fixture"), marker)
+        XCTAssertTrue(MlsFieldMarkerProjector.isCanonical(marker))
+        XCTAssertNil(MlsFieldMarkerProjector.project(prefix + "private-fixture"))
+    }
+
     func testIncomingStagesRemainCorrelatedAndExcludePrivateErrors() {
         for stage in ["socket_decoded", "event_queued", "event_persisted", "event_posted", "decrypt_started", "decrypt_succeeded", "decrypt_failed", "decoded_cache_saved", "ui_rendered", "ui_encrypted", "scope_blocked", "scope_page_failed"] {
             let marker = "mls_incoming stage=\(stage) uuid=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa cipher_sha256=" + String(repeating: "a", count: 64) + " error=crypto"

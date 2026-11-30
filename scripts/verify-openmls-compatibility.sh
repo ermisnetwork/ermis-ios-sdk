@@ -7,8 +7,8 @@ METADATA="$DEPENDENCY_PATH/RELEASE_METADATA.json"
 CHECKSUMS="$DEPENDENCY_PATH/ARTIFACT_CHECKSUMS.sha256"
 GENERATED_SWIFT="$DEPENDENCY_PATH/Sources/open-mls-ios/open_mls_ios.swift"
 XCFRAMEWORK="$DEPENDENCY_PATH/OpenMlsUniFFI.xcframework"
-DEVICE_LIBRARY="$XCFRAMEWORK/ios-arm64/libopenmls_uniffi-aarch64-apple-ios.a"
-SIMULATOR_LIBRARY="$XCFRAMEWORK/ios-arm64-simulator/libopenmls_uniffi-aarch64-apple-ios-sim.a"
+DEVICE_LIBRARY="$XCFRAMEWORK/ios-arm64/libopenmls_uniffi.a"
+SIMULATOR_LIBRARY="$XCFRAMEWORK/ios-arm64-simulator/libopenmls_uniffi.a"
 
 cd "$REPOSITORY_ROOT"
 
@@ -34,7 +34,7 @@ jq -e '
     .schema_version == 1 and
     (.package_version | type == "string" and length > 0) and
     (.openmls_source_revision | test("^[0-9a-f]{40}$")) and
-    (.openmls_tracked_diff_sha256 | test("^[0-9a-f]{64}$")) and
+    ((.openmls_tracked_diff_sha256 // .openmls_source_manifest_sha256) | test("^[0-9a-f]{64}$")) and
     (.cargo_lock_sha256 | test("^[0-9a-f]{64}$")) and
     .minimum_ios_version == "15.0" and
     (.slices | sort == ["arm64-apple-ios", "arm64-apple-ios-simulator"])

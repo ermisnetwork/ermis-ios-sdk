@@ -775,9 +775,14 @@ extension NSManagedObjectContext: MessageDatabaseSession {
         if payload.encryptedData == nil, let sequence = payload.canonicalEventSequence { dto.standardEventSequence = String(sequence) }
         if let encryptedData = payload.encryptedData {
             dto.encryptedData = Data(encryptedData)
+            dto.mlsEpoch = Int64(payload.mlsEpoch ?? 0)
+            dto.mlsGroupGeneration = Int64(payload.groupGeneration)
+        } else if dto.encryptedData == nil {
+            // A partial projection can update presentation metadata without replacing
+            // the ciphertext. Its missing MLS fields must not reset the bound epoch.
+            dto.mlsEpoch = Int64(payload.mlsEpoch ?? 0)
+            dto.mlsGroupGeneration = Int64(payload.groupGeneration)
         }
-        dto.mlsEpoch = Int64(payload.mlsEpoch ?? 0)
-        dto.mlsGroupGeneration = Int64(payload.groupGeneration)
         dto.createdAt = payload.createdAt.bridgeDate
         dto.updatedAt = payload.updatedAt.bridgeDate
         // `preview(for:)` can run later in this same Core Data transaction. Waiting for

@@ -170,6 +170,9 @@ open class ChannelListItemView: _View, UIProvider, PreviewMessageProvider, Swift
         guard let content = content else { return nil }
 
         if let searchedMessage = content.searchedMessage {
+            if !components.isPollsEnabled, searchedMessage.poll != nil || searchedMessage.type == .poll {
+                return L10n.ui("ui.unsupported-message-type")
+            }
             if searchedMessage.type == .system {
                 return previewMessageTextForSystemMessage(messageText: searchedMessage.text, in: content.channel)
             } else if searchedMessage.type == .signal {
@@ -187,6 +190,9 @@ open class ChannelListItemView: _View, UIProvider, PreviewMessageProvider, Swift
         }
 
         if let previewMessage = content.channel.topicsPreviewMessage {
+            if !components.isPollsEnabled, previewMessage.poll != nil || previewMessage.type == .poll {
+                return L10n.ui("ui.unsupported-message-type")
+            }
             if previewMessage.isEncrypted {
                 return previewMessage.encryptedMessageLabel
             }
