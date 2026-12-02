@@ -431,6 +431,8 @@ enum E2eeApplicationReplayRecovery {
 private enum E2eeSyncApplyDisposition {
     /// The event body is complete, but the caller must atomically advance its durable apply cursor.
     case requiresCursorAdvance
+    case awaitingWelcomeAdmission
+    case obsoleteWelcome
     /// A verified pre-join edit is retained as encrypted history, without replaying it.
     case preJoinEncryptedUpdate(generation: Int)
     /// The event and exact apply cursor were already finalized in one durable-store transaction.
@@ -730,26 +732,18 @@ class E2eRepository: EventsControllerDelegate {
         mlsClient.userDefaults.set(all, forKey: Self.removedCursorKey)
     }
 
-    /// Returns `true` when a `removed_channels` event is STALE — i.e. the current user has
-    /// already RE-JOINED this channel after the removal happened, so the removal must NOT
-    /// trigger local cleanup.
-    ///
-    /// Without this guard, a self-leave-then-re-add replays the earlier self-leave tombstone
-    /// (the `removed_channels` stream is user-scoped history) and deletes the freshly
-    /// re-joined MLS group, leaving the user permanently unable to decrypt. The boundary is
-    /// `mlsGroupJoinedAt`, which is stamped on every Welcome / external join.
-    ///
-    /// `channel_deleted` removals can never be re-joined, so they are never treated as stale.
-    private func isRemovalStale(cidString: String, removedAt removedAtString: String?, removalType: String?) -> Bool {
-        guard removalType != "channel_deleted" else { return false }
-        guard let removedAtString,
-              let removedAt = Self.parseRemovedAt(removedAtString),
-              let cid = try? ChannelId(cid: cidString) else { return false }
+    private enum RemovedChannelDisposition {
+        case removeChannel, retireOldGroup, keep
+    }
+
+    private func removedChannelDisposition(cid: ChannelId, removedAt: Date,
+                                           removalType: String?) -> RemovedChannelDisposition {
+        guard removalType != "channel_deleted" else { return .removeChannel }
 
         var joinedAt: Date?
         var newerMembership = false
-        database.viewContext.performAndWait {
-            let channel = ChannelDTO.load(cid: cid, context: database.viewContext)
+        e2eReadContext.performAndWait {
+            let channel = ChannelDTO.load(cid: cid, context: e2eReadContext)
             joinedAt = channel?.mlsGroupJoinedAt?.bridgeDate
             if let member = channel?.membership, member.user.userId == mlsClient.userId {
                 newerMembership = Self.hasNewerActiveMembership(
@@ -759,11 +753,11 @@ class E2eRepository: EventsControllerDelegate {
                 )
             }
         }
-        // A fresh re-invite must protect its queued Welcome before a new MLS join anchor exists.
-        if newerMembership { return true }
-        guard let joinedAt else { return false }
-        // Re-joined strictly after the removal → this removal predates the current group.
-        return joinedAt > removedAt
+        if let joinedAt, joinedAt > removedAt { return .keep }
+        // A new invitation protects its metadata and pending Welcome. A known older
+        // cryptographic join must still be retired before the Welcome is applied.
+        if newerMembership { return joinedAt == nil ? .keep : .retireOldGroup }
+        return .removeChannel
     }
 
     /// Parses an RFC3339 `removed_at` string (with or without fractional seconds) to a `Date`.
@@ -1031,8 +1025,44 @@ class E2eRepository: EventsControllerDelegate {
     }
     
     private func handleNotificationInviteRejectedEvent(_ event: NotificationInviteRespondBackEvent) {
-        // No protocol catch-up for another user's invitation response.
-        // New membership admission is handled only by the acceptance path.
+        guard event.mlsEnabled, let accountId = mlsClient.userId else { return }
+        let owner = sessionProgress.owner
+        let operation = BlockOperation { [weak self] in
+            guard let self, self.sessionProgress.owns(owner), self.mlsClient.userId == accountId else { return }
+            do {
+                try self.handleInviteRejection(cid: event.cid, userId: event.member.userId, rejectedAt: event.createdAt)
+            } catch {
+                log.error("[MLS] state=invite_reject_cleanup_failed " + PrivacySafeLogMetadata.errorFields(error),
+                          subsystems: .mls)
+            }
+        }
+        enqueueGroupOperation(operation, cidString: event.cid.rawValue)
+    }
+
+    /// Called by the serialized realtime operation and by the ordered scope drain.
+    private func handleInviteRejection(cid: ChannelId, userId: String, rejectedAt: Date) throws {
+        mutationExecutor.assertIsExecuting()
+        guard let accountId = mlsClient.userId else { return }
+        if userId == accountId {
+            try durableInboxStore.discardUnappliedWelcomes(accountId: accountId,
+                scopeCid: mlsGroupCid(for: cid).rawValue, through: rejectedAt)
+        }
+        guard !isObsoleteMemberRemoval(cid: cid, userId: userId, removedAt: rejectedAt) else { return }
+        if userId == accountId {
+            guard removedChannelDisposition(cid: cid, removedAt: rejectedAt, removalType: "invite_rejected") != .keep
+            else { return }
+            if mlsClient.isGroupLoaded(cid: cid.rawValue) || mlsClient.hasRetiredLegacyBinding(cid: cid.rawValue) {
+                try mlsClient.deleteGroup(cid: cid.rawValue)
+            }
+            retireInventoryChannel(cid)
+            membershipRefresh?.invalidate(cid)
+        } else {
+            guard let group = try? mlsClient.loadGroup(with: cid.rawValue),
+                  !group.membersByUserId(userId: userId).isEmpty else { return }
+            try database.writeAndWait { session in
+                session.savePendingRemoveMember(userId: userId, channelCid: cid.rawValue)
+            }
+        }
     }
     
     private func handleNotificationInviteSkippedEvent(_ event: NotificationInviteRespondBackEvent) {
@@ -1063,7 +1093,7 @@ class E2eRepository: EventsControllerDelegate {
                 receipt: joinReceiptTraceStatus(for: cidString),
                 groupLoaded: groupLoaded
             )
-            guard groupLoaded else {
+            guard groupLoaded || mlsClient.hasRetiredLegacyBinding(cid: cidString) else {
                 trace.info(
                     stage: "local_group_delete_finished",
                     source: "websocket",
@@ -1195,23 +1225,6 @@ class E2eRepository: EventsControllerDelegate {
                         self.scheduleDurableDrain(cid: groupCid, cidString: groupCid.rawValue)
                         return
                     }
-                    guard !self.shouldSkipWelcome(
-                        cid: cid,
-                        incomingGeneration: mlsProtocol.groupGeneration
-                    ) else {
-                        trace.info(
-                            stage: "welcome_skipped",
-                            source: "websocket",
-                            protocolType: mlsProtocol.type.rawValue,
-                            result: "skipped",
-                            reason: "group_exists",
-                            receipt: self.joinReceiptTraceStatus(for: cid),
-                            groupLoaded: true,
-                            eventEpoch: mlsProtocol.epoch
-                        )
-                        log.debug("[MLS] state=welcome_skipped reason=group_exists", subsystems: .mls)
-                        return
-                    }
                     if let targetUserIds = mlsProtocol.targetUserIds,
                        let currentUserId = mlsClient.userId,
                        !targetUserIds.contains(currentUserId) {
@@ -1231,6 +1244,27 @@ class E2eRepository: EventsControllerDelegate {
                     if let targetDeviceIds = mlsProtocol.targetDeviceIds,
                        let currentDeviceId = mlsClient.currentDeviceId,
                        !targetDeviceIds.contains(currentDeviceId) {
+                        return
+                    }
+                    guard let accountId = self.mlsClient.userId else { return }
+                    switch self.welcomeAdmission(in: groupCid, accountId: accountId,
+                        eventDate: mlsEvent.createdAt, generation: mlsProtocol.groupGeneration, epoch: mlsProtocol.epoch) {
+                    case .waiting:
+                        if let envelope = mlsEvent.protocolEnvelope {
+                            _ = try self.durableInboxStore.persistPage(accountId: accountId, scopeCid: groupCid.rawValue,
+                                events: [envelope], hasMore: false, nextCursor: nil)
+                        }
+                        trace.info(stage: "welcome_deferred", source: "websocket", reason: "membership_pending",
+                            eventEpoch: mlsProtocol.epoch)
+                        return
+                    case .obsolete:
+                        return
+                    case .admitted:
+                        break
+                    }
+                    guard !self.shouldSkipWelcome(cid: cid, incomingGeneration: mlsProtocol.groupGeneration) else {
+                        trace.info(stage: "welcome_skipped", source: "websocket", result: "skipped", reason: "group_exists",
+                            groupLoaded: true, eventEpoch: mlsProtocol.epoch)
                         return
                     }
                     guard let welcome = mlsProtocol.welcome,
@@ -1256,14 +1290,16 @@ class E2eRepository: EventsControllerDelegate {
                         targetedAtCurrentUser: targetedAtCurrentUser,
                         eventEpoch: mlsProtocol.epoch
                     )
-                    try self.mlsClient.joinWithWelcome(
+                    let group = try self.mlsClient.joinWithWelcome(
                         cid: mlsEvent.cid.rawValue,
                         welcome: welcome.data,
                         ratchetTree: ratchetTree,
                         generation: UInt64(mlsProtocol.groupGeneration),
-                        groupId: mlsProtocol.groupId.map { Data($0) }
+                        groupId: mlsProtocol.groupId.map { Data($0) },
+                        expectedEpoch: UInt64(exactly: mlsProtocol.epoch)
                     )
-                    let joinedEpoch = try? self.mlsClient.loadGroup(with: cid).epoch()
+                    let joinedEpoch = group.epoch()
+                    let preparedLegacyWelcome = try self.mlsClient.hasPreparedLegacyWelcome(cid: cid)
                     trace.info(
                         stage: "welcome_joined",
                         source: "websocket",
@@ -1274,13 +1310,13 @@ class E2eRepository: EventsControllerDelegate {
                         eventEpoch: mlsProtocol.epoch,
                         localEpoch: joinedEpoch
                     )
-                    self.saveMlsGroupJoinedAt(cidString: mlsEvent.cid.rawValue) { [weak self] error in
+                    let anchorSaved: (Error?) -> Void = { [weak self] writeError in
                         guard let self else { return }
-                        if let error {
+                        if let writeError {
                             trace.failure(
                                 stage: "welcome_anchor_persist_failed",
                                 source: "websocket",
-                                error: error,
+                                error: writeError,
                                 protocolType: mlsProtocol.type.rawValue,
                                 receipt: self.joinReceiptTraceStatus(for: cid),
                                 groupLoaded: self.mlsClient.isGroupLoaded(cid: cid),
@@ -1301,6 +1337,20 @@ class E2eRepository: EventsControllerDelegate {
                         )
                         self.normalizeHistoricalApplications(cid: mlsEvent.cid)
                         self.reDecryptPendingMessages(in: mlsEvent.cid)
+                    }
+                    if preparedLegacyWelcome {
+                        // Keep anchor and binding in one MLS operation. A Core Data completion still
+                        // owns the writer and cannot wait for this executor.
+                        do {
+                            try self.saveMlsGroupJoinedAtAndWait(cidString: cid, epoch: joinedEpoch,
+                                welcomeAt: mlsEvent.createdAt, requireChannel: true)
+                            try assertOwner()
+                            try self.mlsClient.finishLegacyWelcomeActivation(cid: cid, welcome: welcome.data, epoch: joinedEpoch)
+                            anchorSaved(nil)
+                        } catch { anchorSaved(error) }
+                    } else {
+                        self.saveMlsGroupJoinedAt(cidString: cid, epoch: joinedEpoch,
+                            welcomeAt: mlsEvent.createdAt, completion: anchorSaved)
                     }
                 case .proposal:
                     throw E2eeSyncApplyError.invalidCommit(reason: "standalone proposal is reserved")
@@ -2090,6 +2140,8 @@ class E2eRepository: EventsControllerDelegate {
             return Self.cursor(fromMilliseconds: Int64(memberCreatedAt.timeIntervalSince1970 * 1000))
         }
         if let anchor = mlsJoinedAt {
+            // A Welcome records its server time. Start with the zero UUID so other
+            // events in its timestamp bucket are not skipped by an exclusive cursor.
             return Self.cursor(fromMilliseconds: Int64(anchor.timeIntervalSince1970 * 1000))
         }
         // 3. If the user joined on another device after this device logged in, use loginTime.
@@ -2503,6 +2555,34 @@ class E2eRepository: EventsControllerDelegate {
                 && dto.membership?.user.userId == self.mlsClient.userId
         }
         return allowed
+    }
+
+    private enum WelcomeAdmission { case admitted, waiting, obsolete }
+
+    private func welcomeAdmission(in cid: ChannelId, accountId: String, eventDate: Date,
+                                  generation: Int, epoch: Int) -> WelcomeAdmission {
+        let (admission, olderBinding): (WelcomeAdmission, Bool) = e2eReadContext.performAndWait {
+            guard let channel = ChannelDTO.load(cid: cid, context: e2eReadContext) else { return (.waiting, false) }
+            if channel.deletedAt != nil { return (.obsolete, false) }
+            guard let member = channel.membership, member.user.userId == accountId else { return (.waiting, false) }
+            let invitationAt = member.memberCreatedAt?.bridgeDate
+            // Match Bellboy's membership lookback for a Welcome persisted in the same timestamp bucket.
+            if let invitationAt, eventDate < invitationAt.addingTimeInterval(-0.001) {
+                return (.obsolete, false)
+            }
+            guard member.isJoined, !member.isBanned, !member.isBlocked else { return (.waiting, false) }
+            let olderBinding = invitationAt.map { invitationAt in
+                channel.mlsGroupJoinedAt.map { $0.bridgeDate < invitationAt } ?? false
+            } ?? false
+            return (.admitted, olderBinding)
+        }
+        if olderBinding, generation == 0,
+           let local = try? mlsClient.loadGroup(with: cid.rawValue),
+           let epoch = UInt64(exactly: epoch), local.epoch() < epoch {
+            // H5 removal retires this older binding. Do not mark the successor consumed first.
+            return .waiting
+        }
+        return admission
     }
 
     private func retrySessionReadiness(owner: UUID) {
@@ -3085,8 +3165,10 @@ class E2eRepository: EventsControllerDelegate {
                 return
             }
             if !invitationSyncCompleted, !groupLoaded, !hasReceipt, !hasTypedPrerequisite,
-               self.bootstrapQueue.needsInvitationSync(cid),
-               self.mlsClient.loadPendingGenerationJoin(cid: cid.rawValue) == nil {
+               self.mlsClient.loadPendingGenerationJoin(cid: cid.rawValue) == nil,
+               self.bootstrapQueue.needsInvitationSync(cid)
+                   || self.membershipMayHaveBeenAcceptedOffline(cid, accountId: accountId) {
+                self.bootstrapQueue.requireInvitationSync(cid)
                 self.fetchInvitationWelcomeBeforeAdmission(cid: cid, trace: trace)
                 return
             }
@@ -3162,6 +3244,22 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
+    private func membershipMayHaveBeenAcceptedOffline(_ cid: ChannelId, accountId: String) -> Bool {
+        guard cid.type == .team || cid.type == .topic else { return false }
+        return e2eReadContext.performAndWait {
+            guard let membership = ChannelDTO.load(cid: cid, context: e2eReadContext)?.membership,
+                  membership.user.userId == accountId, membership.isJoined,
+                  !membership.isBanned, !membership.isBlocked else { return false }
+            if membership.inviteAcceptedAt != nil { return true }
+            guard let created = membership.memberCreatedAt?.bridgeDate,
+                  let updated = membership.memberUpdatedAt?.bridgeDate else { return false }
+            // Bellboy updates the joined role and updated_at on Accept, keeping created_at.
+            // Other membership edits can also update it, so use it only to fetch the
+            // authoritative Welcome before attempting active-member recovery.
+            return updated > created
+        }
+    }
+
     private func fetchInvitationWelcomeBeforeAdmission(cid: ChannelId, trace: E2eeJoinTrace.Context) {
         let owner = sessionProgress.owner
         let scope = cid.rawValue
@@ -3184,7 +3282,7 @@ class E2eRepository: EventsControllerDelegate {
                 return
             }
             self.bootstrapQueue.completeInvitationSync(cid)
-            self.continueBootstrapAfterGenerationDiscovery(cid: cid, trace: trace)
+            self.continueBootstrapAfterGenerationDiscovery(cid: cid, trace: trace, invitationSyncCompleted: true)
         }
     }
 
@@ -4182,7 +4280,9 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
-    private func syncPage(cursors: [String: ScopeSyncCursorPayload], materializationRetries: [String: Int] = [:]) {
+    private func syncPage(cursors: [String: ScopeSyncCursorPayload],
+                          materializationRetries: [String: Int] = [:],
+                          scopesWaitingForRemovals: [String: ScopeSyncCursorPayload]? = nil) {
         let owner = sessionProgress.owner
         syncLock.lock()
         let requestedDemands = Dictionary(uniqueKeysWithValues: cursors.keys.map { ($0, scopeSyncDemand[$0]?.id ?? owner) })
@@ -4207,166 +4307,178 @@ class E2eRepository: EventsControllerDelegate {
                     self.finishSync()
                     return
                 }
-                var nextCursors: [String: ScopeSyncCursorPayload] = [:]
-                var failedScopes: Set<String> = []
-                var retryCursors: [String: ScopeSyncCursorPayload] = [:]
-                var nextRetries = materializationRetries
-
-                self.readinessLock.lock()
-                let active = self.activeBootstrapCid
-                self.readinessLock.unlock()
-                var channels = payload.channels.filter { $0.key != active }.map { ($0.key, $0.value) }
-                if let active, let foreground = payload.channels[active] {
-                    channels.insert((active, foreground), at: 0)
-                }
-                for (cidString, channelPayload) in channels {
-                    guard let cid = try? ChannelId(cid: cidString) else {
-                        self.sessionProgress.markPartial()
-                        failedScopes.insert(cidString)
-                        log.error("[E2eSync] state=invalid_scope_cid", subsystems: .mls)
-                        continue
-                    }
-
-                    do {
-                        for event in channelPayload.events {
-                            if case .protocol = event.event {
-                                log.info("mls_scope_trace stage=protocol_received cid=\(cidString) event_id=\(event.eventId) created_at=\(event.createdAtRaw)", subsystems: .mls)
-                            }
-                        }
-                        let persisted = try self.durableInboxStore.persistPage(
-                            accountId: accountId,
-                            scopeCid: cidString,
-                            events: channelPayload.events,
-                            hasMore: channelPayload.hasMore,
-                            nextCursor: channelPayload.nextCursor
-                        )
-                        self.emitDurableInboxTelemetry(persisted.backlog)
-                        if let fetchCursor = persisted.fetchCursor {
-                            nextCursors[cidString] = fetchCursor
-                            // Rollback-only mirror for versions predating the durable store.
-                            self.saveSyncCursors([cidString: fetchCursor])
-                            if let owner = self.bootstrapOwnerStamp() {
-                                try? self.mlsClient.removeRecoveryCheckpoint(key: self.initialJoinSyncKey(cidString, owner: owner))
-                            }
-                        }
-                        self.processE2eSyncEvents(
-                            persisted.insertedEvents,
-                            cid: cid,
-                            cidString: cidString
-                        )
-                        if !channelPayload.hasMore {
-                            self.syncLock.lock()
-                            if self.successfulSyncScopes.insert(cidString).inserted {
-                                self.pendingSyncReadinessScopes.insert(cidString)
-                            }
-                            self.successfulSyncDemand[cidString] = requestedDemands[cidString]
-                            self.syncLock.unlock()
-                        }
-                    } catch {
-                        self.sessionProgress.markPartial()
-                        failedScopes.insert(cidString)
-                        let diagnosticId: String?
-                        if case E2eeDurableInboxError.duplicateEventPayloadMismatch(let eventId) = error {
-                            diagnosticId = eventId
-                        } else {
-                            diagnosticId = channelPayload.events.first?.eventId
-                        }
-                        if let diagnosticId {
-                            MlsIncomingTrace.record(.scopePageFailed, uuid: diagnosticId, ciphertext: nil, error: error)
-                        }
-                        if case .invalidPagination = error as? E2eeDurableInboxError,
-                           channelPayload.nextCursor != nil,
-                           let original = cursors[cidString],
-                           (materializationRetries[cidString] ?? 0) < 3 {
-                            retryCursors[cidString] = original
-                            nextRetries[cidString] = (materializationRetries[cidString] ?? 0) + 1
-                            log.warning("[E2eSync] state=page_materialization_pending action=retry_same_cursor", subsystems: .mls)
-                            continue
-                        }
-                        let repairCategory: String
-                        switch error as? E2eeDurableInboxError {
-                        case .backlogLimitExceeded(let scopeCid, let scopePending, let accountPending):
-                            repairCategory = "durable_backlog_limit"
-                            log.error(
-                                "[E2eTelemetry] durable_inbox_backlog_rejected scope_pending=\(scopePending) account_pending=\(accountPending)",
-                                subsystems: .mls
-                            )
-                        case .pageTooLarge(let scopeCid, let rawBytes, let maximumRawBytes):
-                            repairCategory = "durable_page_too_large"
-                            log.error(
-                                "[E2eTelemetry] durable_inbox_page_rejected page_raw_bytes=\(rawBytes) maximum_raw_bytes=\(maximumRawBytes)",
-                                subsystems: .mls
-                            )
-                        default:
-                            repairCategory = "page_persistence_failed"
-                        }
-                        do {
-                            try self.durableInboxStore.recordRepairIssue(
-                                accountId: accountId,
-                                scopeCid: cidString,
-                                eventId: nil,
-                                category: repairCategory,
-                                details: String(describing: error)
-                            )
-                        } catch {
-                            log.error(
-                                "[E2eSync] state=page_repair_persist_failed "
-                                    + PrivacySafeLogMetadata.errorFields(error),
-                                subsystems: .mls
-                            )
-                        }
-                        log.error(
-                            "[E2eSync] state=page_persist_failed \(PrivacySafeLogMetadata.errorFields(error))",
-                            subsystems: .mls
-                        )
-                    }
-                }
-
-                // Removal cleanup is asynchronous because it joins the same per-group MLS
-                // executor as protocol/application events. Do not paginate or finish this sync
-                // until every group deletion, Core Data cleanup, and removed cursor write has
-                // completed.
-                self.handleRemovedChannels(payload.removedChannels) { result in
+                // Finish user-scoped removals before scheduling the MLS timeline. If the removal
+                // feed continues, drain it without re-reading scope pages or advancing their cursors.
+                self.handleRemovedChannels(payload.removedChannels) { [weak self] result in
+                    guard let self, self.sessionProgress.owns(owner), self.mlsClient.userId == accountId else { return }
                     switch result {
                     case .failure(let error):
                         self.syncLock.lock()
                         self.successfulSyncScopes.removeAll(); self.pendingSyncReadinessScopes.removeAll()
                         self.syncLock.unlock()
                         log.error(
-                            "[E2eSync] state=removed_cleanup_blocked "
-                                + PrivacySafeLogMetadata.errorFields(error),
+                            "[E2eSync] state=removed_cleanup_blocked " + PrivacySafeLogMetadata.errorFields(error),
                             subsystems: .mls
                         )
                         self.finishSync()
                     case .success(let removedHasMore):
-                        if !removedHasMore { self.publishCompletedSyncScopes(owner: owner) }
-                        var remaining = retryCursors
-                        for (cid, ch) in payload.channels where ch.hasMore && !failedScopes.contains(cid) {
-                            if let next = nextCursors[cid] {
-                                remaining[cid] = next
-                            }
-                        }
-                        if !remaining.isEmpty || removedHasMore {
-                            log.debug("[E2eSync] Paginating for \(remaining.count) scope(s)\(removedHasMore ? " + removed_channels" : "")", subsystems: .mls)
-                            if retryCursors.isEmpty {
-                                self.syncPage(cursors: remaining, materializationRetries: nextRetries)
-                            } else {
-                                let retryPage = remaining
-                                let retryCounts = nextRetries
-                                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
-                                    guard let self, self.sessionProgress.owns(owner), self.mlsClient.userId == accountId else { return }
-                                    self.syncLock.lock()
-                                    let stillSyncing = self.isSyncing
-                                    self.syncLock.unlock()
-                                    guard stillSyncing else { return }
-                                    self.syncPage(cursors: retryPage, materializationRetries: retryCounts)
-                                }
-                            }
+                        if removedHasMore {
+                            self.syncPage(cursors: [:], materializationRetries: materializationRetries,
+                                          scopesWaitingForRemovals: scopesWaitingForRemovals ?? cursors)
+                        } else if let waiting = scopesWaitingForRemovals, !waiting.isEmpty {
+                            self.syncPage(cursors: waiting, materializationRetries: materializationRetries)
                         } else {
-                            self.syncNextInitialBatchOrFinish()
+                            self.applyScopeSyncPage(payload, accountId: accountId, owner: owner,
+                                requestedDemands: requestedDemands, cursors: cursors, materializationRetries: materializationRetries)
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private func applyScopeSyncPage(_ payload: E2eSyncPayload, accountId: String, owner: UUID,
+                                    requestedDemands: [String: UUID], cursors: [String: ScopeSyncCursorPayload],
+                                    materializationRetries: [String: Int]) {
+        var nextCursors: [String: ScopeSyncCursorPayload] = [:]
+        var failedScopes: Set<String> = []
+        var retryCursors: [String: ScopeSyncCursorPayload] = [:]
+        var nextRetries = materializationRetries
+
+        self.readinessLock.lock()
+        let active = self.activeBootstrapCid
+        self.readinessLock.unlock()
+        let deletedScopes = Set((payload.removedChannels?.events ?? [])
+            .filter { $0.removalType == "channel_deleted" }.map(\.cid))
+        var channels = payload.channels.filter { $0.key != active && !deletedScopes.contains($0.key) }
+            .map { ($0.key, $0.value) }
+        if let active, !deletedScopes.contains(active), let foreground = payload.channels[active] {
+            channels.insert((active, foreground), at: 0)
+        }
+        for (cidString, channelPayload) in channels {
+            guard let cid = try? ChannelId(cid: cidString) else {
+                self.sessionProgress.markPartial()
+                failedScopes.insert(cidString)
+                log.error("[E2eSync] state=invalid_scope_cid", subsystems: .mls)
+                continue
+            }
+
+            do {
+                for event in channelPayload.events {
+                    if case .protocol = event.event {
+                        log.info("mls_scope_trace stage=protocol_received cid=\(cidString) event_id=\(event.eventId) created_at=\(event.createdAtRaw)", subsystems: .mls)
+                    }
+                }
+                let persisted = try self.durableInboxStore.persistPage(
+                    accountId: accountId,
+                    scopeCid: cidString,
+                    events: channelPayload.events,
+                    hasMore: channelPayload.hasMore,
+                    nextCursor: channelPayload.nextCursor
+                )
+                self.emitDurableInboxTelemetry(persisted.backlog)
+                if let fetchCursor = persisted.fetchCursor {
+                    nextCursors[cidString] = fetchCursor
+                    // Rollback-only mirror for versions predating the durable store.
+                    self.saveSyncCursors([cidString: fetchCursor])
+                    if let owner = self.bootstrapOwnerStamp() {
+                        try? self.mlsClient.removeRecoveryCheckpoint(key: self.initialJoinSyncKey(cidString, owner: owner))
+                    }
+                }
+                self.processE2eSyncEvents(
+                    persisted.insertedEvents,
+                    cid: cid,
+                    cidString: cidString
+                )
+                if !channelPayload.hasMore {
+                    self.syncLock.lock()
+                    if self.successfulSyncScopes.insert(cidString).inserted {
+                        self.pendingSyncReadinessScopes.insert(cidString)
+                    }
+                    self.successfulSyncDemand[cidString] = requestedDemands[cidString]
+                    self.syncLock.unlock()
+                }
+            } catch {
+                self.sessionProgress.markPartial()
+                failedScopes.insert(cidString)
+                let diagnosticId: String?
+                if case E2eeDurableInboxError.duplicateEventPayloadMismatch(let eventId) = error {
+                    diagnosticId = eventId
+                } else {
+                    diagnosticId = channelPayload.events.first?.eventId
+                }
+                if let diagnosticId {
+                    MlsIncomingTrace.record(.scopePageFailed, uuid: diagnosticId, ciphertext: nil, error: error)
+                }
+                if case .invalidPagination = error as? E2eeDurableInboxError,
+                   channelPayload.nextCursor != nil,
+                   let original = cursors[cidString],
+                   (materializationRetries[cidString] ?? 0) < 3 {
+                    retryCursors[cidString] = original
+                    nextRetries[cidString] = (materializationRetries[cidString] ?? 0) + 1
+                    log.warning("[E2eSync] state=page_materialization_pending action=retry_same_cursor", subsystems: .mls)
+                    continue
+                }
+                let repairCategory: String
+                switch error as? E2eeDurableInboxError {
+                case .backlogLimitExceeded(let scopeCid, let scopePending, let accountPending):
+                    repairCategory = "durable_backlog_limit"
+                    log.error(
+                        "[E2eTelemetry] durable_inbox_backlog_rejected scope_pending=\(scopePending) account_pending=\(accountPending)",
+                        subsystems: .mls
+                    )
+                case .pageTooLarge(let scopeCid, let rawBytes, let maximumRawBytes):
+                    repairCategory = "durable_page_too_large"
+                    log.error(
+                        "[E2eTelemetry] durable_inbox_page_rejected page_raw_bytes=\(rawBytes) maximum_raw_bytes=\(maximumRawBytes)",
+                        subsystems: .mls
+                    )
+                default:
+                    repairCategory = "page_persistence_failed"
+                }
+                do {
+                    try self.durableInboxStore.recordRepairIssue(
+                        accountId: accountId,
+                        scopeCid: cidString,
+                        eventId: nil,
+                        category: repairCategory,
+                        details: String(describing: error)
+                    )
+                } catch {
+                    log.error(
+                        "[E2eSync] state=page_repair_persist_failed "
+                            + PrivacySafeLogMetadata.errorFields(error),
+                        subsystems: .mls
+                    )
+                }
+                log.error(
+                    "[E2eSync] state=page_persist_failed \(PrivacySafeLogMetadata.errorFields(error))",
+                    subsystems: .mls
+                )
+            }
+        }
+
+        publishCompletedSyncScopes(owner: owner)
+        var remaining = retryCursors
+        for (cid, ch) in payload.channels where ch.hasMore && !failedScopes.contains(cid) {
+            if let next = nextCursors[cid] { remaining[cid] = next }
+        }
+        guard !remaining.isEmpty else {
+            syncNextInitialBatchOrFinish()
+            return
+        }
+        if retryCursors.isEmpty {
+            syncPage(cursors: remaining, materializationRetries: nextRetries)
+        } else {
+            let retryPage = remaining
+            let retryCounts = nextRetries
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+                guard let self, self.sessionProgress.owns(owner), self.mlsClient.userId == accountId else { return }
+                self.syncLock.lock()
+                let stillSyncing = self.isSyncing
+                self.syncLock.unlock()
+                guard stillSyncing else { return }
+                self.syncPage(cursors: retryPage, materializationRetries: retryCounts)
             }
         }
     }
@@ -4416,13 +4528,18 @@ class E2eRepository: EventsControllerDelegate {
             return
         }
 
+        let owner = sessionProgress.owner
         let scopeCids = Set(removed.events.map(\.cid))
         let operation = BlockOperation { [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionProgress.owns(owner), self.mlsClient.userId == accountId else {
+                completion(.failure(MlsMutationExecutorError.operationCancelled))
+                return
+            }
             do {
                 var channelCids: Set<ChannelId> = []
                 var cleanedScopeCids: Set<String> = []
                 var removalBoundaries: [String: ScopeSyncCursorPayload] = [:]
+                var retiredGroups: [ChannelId: Date] = [:]
 
                 for event in removed.events {
                     let cidString = event.cid
@@ -4430,13 +4547,12 @@ class E2eRepository: EventsControllerDelegate {
                         throw E2eeSyncApplyError.unsupportedEvent(type: "invalid removed cid: \(cidString)")
                     }
 
-                    // A stale tombstone still contributes to the user-scoped cursor but must not
-                    // delete state created by a later rejoin.
-                    if self.isRemovalStale(
-                        cidString: cidString,
-                        removedAt: event.removedAt,
-                        removalType: event.removalType
-                    ) {
+                    guard let removedAt = event.removedAt, let removalDate = Self.parseRemovedAt(removedAt) else {
+                        throw E2eeDurableInboxError.invalidRemovedPagination
+                    }
+                    let disposition = self.removedChannelDisposition(cid: cid, removedAt: removalDate,
+                                                                    removalType: event.removalType)
+                    if disposition == .keep {
                         log.info("mls_scope_trace stage=removed_ignored cid=\(cidString) event_id=\(event.eventId ?? Self.zeroEventId) created_at=\(event.removedAt ?? "invalid")", subsystems: .mls)
                         log.debug(
                             "[E2eSync] state=removal_skipped reason=rejoined removal_type=\(event.removalType ?? "unknown")",
@@ -4445,15 +4561,22 @@ class E2eRepository: EventsControllerDelegate {
                         continue
                     }
 
-                    guard let removedAt = event.removedAt, Self.parseRemovedAt(removedAt) != nil else {
-                        throw E2eeDurableInboxError.invalidRemovedPagination
+                    if disposition == .retireOldGroup {
+                        // An interrupted successor Welcome can have a staged record while no group
+                        // is loaded. Preserve that recovery state and the new membership.
+                        if self.mlsClient.isGroupLoaded(cid: cidString) {
+                            try self.mlsClient.deleteGroup(cid: cidString)
+                        }
+                        retiredGroups[cid] = removalDate
+                        log.debug("[E2eSync] state=old_mls_group_retired reason=newer_membership", subsystems: .mls)
+                        continue
                     }
 
                     log.debug(
                         "[E2eSync] state=removed_cleanup_started removal_type=\(event.removalType ?? "unknown")",
                         subsystems: .mls
                     )
-                    if self.mlsClient.isGroupLoaded(cid: cidString) {
+                    if self.mlsClient.isGroupLoaded(cid: cidString) || self.mlsClient.hasRetiredLegacyBinding(cid: cidString) {
                         try self.performMlsMutation(cidString: cidString) {
                             try self.mlsClient.deleteGroup(cid: cidString)
                         }
@@ -4475,11 +4598,13 @@ class E2eRepository: EventsControllerDelegate {
                     channelCids: channelCids,
                     scopeCids: cleanedScopeCids,
                     removalBoundaries: removalBoundaries,
-                    nextCursor: nextCursor
+                    nextCursor: nextCursor,
+                    retiredGroups: retiredGroups
                 )
 
                 self.durableApplyLock.lock()
                 self.blockedDurableScopes.subtract(cleanedScopeCids)
+                self.blockedDurableScopes.subtract(retiredGroups.keys.map(\.rawValue))
                 self.durableApplyLock.unlock()
 
                 // Rollback-only mirrors for app versions predating the durable checkpoint.
@@ -4845,6 +4970,11 @@ class E2eRepository: EventsControllerDelegate {
                 cidString: cidString
             )
             switch disposition {
+            case .awaitingWelcomeAdmission:
+                return .blocked
+            case .obsoleteWelcome:
+                try durableInboxStore.discardUnappliedWelcomes(accountId: accountId, scopeCid: cidString,
+                    through: event.createdAt, eventId: event.eventId)
             case .application(.decrypted):
                 try durableInboxStore.markApplicationPersistenceCompleted(
                     accountId: accountId, scopeCid: cidString, eventId: event.eventId
@@ -5086,6 +5216,9 @@ class E2eRepository: EventsControllerDelegate {
                     } else if case .preJoinEncryptedUpdate(let generation) = disposition {
                         try self.durableInboxStore.markApplied(accountId: accountId, scopeCid: cidString,
                             envelope: event, preJoinEncryptedUpdateGeneration: generation)
+                    } else if case .obsoleteWelcome = disposition {
+                        try self.durableInboxStore.discardUnappliedWelcomes(accountId: accountId, scopeCid: cidString,
+                            through: event.createdAt, eventId: event.eventId)
                     } else if case .requiresCursorAdvance = disposition {
                         try self.durableInboxStore.markApplied(
                             accountId: accountId,
@@ -5333,8 +5466,10 @@ class E2eRepository: EventsControllerDelegate {
             try handleMemberRemovedSyncEvent(data, cid: cid, removedAt: createdAt)
         case .inviteAccepted(let data, _):
             handleInviteRespondSyncEvent(data, cid: cid, accepted: true)
-        case .inviteRejected(let data, _):
-            handleInviteRespondSyncEvent(data, cid: cid)
+        case .inviteRejected(let data, let rejectedAt):
+            if data.mlsEnabled, let userId = data.memberContainer.member?.userId {
+                try handleInviteRejection(cid: cid, userId: userId, rejectedAt: rejectedAt)
+            }
         case .inviteMessagingRejected(let data, _):
             handleInviteRespondSyncEvent(data, cid: cid)
         case .inviteMessagingSkipped(let data, _):
@@ -5642,7 +5777,7 @@ class E2eRepository: EventsControllerDelegate {
         }
 
         if targetUserId == mlsClient.userId {
-            if mlsClient.isGroupLoaded(cid: cidString) {
+            if mlsClient.isGroupLoaded(cid: cidString) || mlsClient.hasRetiredLegacyBinding(cid: cidString) {
                 try deleteGroup(cid: cidString)
             }
             try deleteGroups(cids: event.topicCids.map { $0.rawValue })
@@ -5762,13 +5897,14 @@ class E2eRepository: EventsControllerDelegate {
                 receipt: joinReceiptTraceStatus(for: cidString),
                 groupLoaded: groupLoaded
             )
-            if groupLoaded {
+            let needsCleanup = groupLoaded || mlsClient.hasRetiredLegacyBinding(cid: cidString)
+            if needsCleanup {
                 try deleteGroup(cid: cidString)
             }
             trace.info(
                 stage: "local_group_delete_finished",
                 source: "scope_sync",
-                result: groupLoaded ? "deleted" : "already_missing",
+                result: needsCleanup ? "deleted" : "already_missing",
                 receipt: joinReceiptTraceStatus(for: cidString),
                 groupLoaded: mlsClient.isGroupLoaded(cid: cidString)
             )
@@ -6362,7 +6498,21 @@ class E2eRepository: EventsControllerDelegate {
                 )
                 return .requiresCursorAdvance
             case .welcome:
-                
+                if let targets = data.targetUserIds, !targets.contains(accountId) { return .requiresCursorAdvance }
+                if let devices = data.targetDeviceIds, let device = mlsClient.currentDeviceId,
+                   !devices.contains(device) { return .requiresCursorAdvance }
+                let scope = try ChannelId(cid: cidString)
+                switch welcomeAdmission(in: scope, accountId: accountId, eventDate: envelope.createdAt,
+                    generation: data.groupGeneration, epoch: data.epoch) {
+                case .waiting:
+                    trace.info(stage: "welcome_deferred", source: "scope_sync", reason: "membership_pending",
+                               eventEpoch: data.epoch)
+                    return .awaitingWelcomeAdmission
+                case .obsolete:
+                    return .obsoleteWelcome
+                case .admitted:
+                    break
+                }
                 guard !self.shouldSkipWelcome(
                     cid: cidString,
                     incomingGeneration: data.groupGeneration
@@ -6386,28 +6536,6 @@ class E2eRepository: EventsControllerDelegate {
                     }
                     return .requiresCursorAdvance
                 }
-                if let targetUserIds = data.targetUserIds,
-                   let currentUserId = mlsClient.userId,
-                   !targetUserIds.contains(currentUserId) {
-                    trace.info(
-                        stage: "welcome_skipped",
-                        source: "scope_sync",
-                        protocolType: data.type.rawValue,
-                        result: "cursor_advance",
-                        reason: "not_targeted",
-                        receipt: joinReceiptTraceStatus(for: cidString),
-                        groupLoaded: mlsClient.isGroupLoaded(cid: cidString),
-                        targetedAtCurrentUser: false,
-                        eventEpoch: data.epoch
-                    )
-                    log.debug("[E2eSync] Skipping welcome not targeted at current user", subsystems: .mls)
-                    return .requiresCursorAdvance
-                }
-                if let targetDeviceIds = data.targetDeviceIds,
-                   let currentDeviceId = mlsClient.currentDeviceId,
-                   !targetDeviceIds.contains(currentDeviceId) {
-                    return .requiresCursorAdvance
-                }
                 trace.info(
                     stage: "welcome_processing",
                     source: "scope_sync",
@@ -6423,14 +6551,20 @@ class E2eRepository: EventsControllerDelegate {
                 }
                 let ratchetTree = try RatchetTree.fromBytes(data: Data(tree))
                 do {
-                    try mlsClient.joinWithWelcome(
+                    let group = try mlsClient.joinWithWelcome(
                         cid: cidString,
                         welcome: Data(welcome),
                         ratchetTree: ratchetTree,
                         generation: incomingGeneration,
-                        groupId: data.groupId.map { Data($0) }
+                        groupId: data.groupId.map { Data($0) },
+                        expectedEpoch: UInt64(exactly: data.epoch)
                     )
-                    try saveMlsGroupJoinedAtAndWait(cidString: cidString)
+                    let preparedLegacyWelcome = try mlsClient.hasPreparedLegacyWelcome(cid: cidString)
+                    try saveMlsGroupJoinedAtAndWait(cidString: cidString, epoch: group.epoch(),
+                        welcomeAt: envelope.createdAt, requireChannel: preparedLegacyWelcome)
+                    if preparedLegacyWelcome {
+                        try mlsClient.finishLegacyWelcomeActivation(cid: cidString, welcome: Data(welcome), epoch: group.epoch())
+                    }
                     try durableInboxStore.clearNoMatchingKeyPackageJoinPrerequisite(
                         accountId: accountId,
                         scopeCid: cidString
@@ -6514,18 +6648,12 @@ class E2eRepository: EventsControllerDelegate {
         return false
     }
     
-    /// Records the current timestamp as the moment this device joined the MLS group for the given channel.
-    /// Called after a successful external join or welcome-based join.
-    private func saveMlsGroupJoinedAt(cidString: String, completion: ((Error?) -> Void)? = nil) {
-        guard let epoch = try? mlsClient.loadGroup(with: cidString).epoch() else {
-            completion?(ClientError.Unexpected("Unable to persist Welcome join epoch."))
-            return
-        }
+    /// Records the server timestamp and first decryptable epoch of a successful Welcome.
+    private func saveMlsGroupJoinedAt(cidString: String, epoch: UInt64, welcomeAt: Date,
+                                      completion: @escaping (Error?) -> Void) {
         database.write { session in
-            guard let cid = try? ChannelId(cid: cidString),
-                  let dto = session.channel(cid: cid) else { return }
-            dto.mlsGroupJoinedAt = Date().bridgeDate
-            dto.mlsFirstDecryptableEpoch = NSNumber(value: epoch)
+            try self.persistWelcomeAnchor(in: session, cidString: cidString, epoch: epoch,
+                welcomeAt: welcomeAt, requireChannel: false)
         } completion: { error in
             if let error {
                 log.error(
@@ -6534,18 +6662,26 @@ class E2eRepository: EventsControllerDelegate {
                     subsystems: .mls
                 )
             }
-            completion?(error)
+            completion(error)
         }
     }
 
-    private func saveMlsGroupJoinedAtAndWait(cidString: String) throws {
-        let epoch = try mlsClient.loadGroup(with: cidString).epoch()
+    private func saveMlsGroupJoinedAtAndWait(cidString: String, epoch: UInt64, welcomeAt: Date,
+                                             requireChannel: Bool) throws {
         try database.writeAndWait { session in
-            guard let cid = try? ChannelId(cid: cidString),
-                  let dto = session.channel(cid: cid) else { return }
-            dto.mlsGroupJoinedAt = Date().bridgeDate
-            dto.mlsFirstDecryptableEpoch = NSNumber(value: epoch)
+            try self.persistWelcomeAnchor(in: session, cidString: cidString, epoch: epoch,
+                welcomeAt: welcomeAt, requireChannel: requireChannel)
         }
+    }
+
+    private func persistWelcomeAnchor(in session: DatabaseSession, cidString: String, epoch: UInt64, welcomeAt: Date,
+                                      requireChannel: Bool) throws {
+        guard let cid = try? ChannelId(cid: cidString), let dto = session.channel(cid: cid) else {
+            if requireChannel { throw ClientError.Unexpected("Channel is missing for prepared Welcome.") }
+            return
+        }
+        dto.mlsGroupJoinedAt = welcomeAt.bridgeDate
+        dto.mlsFirstDecryptableEpoch = NSNumber(value: epoch)
     }
 
     private func backfillFirstDecryptableEpochIfNeeded(
@@ -6904,7 +7040,8 @@ class E2eRepository: EventsControllerDelegate {
         guard Int(group.epoch()) == record.epoch + 1 else { throw ClientError.Unexpected("Membership epoch mismatch") }
         try mlsClient.saveState(of: group)
         try database.writeAndWait { session in
-            for userId in record.ghosts where group.membersByUserId(userId: userId).isEmpty {
+            for userId in record.ghosts where group.membersByUserId(userId: userId).isEmpty
+                || (record.action == "add" && record.targets.contains(userId)) {
                 session.deletePendingRemoveMember(userId: userId, channelCid: record.cid)
             }
         }
@@ -6922,8 +7059,8 @@ class E2eRepository: EventsControllerDelegate {
     /// A delayed removal cannot delete a group or queue a ghost after a newer re-add.
     private func isObsoleteMemberRemoval(cid: ChannelId, userId: String, removedAt: Date) -> Bool {
         var newerActiveMembership = false
-        database.viewContext.performAndWait {
-            let channel = ChannelDTO.load(cid: cid, context: database.viewContext)
+        e2eReadContext.performAndWait {
+            let channel = ChannelDTO.load(cid: cid, context: e2eReadContext)
             newerActiveMembership = channel?.members.contains(where: { member in
                 member.user.userId == userId && Self.hasNewerActiveMembership(
                     memberCreatedAt: member.memberCreatedAt?.bridgeDate,
@@ -7141,6 +7278,60 @@ class E2eRepository: EventsControllerDelegate {
         replaceRetainedGroup: Bool = false,
         completion: @escaping (Error?) -> Void
     ) {
+        let assertOwner = captureHistorySessionOwner()
+        let identity = mlsClient.identity
+        attemptExternalJoin(cid: cid, retriesRemaining: retriesRemaining,
+                            requiresActiveMemberRecovery: requiresActiveMemberRecovery,
+                            replaceRetainedGroup: replaceRetainedGroup) { [weak self] error in
+            guard let self, let head = error as? ExternalJoinHeadConflict else {
+                completion(error)
+                return
+            }
+            let scope = cid.rawValue
+            let retry = ExternalJoinRefresh(head: head, assertOwner: { [weak self] in
+                try assertOwner()
+                guard let self, self.mlsClient.identity === identity,
+                      self.observedScopeMembership(scope) == true else {
+                    throw ClientError.Unexpected("External join refresh lost its membership or owner.")
+                }
+            })
+            // The refresh uses the same admission path and the original completion. A second
+            // head conflict cannot re-enter this wrapper or reserve another successor.
+            self.attemptExternalJoin(cid: cid, retriesRemaining: 0,
+                                     requiresActiveMemberRecovery: requiresActiveMemberRecovery,
+                                     replaceRetainedGroup: replaceRetainedGroup, refresh: retry,
+                                     completion: completion)
+        }
+    }
+
+    private struct ExternalJoinHeadConflict: Error {
+        let generation: UInt64
+        let attemptedEpoch: UInt64
+        let groupId: Data?
+    }
+
+    private struct ExternalJoinRefresh {
+        let head: ExternalJoinHeadConflict
+        let assertOwner: () throws -> Void
+    }
+
+    private func requireFreshExternalJoinOwner(_ cid: String, refresh: ExternalJoinRefresh) throws {
+        try refresh.assertOwner()
+        guard let accountId = mlsClient.userId,
+              mlsClient.loadPendingGenerationJoin(cid: cid) == nil,
+              try durableInboxStore.localJoinReceiptProof(accountId: accountId, scopeCid: cid) == nil else {
+            throw ClientError.Unexpected("Another external join owns the scope.")
+        }
+    }
+
+    private func attemptExternalJoin(
+        cid: ChannelId,
+        retriesRemaining: Int,
+        requiresActiveMemberRecovery: Bool,
+        replaceRetainedGroup: Bool,
+        refresh: ExternalJoinRefresh? = nil,
+        completion: @escaping (Error?) -> Void
+    ) {
         let trace = E2eeJoinTrace.Context(cid: cid.rawValue)
         trace.info(
             stage: "external_join_started",
@@ -7149,7 +7340,18 @@ class E2eRepository: EventsControllerDelegate {
             groupLoaded: mlsClient.isGroupLoaded(cid: cid.rawValue),
             retriesRemaining: retriesRemaining
         )
-        if (!replaceRetainedGroup || hasLocalJoinReceipt(for: cid.rawValue)),
+        if let refresh {
+            do {
+                let welcomeInstalled = try performMlsMutation(cidString: cid.rawValue) {
+                    try self.requireFreshExternalJoinOwner(cid.rawValue, refresh: refresh)
+                    return !replaceRetainedGroup && self.mlsClient.isGroupLoaded(cid: cid.rawValue)
+                        && !self.mlsClient.hasNonOperationalGroup(cid: cid.rawValue)
+                }
+                if welcomeInstalled { completion(nil); return }
+            } catch { completion(error); return }
+            trace.info(stage: "external_join_retry_scheduled", source: "external_join",
+                       reason: "head_conflict", localEpoch: refresh.head.attemptedEpoch)
+        } else if (!replaceRetainedGroup || hasLocalJoinReceipt(for: cid.rawValue)),
            recoverExternalJoinIfNeeded(cid: cid, completion: completion) {
             trace.info(
                 stage: "external_join_recovery_selected",
@@ -7171,11 +7373,32 @@ class E2eRepository: EventsControllerDelegate {
             guard let self else {
                 return
             }
+            if let refresh {
+                do {
+                    let welcomeInstalled = try self.performMlsMutation(cidString: cid.rawValue) {
+                        try self.requireFreshExternalJoinOwner(cid.rawValue, refresh: refresh)
+                        return !replaceRetainedGroup && self.mlsClient.isGroupLoaded(cid: cid.rawValue)
+                            && !self.mlsClient.hasNonOperationalGroup(cid: cid.rawValue)
+                    }
+                    if welcomeInstalled { completion(nil); return }
+                } catch { completion(error); return }
+            }
             switch result {
             case .success(let groupInfo):
                 guard groupInfo.isValidExternalJoinIdentity(installedGeneration: self.groupGeneration(for: cid)) else {
                     completion(ClientError("Invalid external join generation identity."))
                     return
+                }
+                if let refresh {
+                    let groupId = groupInfo.groupId.map { Data($0) }
+                    guard !groupInfo.isStale,
+                          UInt64(groupInfo.groupGeneration) == refresh.head.generation,
+                          UInt64(groupInfo.epoch) >= refresh.head.attemptedEpoch,
+                          groupId == refresh.head.groupId
+                            || (refresh.head.generation == 0 && groupId == Data(cid.rawValue.utf8)) else {
+                        completion(ClientError.Unexpected("External join refresh did not advance the rejected group head."))
+                        return
+                    }
                 }
                 trace.info(
                     stage: "group_info_received",
@@ -7228,7 +7451,7 @@ class E2eRepository: EventsControllerDelegate {
                         subsystems: .mls
                     )
                     DispatchQueue.global().asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
-                        self?.externalJoinChannel(cid: cid, retriesRemaining: retriesRemaining - 1, requiresActiveMemberRecovery: requiresActiveMemberRecovery, replaceRetainedGroup: replaceRetainedGroup, completion: completion)
+                        self?.attemptExternalJoin(cid: cid, retriesRemaining: retriesRemaining - 1, requiresActiveMemberRecovery: requiresActiveMemberRecovery, replaceRetainedGroup: replaceRetainedGroup, completion: completion)
                     }
                     return
                 }
@@ -7241,6 +7464,10 @@ class E2eRepository: EventsControllerDelegate {
                     // Re-check inside the mutation executor: a queued Welcome may have created
                     // the group while the group_info request was in flight.
                     let externalJoinResult: ExternalJoinResult? = try performMlsMutation(cidString: cid.rawValue) {
+                        let groupId = groupInfo.groupId.map { Data($0) }
+                            ?? (refresh == nil ? nil : Data(cid.rawValue.utf8))
+                        let targetEpoch = refresh.map { _ in UInt64(groupInfo.epoch) + 1 }
+                        if let refresh { try self.requireFreshExternalJoinOwner(cid.rawValue, refresh: refresh) }
                         if replaceRetainedGroup {
                             guard requiresActiveMemberRecovery,
                                   let retained = try? self.mlsClient.loadGroup(with: cid.rawValue),
@@ -7250,14 +7477,17 @@ class E2eRepository: EventsControllerDelegate {
                                         && retained.epoch() <= UInt64(groupInfo.epoch)) else {
                                 throw ClientError.Unexpected("Retained recovery is not authorized.")
                             }
+                        } else if self.mlsClient.isGroupLoaded(cid: cid.rawValue) {
+                            return nil
+                        }
+                        if let targetEpoch {
                             return try self.mlsClient.externalJoinIsolated(cid: cid.rawValue,
                                 generation: UInt64(groupInfo.groupGeneration), groupInfo: groupInfo.groupInfo.data,
-                                expectedGroupId: groupInfo.groupId.map { Data($0) })
+                                expectedGroupId: groupId, expectedTargetEpoch: targetEpoch)
                         }
-                        guard !self.mlsClient.isGroupLoaded(cid: cid.rawValue) else { return nil }
                         return try self.mlsClient.externalJoinIsolated(cid: cid.rawValue,
                             generation: UInt64(groupInfo.groupGeneration), groupInfo: groupInfo.groupInfo.data,
-                            expectedGroupId: groupInfo.groupId.map { Data($0) })
+                            expectedGroupId: groupId)
                     }
                     guard let externalJoinResult else {
                         trace.info(
@@ -7295,7 +7525,7 @@ class E2eRepository: EventsControllerDelegate {
                     // External Join stages into an isolated provider. A loaded live group
                     // belongs to an independently accepted Welcome/recovery and must survive
                     // a candidate/discovery failure, including a Welcome queued at this boundary.
-                    guard self.mlsRolloutControls.groupInfoRepairEnabled else {
+                    guard refresh == nil, self.mlsRolloutControls.groupInfoRepairEnabled else {
                         completion(error)
                         return
                     }
@@ -7317,7 +7547,7 @@ class E2eRepository: EventsControllerDelegate {
                        let delaySeconds = self.groupInfoRepairCoordinator.retryDelay(attempt: retryAttempt) {
                         self.groupInfoRepairCoordinator.emitRetryable(cid: cid.rawValue, delay: delaySeconds)
                         DispatchQueue.global().asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
-                            self?.externalJoinChannel(
+                            self?.attemptExternalJoin(
                                 cid: cid,
                                 retriesRemaining: retriesRemaining - 1,
                                 requiresActiveMemberRecovery: requiresActiveMemberRecovery,
@@ -7798,9 +8028,21 @@ class E2eRepository: EventsControllerDelegate {
                         throw ClientError.Unexpected("External join outcome unknown or inconsistent")
                     }
                     if receipt.state == "rejected", receipt.rejection_reason == "head_conflict", receipt.rejected_at != nil {
-                        guard self?.mlsClient.removePendingGenerationJoin(cid: cid.rawValue, expected: frozen) == true else { throw ClientError("External join rejection owner changed") }
-                        try self?.durableInboxStore.discardLocalJoinReceipt(accountId: account, scopeCid: cid.rawValue)
-                        throw ClientError.Unexpected("External join head conflict")
+                        guard let self, let deviceOwner else { throw ClientError("External join rejection owner changed") }
+                        try self.performMlsMutation(cidString: cid.rawValue) {
+                            try current()
+                            // If the app stops between writes, the durable candidate can still
+                            // re-query its exact rejection before another operation is prepared.
+                            try self.durableInboxStore.discardLocalJoinReceipt(accountId: account, scopeCid: cid.rawValue,
+                                expected: .init(commitHash: Data(SHA256.hash(data: commit)), epoch: frozen.epoch,
+                                                requestDeviceId: deviceOwner, status: .prepared))
+                            try current()
+                            guard self.mlsClient.removePendingGenerationJoin(cid: cid.rawValue, expected: frozen) else {
+                                throw ClientError("External join rejection retirement failed")
+                            }
+                        }
+                        throw ExternalJoinHeadConflict(generation: frozen.generation, attemptedEpoch: frozen.epoch,
+                                                       groupId: frozen.generation == 0 ? nil : frozen.groupId)
                     }
                     guard receipt.state == "accepted", receipt.event_id != nil else {
                         throw ClientError.Unexpected("External join outcome unknown")
@@ -8479,7 +8721,7 @@ class E2eRepository: EventsControllerDelegate {
     public func deleteGroups(cids: [String]) throws {
         try performMlsMutation(cidStrings: Set(cids)) {
             for cid in cids {
-                if self.mlsClient.isGroupLoaded(cid: cid) {
+                if self.mlsClient.isGroupLoaded(cid: cid) || self.mlsClient.hasRetiredLegacyBinding(cid: cid) {
                     try self.mlsClient.deleteGroup(cid: cid)
                 }
                 self.advanceE2eSyncCursor(for: cid)

@@ -7,10 +7,19 @@ import Foundation
 /// A middleware which saves the incoming data from the Event to the database.
 struct EventDataProcessorMiddleware: EventMiddleware {
     func handle(event: Event, session: DatabaseSession) -> Event? {
-        if let removed = event as? MemberRemovedEventDTO,
-           let member = session.member(userId: removed.member.userId, cid: removed.cid),
+        let removal: (cid: ChannelId, userId: String, at: Date)?
+        switch event {
+        case let removed as MemberRemovedEventDTO:
+            removal = (removed.cid, removed.member.userId, removed.createdAt)
+        case let rejected as NotificationInviteRejectedEventDTO:
+            removal = (rejected.cid, rejected.member.userId, rejected.createdAt)
+        default:
+            removal = nil
+        }
+        if let removal,
+           let member = session.member(userId: removal.userId, cid: removal.cid),
            let joinedAt = member.memberCreatedAt?.bridgeDate,
-           joinedAt > removed.createdAt,
+           joinedAt > removal.at,
            member.isJoined || member.channelRoleRaw == MemberRole.pending.rawValue {
             // This must precede saveEvent: the old payload would overwrite the newer
             // membership timestamp before MemberEventMiddleware can compare it.

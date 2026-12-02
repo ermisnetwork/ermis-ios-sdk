@@ -369,7 +369,9 @@ final class MlsGenerationRebootstrapTests: XCTestCase {
         let suite="lor-history-"+UUID().uuidString
         let defaults=try XCTUnwrap(UserDefaults(suiteName:suite))
         defer {defaults.removePersistentDomain(forName:suite);try? FileManager.default.removeItem(at:root)}
-        let client=MlsClient(storageFolderURL:root,userDefaults:defaults);try client.setup(with:"bob")
+        let deviceStore = MlsDeviceIdStore(defaults: defaults, legacyDefaults: defaults,
+            secureStore: MlsPersistenceTests.DeviceIdSecureStore())
+        let client=MlsClient(storageFolderURL:root,deviceIdStore:deviceStore,userDefaults:defaults);try client.setup(with:"bob")
         let original=try XCTUnwrap(client.provider),bob=try XCTUnwrap(client.identity)
         let sender=Provider(),alice=try Identity(provider:sender,userId:"alice"),cid="team:project:retained-history"
         let old=try Group.createWithCid(provider:sender,founder:alice,cid:cid)
@@ -383,7 +385,7 @@ final class MlsGenerationRebootstrapTests: XCTestCase {
         let candidate=try client.prepareRebootstrapCandidate(operationId:op,groupId:newId,keyPackages:[])
         try client.activateRebootstrapCandidate(cid:cid,generation:1,operationId:op,candidate:candidate)
         try client.reset()
-        let reopened=MlsClient(storageFolderURL:root,userDefaults:defaults);try reopened.setup(with:"bob")
+        let reopened=MlsClient(storageFolderURL:root,deviceIdStore:deviceStore,userDefaults:defaults);try reopened.setup(with:"bob")
         let before=try reopened.loadGroup(cid:cid,generation:1,groupId:newId)
         XCTAssertEqual(before.groupId(),newId)
         let first=try reopened.processRetainedHistoricalApplication(data:cipher,cid:cid,generation:0)
@@ -394,7 +396,7 @@ final class MlsGenerationRebootstrapTests: XCTestCase {
         XCTAssertThrowsError(try reopened.processRetainedHistoricalApplication(data:cipher,cid:cid,generation:2))
         XCTAssertThrowsError(try reopened.processRetainedHistoricalApplication(data:cipher,cid:"messaging:foreign",generation:0))
         try reopened.reset()
-        let third=MlsClient(storageFolderURL:root,userDefaults:defaults);try third.setup(with:"bob")
+        let third=MlsClient(storageFolderURL:root,deviceIdStore:deviceStore,userDefaults:defaults);try third.setup(with:"bob")
         XCTAssertEqual(try third.processRetainedHistoricalApplication(data:cipher,cid:cid,generation:0).payload.text,"unseen old history")
         XCTAssertEqual(third.loadGenerationMarker(cid:cid)?.generation,1)
 

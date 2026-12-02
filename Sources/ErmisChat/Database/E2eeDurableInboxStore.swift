@@ -690,7 +690,7 @@ final class E2eeDurableInboxStore {
         }
     }
 
-    func discardLocalJoinReceipt(accountId: String, scopeCid: String) throws {
+    func discardLocalJoinReceipt(accountId: String, scopeCid: String, expected: LocalJoinReceiptProof? = nil) throws {
         try database.writeAndWait { context in
             guard let context = context as? NSManagedObjectContext else {
                 throw ClientError.Unexpected("Core Data writer context is unavailable.")
@@ -700,6 +700,14 @@ final class E2eeDurableInboxStore {
                 scopeCid: scopeCid,
                 context: context
             ) {
+                if let expected {
+                    guard receipt.commitHash == expected.commitHash,
+                          UInt64(exactly: receipt.epoch) == expected.epoch,
+                          receipt.requestDeviceId == expected.requestDeviceId,
+                          receipt.status == expected.status.rawValue else {
+                        throw ClientError.Unexpected("External join receipt changed before discard.")
+                    }
+                }
                 context.delete(receipt)
             }
         }
@@ -1155,7 +1163,8 @@ final class E2eeDurableInboxStore {
         channelCids: Set<ChannelId>,
         scopeCids: Set<String>,
         removalBoundaries: [String: ScopeSyncCursorPayload],
-        nextCursor: RemovedSyncCursorPayload
+        nextCursor: RemovedSyncCursorPayload,
+        retiredGroups: [ChannelId: Date] = [:]
     ) throws {
         guard Set(removalBoundaries.keys) == scopeCids else {
             throw E2eeDurableInboxError.invalidRemovedPagination
@@ -1166,6 +1175,24 @@ final class E2eeDurableInboxStore {
             }
 
             session.removeChannels(cids: channelCids)
+
+            for (cid, removedAt) in retiredGroups where !channelCids.contains(cid) {
+                if let channel = session.channel(cid: cid),
+                   let joinedAt = channel.mlsGroupJoinedAt?.bridgeDate, joinedAt <= removedAt {
+                    channel.mlsGroupJoinedAt = nil
+                    channel.mlsFirstDecryptableEpoch = nil
+                    channel.mlsFirstDecryptableCursorCreatedAt = nil
+                    channel.mlsFirstDecryptableCursorEventId = nil
+                }
+                // Drop only unapplied envelopes from the old membership. The pending invitation
+                // and any already-queued successor Welcome remain durable.
+                let stale = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+                stale.predicate = NSPredicate(
+                    format: "accountId == %@ AND scopeCid == %@ AND appliedAt == nil AND createdAt < %@",
+                    accountId, cid.rawValue, removedAt as NSDate
+                )
+                try context.fetch(stale).forEach(context.delete)
+            }
 
             if !scopeCids.isEmpty {
                 let inboxRequest = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
@@ -1376,6 +1403,30 @@ final class E2eeDurableInboxStore {
             return E2eSyncEventEnvelope.canonicalScopeSyncOrder(envelope, exact)
         }
         return true
+    }
+
+    /// Discard a declined or superseded Welcome without recording it as installed or applied.
+    func discardUnappliedWelcomes(accountId: String, scopeCid: String, through date: Date, eventId: String? = nil) throws {
+        try database.writeAndWait { session in
+            guard let context = session as? NSManagedObjectContext else {
+                throw ClientError.Unexpected("Core Data writer context is unavailable.")
+            }
+            let request = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+            var predicates = [NSPredicate(format: "accountId == %@ AND scopeCid == %@ AND appliedAt == nil",
+                accountId, scopeCid)]
+            if let eventId {
+                predicates.append(NSPredicate(format: "eventId == %@", eventId))
+            } else {
+                predicates.append(NSPredicate(format: "createdAt <= %@", date as NSDate))
+            }
+            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+            for row in try context.fetch(request) {
+                let envelope = try JSONDecoder.default.decode(E2eSyncEventEnvelope.self, from: row.rawEnvelope)
+                if case .protocol(let data) = envelope.event, data.type == .welcome {
+                    context.delete(row)
+                }
+            }
+        }
     }
 
     /// Advances the apply cursor only after complete durable event proof.

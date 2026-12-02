@@ -61,6 +61,13 @@ final class FirstLoginReadinessTests: XCTestCase {
         var submitted: [String: Any]?
         var holdSubmission = false, holdReceipt = false
         var receiptAcceptedAt: UInt64?
+        private var k11Heads = 0
+        var k11HeadReads: Int { lock.lock(); defer { lock.unlock() }; return k11Heads }
+        var onK11Head: (() throws -> [String: Any])?
+        var holdK11Refresh = false
+        var k11HeadReply: (() -> Void)?
+        var onK11Post: (([String: Any], Int) throws -> Error)?
+        var onK11Receipt: ((String, [String: Any]?) -> [String: Any])?
         var corruptReceiptContext = false
         var submitReply: (() -> Void)?, receiptReply: (() -> Void)?
         let commitEventId = "00000000-0000-4000-8000-000000000010"
@@ -149,11 +156,26 @@ final class FirstLoginReadinessTests: XCTestCase {
                     lock.lock(); syncReply = send; lock.unlock()
                 } else { send() }
             case .getGroupInfo:
+                if let onK11Head {
+                    lock.lock(); k11Heads += 1; let shouldHold = holdK11Refresh && k11Heads > 1; lock.unlock()
+                    do {
+                        let head = try onK11Head()
+                        if shouldHold {
+                            lock.lock(); k11HeadReply = { reply(head) }; lock.unlock()
+                        } else { reply(head) }
+                    } catch { completion(.failure(error)) }
+                    return
+                }
                 if let groupInfo { reply(groupInfo) } else { completion(.failure(ClientError("No fixture GroupInfo"))) }
             case .externalJoin:
                 do {
                     let bytes = try XCTUnwrap(endpoint.body as? Data)
                     let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                    if let onK11Post {
+                        lock.lock(); joins += 1; submitted = object; let ordinal = joins; lock.unlock()
+                        completion(.failure(try onK11Post(object, ordinal)))
+                        return
+                    }
                     try onSubmission?(object)
                     lock.lock(); joins += 1; submitted = object; lock.unlock()
                     let send = { completion(.failure(URLError(.timedOut))) }
@@ -163,6 +185,7 @@ final class FirstLoginReadinessTests: XCTestCase {
                 let operation = String(path.split(separator: "/").last ?? "")
                 let receiptCid = (groupInfo?["channel"] as? [String: Any])?["cid"] as? String ?? ""
                 lock.lock(); let saved = submitted; lock.unlock()
+                if let onK11Receipt { reply(onK11Receipt(operation, saved)); return }
                 let send = {
                     guard let saved else { reply(["version": 1, "operation_id": operation, "cid": receiptCid, "state": "outcome_unknown"]); return }
                     let hash: (String) -> String = { key in
@@ -271,8 +294,9 @@ final class FirstLoginReadinessTests: XCTestCase {
                     "mls_ciphertext": cipher.base64EncodedString(), "mls_epoch": group.epoch(), "group_generation": 0,
                     "e2ee_group_id": cid]]
         }
-        func welcome(_ client: MlsClient, user: String, at: String) throws -> ([String: Any], Data, RatchetTree) {
-            let add = try group.addMembers(provider: provider, sender: identity, newMembers: [KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))])
+        func welcome(_ client: MlsClient, user: String, at: String, keyPackage: KeyPackage? = nil) throws -> ([String: Any], Data, RatchetTree) {
+            let target = try keyPackage ?? KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))
+            let add = try group.addMembers(provider: provider, sender: identity, newMembers: [target])
             try group.mergePendingCommit(provider: provider); try group.saveState(provider: provider)
             let welcome = try XCTUnwrap(add.welcome), tree = group.exportRatchetTree()
             let event: [String: Any] = ["event_id": "00000000-0000-4000-8000-000000000002", "created_at": at, "type": "protocol",
@@ -638,6 +662,164 @@ final class FirstLoginReadinessTests: XCTestCase {
         }
     }
 
+    func testPendingWelcomeWaitsForConfirmedAccept() throws {
+        let cid = "team:project:pending-consent", id = try ChannelId(cid: cid), peer = try Peer(cid)
+        let formatter = ISO8601DateFormatter()
+        let welcomeAt = "2026-11-19T00:00:01Z"
+        var welcome: [String: Any] = [:]
+        let f = try fixture(rows: [], groups: [], prepare: { client in
+            welcome = try peer.welcome(client, user: self.user, at: welcomeAt).0
+        })
+        let pending = try payload([row(cid, role: "pending")]).channels[0]
+        try persistInvitationAccount(in: f)
+        try f.db.writeAndWait { session in
+            _ = try session.saveChannel(payload: pending, query: nil, cache: nil)
+        }
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        let welcomeId = try XCTUnwrap(welcome["event_id"] as? String)
+        try injectProtocol(welcome, cid: cid, into: f)
+        try injectProtocol(welcome, cid: cid, into: f)
+        awaitState(f) { (try? inbox.loadPendingEvents(accountId: self.user, scopeCid: cid).map(\.eventId)) == [welcomeId] }
+        XCTAssertFalse(f.client.isGroupLoaded(cid: cid))
+        XCTAssertNil(try inbox.applyCursor(accountId: user, scopeCid: cid))
+        XCTAssertTrue(f.api.synced.isEmpty)
+        XCTAssertEqual(f.api.externalJoins, 0)
+
+        let messageId = "00000000-0000-4000-8000-000000000003"
+        let message = try peer.message(messageId, at: "2026-11-19T00:00:02Z", text: "requires acceptance")
+        f.api.acceptedMembership = row(cid)
+        f.api.setEvents([welcome, message], scope: cid)
+        f.repo.loginTime = formatter.date(from: "2026-11-19T00:00:00Z")
+        let signal = E2eeInviteAcceptedSignalEvent(cid: id, targetUserId: user, topicCids: [])
+        f.repo.eventsController(EventsController(notificationCenter: f.center), didReceiveEvent: signal)
+        awaitState(f) { f.repo.readiness(for: id) == .ready }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 1)
+        XCTAssertEqual(try inbox.applyCursor(accountId: user, scopeCid: cid)?.eventId, messageId)
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: messageId, context: context)?.text, "requires acceptance")
+        }
+        XCTAssertEqual(f.api.externalJoins, 0)
+    }
+
+    func testReconnectAfterPeerAcceptReplaysRetainedWelcome() throws {
+        try assertReconnectAfterPeerAccept(retained: true)
+    }
+
+    func testReconnectAfterPeerAcceptFetchesMissedWelcomeBeforeExternalJoin() throws {
+        try assertReconnectAfterPeerAccept(retained: false)
+    }
+
+    private func assertReconnectAfterPeerAccept(retained: Bool) throws {
+        let cid = "team:project:offline-peer-accept", id = try ChannelId(cid: cid), peer = try Peer(cid)
+        let welcomeAt = "2026-11-19T00:00:01Z", messageAt = "2026-11-19T00:00:03Z"
+        var welcome: [String: Any] = [:]
+        var joined = row(cid)
+        var membership = try XCTUnwrap(joined["membership"] as? [String: Any])
+        membership["updated_at"] = "2026-11-19T00:00:02Z"
+        joined["membership"] = membership
+        let f = try fixture(rows: [joined], groups: [], prepare: { client in
+            welcome = try peer.welcome(client, user: self.user, at: welcomeAt).0
+        })
+        try persistInvitationAccount(in: f)
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        if retained {
+            let pending = try payload([row(cid, role: "pending")]).channels[0]
+            try f.db.writeAndWait { _ = try $0.saveChannel(payload: pending, query: nil, cache: nil) }
+            try injectProtocol(welcome, cid: cid, into: f)
+            awaitState(f) { (try? inbox.loadPendingEvents(accountId: self.user, scopeCid: cid).count) == 1 }
+        }
+        XCTAssertFalse(f.client.isGroupLoaded(cid: cid))
+        XCTAssertNil(try inbox.applyCursor(accountId: user, scopeCid: cid))
+        let sameTimeId = "00000000-0000-4000-8000-000000000001"
+        let messageId = "00000000-0000-4000-8000-000000000003"
+        let sameTime = try peer.message(sameTimeId, at: welcomeAt, text: "same timestamp as Welcome")
+        let message = try peer.message(messageId, at: messageAt, text: "after peer accepted offline")
+        f.api.setEvents([welcome, sameTime, message], scope: cid)
+        let zeroId = "00000000-0000-0000-0000-000000000000"
+        let expectedStart = retained ? welcomeAt : "2026-11-19T00:00:00Z"
+        let expectedDate = try XCTUnwrap(DateFormatter.Ermis.rfc3339Date(from: expectedStart))
+        f.api.syncPayload = { [api = f.api] body in
+            guard let cursor = body.cursors[cid],
+                  let after = DateFormatter.Ermis.rfc3339Date(from: cursor.createdAt) else {
+                XCTFail("Expected a first sync cursor")
+                return ["channels": [:]]
+            }
+            if api.synced.count == 1 {
+                XCTAssertEqual(after, expectedDate)
+                XCTAssertEqual(cursor.eventId, zeroId)
+            }
+            let events = (api.events[cid] ?? []).filter { row in
+                guard let raw = row["created_at"] as? String, let date = DateFormatter.Ermis.rfc3339Date(from: raw),
+                      let eventId = row["event_id"] as? String else { return false }
+                return date > after || (date == after && eventId > cursor.eventId)
+            }
+            let next = events.last.map { ["created_at": $0["created_at"], "event_id": $0["event_id"]] }
+            return ["channels": [cid: ["events": events, "has_more": false, "next_cursor": next as Any? ?? NSNull()]]]
+        }
+        f.repo.loginTime = ISO8601DateFormatter().date(from: "2026-11-19T00:00:00Z")
+        // Only the normal channel-list refresh is delivered. There is no accept websocket event.
+        f.updater.update(channelListQuery: query(), userId: user)
+        awaitState(f) { [.ready, .failed, .needsRetry, .infrastructureRetryable].contains(f.repo.readiness(for: id)) }
+        XCTAssertEqual(f.repo.readiness(for: id), .ready)
+        XCTAssertEqual(try inbox.applyCursor(accountId: user, scopeCid: cid)?.eventId, messageId)
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: sameTimeId, context: context)?.text, "same timestamp as Welcome")
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: messageId, context: context)?.text, "after peer accepted offline")
+        }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 1)
+        XCTAssertEqual(f.api.externalJoins, 0)
+    }
+
+    func testDeclineDropsPendingWelcomeAndNewInvitationCanJoin() throws {
+        let cid = "team:project:declined-consent", id = try ChannelId(cid: cid), peer = try Peer(cid)
+        let formatter = ISO8601DateFormatter()
+        var first: [String: Any] = [:]
+        var nextKeyPackage: KeyPackage?
+        let f = try fixture(rows: [], groups: [], prepare: { client in
+            first = try peer.welcome(client, user: self.user, at: "2026-11-19T00:00:01Z").0
+            nextKeyPackage = try KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))
+        })
+        let pending = try payload([row(cid, role: "pending")]).channels[0]
+        try persistInvitationAccount(in: f)
+        var reject: NotificationInviteRespondBackEvent?
+        try f.db.writeAndWait { session in
+            let channel = try session.saveChannel(payload: pending, query: nil, cache: nil)
+            let member = try XCTUnwrap(channel.membership)
+            reject = try NotificationInviteRespondBackEvent(topicCids: [], channel: channel.asModel(),
+                mlsEnabled: true, member: member.asModel(), respondBackType: .reject,
+                createdAt: XCTUnwrap(formatter.date(from: "2026-11-19T00:00:02Z")))
+        }
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        try injectProtocol(first, cid: cid, into: f)
+        awaitState(f) { (try? inbox.loadPendingEvents(accountId: self.user, scopeCid: cid).count) == 1 }
+        f.repo.eventsController(EventsController(notificationCenter: f.center), didReceiveEvent: try XCTUnwrap(reject))
+        awaitState(f) { (try? inbox.loadPendingEvents(accountId: self.user, scopeCid: cid).isEmpty) == true }
+        XCTAssertFalse(f.client.isGroupLoaded(cid: cid))
+        XCTAssertNil(try inbox.applyCursor(accountId: user, scopeCid: cid))
+        let oldLeaves = peer.group.membersByUserId(userId: user).map(\.index)
+        _ = try peer.group.removeMembers(provider: peer.provider, sender: peer.identity, memberIndices: oldLeaves)
+        try peer.group.mergePendingCommit(provider: peer.provider)
+        var (newWelcome, _, _) = try peer.welcome(f.client, user: user, at: "2026-11-19T00:00:03Z",
+                                                   keyPackage: XCTUnwrap(nextKeyPackage))
+        newWelcome["event_id"] = "00000000-0000-4000-8000-000000000004"
+        var accepted = row(cid)
+        var membership = try XCTUnwrap(accepted["membership"] as? [String: Any])
+        membership["created_at"] = "2026-11-19T00:00:03Z"
+        accepted["membership"] = membership
+        f.api.acceptedMembership = accepted
+        f.api.setEvents([newWelcome], scope: cid)
+        // A delayed duplicate of the declined Welcome can arrive before the accepted scope refresh.
+        try injectProtocol(first, cid: cid, into: f)
+        f.repo.loginTime = formatter.date(from: "2026-11-19T00:00:00Z")
+        f.repo.reconcileAcceptedMembership(in: id)
+        awaitState(f) { f.repo.readiness(for: id) == .ready }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 3)
+        XCTAssertEqual(try inbox.applyCursor(accountId: user, scopeCid: cid)?.eventId, newWelcome["event_id"] as? String)
+        XCTAssertEqual(f.api.externalJoins, 0)
+    }
+
     func testAcceptedInvitationFetchesWelcomeBeforeJoiningAndDecryptsExistingHistory() throws {
         let cid = "team:project:accepted-invitation", peer = try Peer(cid)
         let base = Date().addingTimeInterval(60), formatter = ISO8601DateFormatter()
@@ -689,6 +871,483 @@ final class FirstLoginReadinessTests: XCTestCase {
         XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), peer.group.epoch())
         XCTAssertEqual(f.api.externalJoins, 0)
         XCTAssertEqual(f.api.synced, [Set([cid])], "Welcome delivery covers the normal bootstrap catch-up")
+    }
+
+    func testAcceptedReinviteRestoresLegacyWelcomeWithoutExternalJoin() throws {
+        let cid = "team:project:legacy-reinvite", peer = try Peer(cid)
+        let id = try ChannelId(cid: cid)
+        let base = Date().addingTimeInterval(60), formatter = ISO8601DateFormatter()
+        let times = (0...2).map { formatter.string(from: base.addingTimeInterval(Double($0))) }
+        let info = try peer.group.exportGroupInfo(provider: peer.provider, sender: peer.identity, withRatchetTree: true)
+        _ = try peer.group.selfUpdate(provider: peer.provider, sender: peer.identity)
+        try peer.group.mergePendingCommit(provider: peer.provider)
+        let oldId = "00000000-0000-4000-8000-000000000001"
+        let oldMessage = try peer.message(oldId, at: times[0], text: "while removed")
+        var welcome: [String: Any] = [:]
+        var socketKeyPackage: KeyPackage?
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let isolated = try client.externalJoinIsolated(cid: cid, generation: 0, groupInfo: info,
+                                                          expectedGroupId: peer.group.groupId())
+            let marker = try XCTUnwrap(client.loadPendingGenerationJoin(cid: cid))
+            try client.activateExternalJoinCandidate(cid: cid, expected: marker, group: isolated.group)
+            try client.finishExternalJoinCandidate(cid: cid, expected: marker)
+            try client.deleteGroup(cid: cid)
+            welcome = try peer.welcome(client, user: self.user, at: times[1]).0
+            socketKeyPackage = try KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))
+        })
+        let first = "00000000-0000-4000-8000-000000000003"
+        let message = try peer.message(first, at: times[2], text: "after reinvite")
+        try persistInvitationAccount(in: f)
+        f.api.acceptedMembership = row(cid)
+        f.api.setEvents([oldMessage, welcome, message], scope: cid)
+        f.repo.loginTime = formatter.date(from: "2026-11-18T00:00:00Z")
+
+        f.repo.reconcileAcceptedMembership(in: id)
+        awaitState(f) { f.repo.readiness(for: id) == .ready }
+        let historyMessage = try XCTUnwrap(message["data"] as? [String: Any])
+        let ciphertext = try XCTUnwrap((historyMessage["mls_ciphertext"] as? String).flatMap { Data(base64Encoded: $0) })
+        var historyRow = row(cid)
+        historyRow["messages"] = [historyMessage]
+        let history = try payload([historyRow])
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            let cached = try XCTUnwrap(MessageDecryptDTO.load(messageId: first, context: context))
+            XCTAssertEqual(cached.text, "after reinvite")
+            XCTAssertEqual(cached.ciphertextHash, Data(SHA256.hash(data: ciphertext)))
+            XCTAssertNil(MessageDecryptDTO.load(messageId: oldId, context: context))
+            _ = try session.saveChannel(payload: history.channels[0], query: nil, cache: nil)
+            XCTAssertEqual(try XCTUnwrap(session.message(id: first)).asModel().text, "after reinvite")
+        }
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        XCTAssertEqual(try inbox.applyCursor(accountId: user, scopeCid: cid)?.eventId, first)
+        XCTAssertEqual(f.api.externalJoins, 0)
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), peer.group.epoch())
+        XCTAssertNil(f.client.loadGenerationMarker(cid: cid)?.providerPath)
+
+        let localLeaves = peer.group.membersByUserId(userId: user).map(\.index)
+        XCTAssertFalse(localLeaves.isEmpty)
+        _ = try peer.group.removeMembers(provider: peer.provider, sender: peer.identity, memberIndices: localLeaves)
+        try peer.group.mergePendingCommit(provider: peer.provider)
+        try f.repo.deleteGroup(cid: cid)
+        let secondWelcomeTime = formatter.string(from: base.addingTimeInterval(3))
+        let (secondWelcome, _, _) = try peer.welcome(f.client, user: user, at: secondWelcomeTime,
+                                                     keyPackage: XCTUnwrap(socketKeyPackage))
+        try injectProtocol(secondWelcome, cid: cid, into: f)
+        try injectProtocol(secondWelcome, cid: cid, into: f)
+        awaitState(f) { f.client.isGroupLoaded(cid: cid) }
+        let realtimeID = "00000000-0000-4000-8000-000000000005"
+        let realtime = try peer.message(realtimeID, at: formatter.string(from: base.addingTimeInterval(4)),
+                                        text: "after socket reinvite")
+        try injectSocket(realtime, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: realtimeID, text: "after socket reinvite") }
+        try f.db.writeAndWait { session in
+            XCTAssertEqual(session.channel(cid: id)?.mlsFirstDecryptableEpoch?.uint64Value, peer.group.epoch())
+        }
+        XCTAssertEqual(f.api.externalJoins, 0)
+    }
+
+    func testH4OwnDeclineRetiresInstalledWelcomeWithoutFetching() throws {
+        let cid = "team:project:own-decline", id = try ChannelId(cid: cid), peer = try Peer(cid)
+        let f = try fixture(rows: [row(cid, role: "pending")], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: ISO8601DateFormatter().string(from: Date()))
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        let channel = try payload([row(cid, role: "pending")]).channels[0]
+        try persistInvitationAccount(in: f)
+        var reject: NotificationInviteRespondBackEvent?
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = Date().addingTimeInterval(-30).bridgeDate
+            let member = try XCTUnwrap(dto.membership)
+            reject = try NotificationInviteRespondBackEvent(topicCids: [], channel: dto.asModel(),
+                mlsEnabled: true, member: member.asModel(), respondBackType: .reject, createdAt: Date())
+        }
+        XCTAssertTrue(f.client.isGroupLoaded(cid: id.rawValue))
+        f.repo.eventsController(EventsController(notificationCenter: f.center), didReceiveEvent: try XCTUnwrap(reject))
+        awaitState(f) { !f.client.isGroupLoaded(cid: id.rawValue) }
+        XCTAssertTrue(f.api.synced.isEmpty)
+        XCTAssertEqual(f.api.externalJoins, 0)
+    }
+
+    func testH5OfflineKickRetiresOldGroupBeforeApplyingSamePageWelcome() throws {
+        try assertOfflineKickRetiresOldGroup(multipleRemovalPages: false)
+    }
+
+    func testH5LaterRemovalPageRetiresOldGroupBeforeScopeReplay() throws {
+        try assertOfflineKickRetiresOldGroup(multipleRemovalPages: true)
+    }
+
+    private func assertOfflineKickRetiresOldGroup(multipleRemovalPages: Bool) throws {
+        let cid = "team:project:offline-kick", id = try ChannelId(cid: cid), peer = try Peer(cid)
+        let formatter = ISO8601DateFormatter()
+        let stamps = (0...3).map { formatter.string(from: Date().addingTimeInterval(Double($0) - 120)) }
+        var newWelcome: [String: Any] = [:]
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, first, tree) = try peer.welcome(client, user: self.user, at: stamps[0])
+            _ = try client.joinWithWelcome(cid: cid, welcome: first, ratchetTree: tree, expectedEpoch: 1)
+            let leaves = peer.group.membersByUserId(userId: self.user).map(\.index)
+            _ = try peer.group.removeMembers(provider: peer.provider, sender: peer.identity, memberIndices: leaves)
+            try peer.group.mergePendingCommit(provider: peer.provider)
+            newWelcome = try peer.welcome(client, user: self.user, at: stamps[2]).0
+        })
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 1)
+        var membershipRow = row(cid)
+        var membership = try XCTUnwrap(membershipRow["membership"] as? [String: Any])
+        membership["created_at"] = stamps[2]
+        membershipRow["membership"] = membership
+        let channel = try payload([membershipRow]).channels[0]
+        try persistInvitationAccount(in: f)
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = formatter.date(from: stamps[0])?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+        let messageId = "00000000-0000-4000-8000-000000000003"
+        let message = try peer.message(messageId, at: stamps[3], text: "after offline re-invite")
+        f.api.setEvents([newWelcome, message], scope: cid)
+        let removalId = "00000000-0000-4000-8000-000000000004"
+        let removed: [String: Any] = ["events": [["event_id": removalId, "cid": cid, "removed_at": stamps[1],
+            "removal_type": "kicked", "self_remove": false]], "has_more": false,
+            "next_cursor": ["event_id": removalId, "removed_at": stamps[1]]]
+        let earlierId = "00000000-0000-4000-8000-000000000001"
+        f.api.syncPayload = { [api = f.api] body in
+            let channels: [String: Any] = body.cursors[cid] == nil ? [:] : [cid: ["events": api.events[cid] ?? [],
+                "has_more": false, "next_cursor": ["event_id": messageId, "created_at": stamps[3]]]]
+            switch body.removedCursor?.eventId {
+            case nil where multipleRemovalPages:
+                return ["channels": channels, "removed_channels": ["events": [["event_id": earlierId,
+                    "cid": "team:project:unrelated-removal", "removed_at": stamps[0], "removal_type": "kicked",
+                    "self_remove": false]], "has_more": true,
+                    "next_cursor": ["event_id": earlierId, "removed_at": stamps[0]]]]
+            case .some(let id) where id == earlierId:
+                XCTAssertTrue(body.cursors.isEmpty)
+                return ["channels": channels, "removed_channels": removed]
+            case .some(let id) where id == removalId:
+                return ["channels": channels]
+            default:
+                return ["channels": channels, "removed_channels": removed]
+            }
+        }
+        f.repo.loginTime = formatter.date(from: stamps[0])
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        f.repo.performE2eChannelSync(cid: id)
+        awaitState(f) {
+            (try? inbox.removedCursor(accountId: self.user)?.eventId) == removalId
+                && (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == messageId
+        }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), peer.group.epoch())
+        XCTAssertEqual(f.api.externalJoins, 0)
+        if multipleRemovalPages { XCTAssertEqual(Array(f.api.synced.prefix(3)), [[cid], [], [cid]]) }
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            XCTAssertEqual(session.channel(cid: id)?.membership?.user.userId, self.user)
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: messageId, context: context)?.text, "after offline re-invite")
+        }
+        XCTAssertEqual(try inbox.removedCursor(accountId: user)?.eventId, removalId)
+        XCTAssertEqual(try inbox.applyCursor(accountId: user, scopeCid: cid)?.eventId, messageId)
+    }
+
+    private func k11LegacyRemoval(_ client: MlsClient, peer: Peer, cid: String) throws {
+        let info = try peer.group.exportGroupInfo(provider: peer.provider, sender: peer.identity, withRatchetTree: true)
+        let join = try client.externalJoinIsolated(cid: cid, generation: 0, groupInfo: info,
+                                                  expectedGroupId: peer.group.groupId())
+        let candidate = try XCTUnwrap(client.loadPendingGenerationJoin(cid: cid))
+        try client.activateExternalJoinCandidate(cid: cid, expected: candidate, group: join.group)
+        try client.finishExternalJoinCandidate(cid: cid, expected: candidate)
+        let old = try XCTUnwrap(client.loadGenerationMarker(cid: cid))
+        XCTAssertNotNil(old.providerPath)
+        try client.deleteGroup(cid: cid)
+        try client.saveGenerationMarker(old) // Model data upgraded from a release with the stale marker.
+        XCTAssertFalse(client.isGroupLoaded(cid: cid))
+        _ = try peer.group.selfUpdate(provider: peer.provider, sender: peer.identity)
+        try peer.group.mergePendingCommit(provider: peer.provider)
+    }
+
+    func testK11ValidWelcomeSurvivesPeerRotationDuringAccept() throws {
+        let cid = "team:project:k11-valid", peer = try Peer(cid), id = try ChannelId(cid: cid)
+        let formatter = ISO8601DateFormatter(), base = Date().addingTimeInterval(65)
+        let stamps = (0...3).map { formatter.string(from: base.addingTimeInterval(Double($0))) }
+        var welcome: [String: Any] = [:]
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            try self.k11LegacyRemoval(client, peer: peer, cid: cid)
+            welcome = try peer.welcome(client, user: self.user, at: stamps[0]).0
+        })
+        let firstID = "00000000-0000-4000-8000-000000000003"
+        let first = try peer.message(firstID, at: stamps[1], text: "fixture-welcome-epoch")
+        let nextID = "00000000-0000-4000-8000-000000000005"
+        var rotated = false
+        f.api.onScopeSync = { _ in
+            guard !rotated else { return }
+            rotated = true
+            do {
+                let change = try peer.group.selfUpdate(provider: peer.provider, sender: peer.identity)
+                try peer.group.mergePendingCommit(provider: peer.provider)
+                let commit: [String: Any] = ["event_id": "00000000-0000-4000-8000-000000000004",
+                    "created_at": stamps[2], "type": "protocol", "data": ["type": "commit",
+                    "epoch": peer.group.epoch(), "group_generation": 0, "device_id": "peer-device",
+                    "commit": change.commit.base64EncodedString(), "user": ["id": "fixture-peer", "project_id": "project"]]]
+                let next = try peer.message(nextID, at: stamps[3], text: "fixture-successor-epoch")
+                f.api.setEvents([welcome, first, commit, next], scope: cid)
+            } catch { XCTFail("Failed to rotate peer epoch: \(error)") }
+        }
+        try persistInvitationAccount(in: f)
+        f.api.acceptedMembership = row(cid)
+        f.repo.loginTime = formatter.date(from: "2026-11-18T00:00:00Z")
+        f.repo.reconcileAcceptedMembership(in: id)
+        awaitState(f) { f.repo.readiness(for: id) == .ready }
+        XCTAssertTrue(rotated)
+        XCTAssertEqual(f.api.externalJoins, 0)
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 3)
+        XCTAssertNil(f.client.loadGenerationMarker(cid: cid)?.providerPath)
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        XCTAssertEqual(try inbox.loadApplicationEvents(accountId: user, scopeCid: cid, disposition: .decrypted).map(\.eventId), [firstID, nextID])
+        f.api.lock.lock()
+        let timeline = f.api.events[cid] ?? []
+        f.api.lock.unlock()
+        var history = row(cid)
+        history["messages"] = timeline.filter { $0["type"] as? String == "application" }.compactMap { $0["data"] }
+        let page = try payload([history])
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: firstID, context: context)?.text, "fixture-welcome-epoch")
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: nextID, context: context)?.text, "fixture-successor-epoch")
+            _ = try session.saveChannel(payload: page.channels[0], query: nil, cache: nil)
+            XCTAssertEqual(try XCTUnwrap(session.message(id: firstID)).asModel().text, "fixture-welcome-epoch")
+            XCTAssertEqual(try XCTUnwrap(session.message(id: nextID)).asModel().text, "fixture-successor-epoch")
+        }
+    }
+
+    func testK11CorrelatedConflictAutomaticallyRefetchesAndReachesReady() throws {
+        try runK11ExternalJoin(.success)
+    }
+
+    func testK11Bare400PreservesExactCandidateAndDoesNotRefetch() throws {
+        try runK11ExternalJoin(.unknown)
+    }
+
+    func testK11SecondHeadConflictStopsWithoutThirdOperation() throws {
+        try runK11ExternalJoin(.conflictAgain)
+    }
+
+    func testK11UnchangedHeadCannotSubmitAnotherOperation() throws {
+        try runK11ExternalJoin(.unchangedHead)
+    }
+
+    func testK11ForgedHeadEpochCannotSubmitAnotherOperation() throws {
+        try runK11ExternalJoin(.inconsistentHead)
+    }
+
+    func testK11MismatchedConflictReceiptRetainsTheCandidate() throws {
+        try runK11ExternalJoin(.mismatchedReceipt)
+    }
+
+    func testK11WelcomeArrivingDuringRefreshWins() throws {
+        try runK11ExternalJoin(.welcomeWins)
+    }
+
+    func testK11MembershipLostDuringRefreshPreventsResubmit() throws {
+        try runK11ExternalJoin(.membershipLost)
+    }
+
+    private enum K11Outcome: Equatable {
+        case success, unknown, conflictAgain, unchangedHead, inconsistentHead, mismatchedReceipt, welcomeWins, membershipLost
+    }
+
+    private func runK11ExternalJoin(_ outcome: K11Outcome) throws {
+        let cid = "team:project:k11-fallback", peer = try Peer(cid), id = try ChannelId(cid: cid)
+        let formatter = ISO8601DateFormatter(), base = Date().addingTimeInterval(60)
+        let stamps = (0...3).map { formatter.string(from: base.addingTimeInterval(Double($0))) }
+        var welcome: [String: Any] = [:]
+        var localKeyPackage: KeyPackage?
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            try self.k11LegacyRemoval(client, peer: peer, cid: cid)
+            let otherProvider = Provider()
+            let recipient = try Identity(provider: otherProvider, userId: self.user)
+            let otherKeyPackage = try recipient.keyPackage(provider: otherProvider)
+            // The server relayed the user's Welcome to this installation. The private KeyPackage belongs to another.
+            welcome = try peer.welcome(client, user: self.user, at: stamps[0], keyPackage: otherKeyPackage).0
+            if outcome == .welcomeWins {
+                localKeyPackage = try KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))
+            }
+        })
+        try persistInvitationAccount(in: f)
+        f.api.acceptedMembership = row(cid)
+        f.api.setEvents([welcome], scope: cid)
+        f.repo.loginTime = formatter.date(from: "2026-11-18T00:00:00Z")
+        var posts: [[String: Any]] = []
+        let unknownReceipt = outcome == .unknown || outcome == .mismatchedReceipt
+        f.api.holdK11Refresh = outcome == .welcomeWins || outcome == .membershipLost
+        let initialHead = try peer.group.exportGroupInfo(provider: peer.provider, sender: peer.identity, withRatchetTree: true)
+        let expectedFirstTarget = peer.group.epoch() + 1
+        f.api.onK11Head = {
+            let head = try outcome == .unchangedHead || outcome == .inconsistentHead ? initialHead
+                : peer.group.exportGroupInfo(provider: peer.provider, sender: peer.identity, withRatchetTree: true)
+            let epoch = outcome == .unchangedHead ? expectedFirstTarget - 1 : peer.group.epoch()
+            return ["channel": self.row(cid)["channel"] ?? [:], "group_info": head.base64EncodedString(),
+                "epoch": epoch, "hash": SHA256.hash(data: head).map { String(format: "%02x", $0) }.joined(),
+                "is_stale": false, "group_generation": 0, "external_join_prerequisite": ["reason": "active_member_recovery"]]
+        }
+        f.api.onK11Post = { body, ordinal in
+            posts.append(body)
+            if ordinal == 1 {
+                XCTAssertEqual((body["epoch"] as? NSNumber)?.uint64Value, expectedFirstTarget)
+                // The peer merges a real commit after the SDK read GroupInfo and before the server admits the POST.
+                _ = try peer.group.selfUpdate(provider: peer.provider, sender: peer.identity)
+                try peer.group.mergePendingCommit(provider: peer.provider)
+                XCTAssertEqual(peer.group.epoch(), expectedFirstTarget)
+            }
+            if ordinal == 1 || unknownReceipt || outcome == .conflictAgain {
+                if ordinal == 2, outcome == .conflictAgain {
+                    XCTAssertEqual((body["epoch"] as? NSNumber)?.uint64Value, peer.group.epoch() + 1)
+                    _ = try peer.group.selfUpdate(provider: peer.provider, sender: peer.identity)
+                    try peer.group.mergePendingCommit(provider: peer.provider)
+                }
+                return ErmisApiError(type: .inputNotCorrect, statusCode: 400, message: outcome == .unknown
+                    ? "epoch_stale: fixture response without receipt" : "external join operation rejected: head_conflict")
+            }
+            XCTAssertEqual((body["epoch"] as? NSNumber)?.uint64Value, peer.group.epoch() + 1)
+            let bytes = try XCTUnwrap((body["commit"] as? String).flatMap { Data(base64Encoded: $0) })
+            _ = try peer.group.processMessage(provider: peer.provider, msg: bytes)
+            let joined: [String: Any] = ["event_id": f.api.commitEventId, "created_at": stamps[2], "type": "protocol",
+                "data": ["type": "external_commit", "group_generation": 0, "epoch": peer.group.epoch(),
+                         "commit": bytes.base64EncodedString(), "device_id": try XCTUnwrap(f.client.currentDeviceId),
+                         "user": ["id": self.user, "project_id": "project"]]]
+            let post = try peer.message("00000000-0000-4000-8000-000000000011", at: stamps[3], text: "fixture-after-explicit-retry")
+            f.api.setEvents([welcome, joined, post], scope: cid)
+            // The SDK accepts only the canonical receipt, even if the transport outcome was transient.
+            return URLError(.timedOut)
+        }
+        f.api.onK11Receipt = { operation, last in
+            let unknown = ["version": 1, "cid": cid, "operation_id": operation, "state": "outcome_unknown"] as [String: Any]
+            guard outcome != .unknown, let last, operation == last["operation_id"] as? String,
+                  let bytes = (last["commit"] as? String).flatMap({ Data(base64Encoded: $0) }),
+                  let gi = (last["group_info"] as? String).flatMap({ Data(base64Encoded: $0) }) else { return unknown }
+            let digest: (Data) -> String = { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+            var result = unknown
+            result["epoch"] = last["epoch"]
+            result["group_generation"] = 0
+            result["commit_sha256"] = outcome == .mismatchedReceipt ? String(repeating: "0", count: 64) : digest(bytes)
+            result["group_info_sha256"] = digest(gi)
+            if posts.count == 1 || outcome == .conflictAgain || outcome == .mismatchedReceipt {
+                result["state"] = "rejected"
+                result["rejection_reason"] = "head_conflict"
+                result["rejected_at"] = stamps[1]
+            } else {
+                result["state"] = "accepted"
+                result["event_id"] = f.api.commitEventId
+            }
+            return result
+        }
+        f.repo.reconcileAcceptedMembership(in: id)
+        if outcome == .welcomeWins || outcome == .membershipLost {
+            awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.k11HeadReply != nil }
+            if outcome == .welcomeWins {
+                let admitted = try peer.welcome(f.client, user: user, at: stamps[2], keyPackage: XCTUnwrap(localKeyPackage)).0
+                var newWelcome = admitted
+                newWelcome["event_id"] = "00000000-0000-4000-8000-000000000012"
+                let post = try peer.message("00000000-0000-4000-8000-000000000013", at: stamps[3], text: "fixture-after-welcome")
+                f.api.setEvents([welcome, newWelcome, post], scope: cid)
+                try injectProtocol(newWelcome, cid: cid, into: f)
+                awaitState(f) { f.client.isGroupLoaded(cid: cid) }
+            } else {
+                try f.db.writeAndWait { session in
+                    let channel = try XCTUnwrap(session.channel(cid: id))
+                    channel.membership = nil
+                }
+            }
+            f.api.lock.lock(); let reply = f.api.k11HeadReply; f.api.k11HeadReply = nil; f.api.lock.unlock()
+            try XCTUnwrap(reply)()
+        }
+        let original: MlsClient.GroupGenerationMarker?
+        if outcome == .success || outcome == .welcomeWins {
+            awaitState(f) { f.repo.readiness(for: id) == .ready }
+            original = nil
+        } else {
+            awaitState(f) { f.repo.readiness(for: id) == .failed }
+            original = f.client.loadPendingGenerationJoin(cid: cid)
+        }
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        if unknownReceipt {
+            XCTAssertEqual(f.api.k11HeadReads, 1)
+            XCTAssertEqual(f.api.externalJoins, 1)
+            XCTAssertNotNil(original)
+            XCTAssertNotNil(try inbox.localJoinReceiptProof(accountId: user, scopeCid: cid))
+            let retried = expectation(description: "Explicit retry reconciles the original operation")
+            f.repo.ensureE2eeReady(for: id) { state in
+                XCTAssertEqual(state, .failed)
+                retried.fulfill()
+            }
+            wait(for: [retried], timeout: 8)
+        }
+        let submittedSuccessor = outcome == .success || outcome == .conflictAgain
+        XCTAssertEqual(f.api.externalJoins, submittedSuccessor || outcome == .unknown ? 2 : 1)
+        let first = try XCTUnwrap(posts.first)
+        let second = try XCTUnwrap(posts.last)
+        if outcome == .success {
+            XCTAssertEqual(f.api.k11HeadReads, 2)
+            XCTAssertNotEqual(first["operation_id"] as? String, second["operation_id"] as? String)
+            XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), peer.group.epoch())
+            XCTAssertNil(f.client.loadPendingGenerationJoin(cid: cid))
+            try f.db.writeAndWait { session in
+                let context = try XCTUnwrap(session as? NSManagedObjectContext)
+                XCTAssertEqual(MessageDecryptDTO.load(messageId: "00000000-0000-4000-8000-000000000011", context: context)?.text,
+                               "fixture-after-explicit-retry")
+            }
+        } else if unknownReceipt {
+            XCTAssertEqual(f.api.k11HeadReads, 1)
+            XCTAssertEqual(first["operation_id"] as? String, second["operation_id"] as? String)
+            XCTAssertEqual(first["commit"] as? String, second["commit"] as? String)
+            XCTAssertEqual(first["group_info"] as? String, second["group_info"] as? String)
+            XCTAssertEqual(original?.externalJoinBody, f.client.loadPendingGenerationJoin(cid: cid)?.externalJoinBody)
+        } else {
+            XCTAssertEqual(f.api.k11HeadReads, 2)
+            XCTAssertNil(f.client.loadPendingGenerationJoin(cid: cid))
+            XCTAssertNil(try inbox.localJoinReceiptProof(accountId: user, scopeCid: cid))
+            if outcome == .conflictAgain {
+                XCTAssertNotEqual(first["operation_id"] as? String, second["operation_id"] as? String)
+                XCTAssertFalse(f.client.isGroupLoaded(cid: cid))
+            }
+            if outcome == .welcomeWins {
+                XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), peer.group.epoch())
+                try f.db.writeAndWait { session in
+                    let context = try XCTUnwrap(session as? NSManagedObjectContext)
+                    XCTAssertEqual(MessageDecryptDTO.load(messageId: "00000000-0000-4000-8000-000000000013", context: context)?.text,
+                                   "fixture-after-welcome")
+                }
+            }
+        }
+    }
+
+    func testRealtimeRemovalDiscardsPreparedLegacyWelcome() throws {
+        let cid = "team:project:remove-prepared-welcome"
+        let channelID = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let info = try peer.group.exportGroupInfo(provider: peer.provider, sender: peer.identity, withRatchetTree: true)
+            let candidate = try client.externalJoinIsolated(cid: cid, generation: 0, groupInfo: info,
+                                                           expectedGroupId: peer.group.groupId())
+            let pending = try XCTUnwrap(client.loadPendingGenerationJoin(cid: cid))
+            try client.activateExternalJoinCandidate(cid: cid, expected: pending, group: candidate.group)
+            try client.finishExternalJoinCandidate(cid: cid, expected: pending)
+            try client.deleteGroup(cid: cid)
+            _ = try peer.group.selfUpdate(provider: peer.provider, sender: peer.identity)
+            try peer.group.mergePendingCommit(provider: peer.provider)
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: ISO8601DateFormatter().string(from: Date()))
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: peer.group.epoch())
+        })
+        try persistInvitationAccount(in: f)
+        XCTAssertTrue(try f.client.hasPreparedLegacyWelcome(cid: cid))
+        XCTAssertFalse(f.client.isGroupLoaded(cid: cid))
+        var member: ChatUser?
+        try f.db.writeAndWait { session in
+            member = try session.user(id: self.user, projectId: "project")?.asModel()
+        }
+        let removal = MemberRemovedEvent(member: try XCTUnwrap(member), isSelfLeave: false, cid: channelID,
+                                         parentCid: nil, topicCids: [], createdAt: Date())
+        f.repo.eventsController(EventsController(notificationCenter: f.center), didReceiveEvent: removal)
+        XCTAssertFalse(try f.client.hasPreparedLegacyWelcome(cid: cid))
+        XCTAssertFalse(f.client.isGroupLoaded(cid: cid))
+        XCTAssertThrowsError(try Group.loadFromStorage(provider: XCTUnwrap(f.client.provider), cid: cid))
     }
 
     func testRealtimeCiphertextSurvivesChannelMetadataProjectionBeforeDecrypt() throws {

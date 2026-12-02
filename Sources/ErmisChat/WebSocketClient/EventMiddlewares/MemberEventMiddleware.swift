@@ -56,6 +56,9 @@ struct MemberEventMiddleware: EventMiddleware {
                 session.markChannelAsUnread(cid: event.cid, by: event.member.userId)
 
                 // We remove the member from the channel
+                if event.cid.type == .team, event.payload.channel == nil, member.isJoined {
+                    channel.memberCount = max(0, channel.memberCount - 1)
+                }
                 channel.members.remove(member)
                 if let membership = channel.membership, membership.user.userId == event.member.userId {
                     channel.membership = nil
@@ -132,9 +135,20 @@ struct MemberEventMiddleware: EventMiddleware {
                 // Read authentication before saveMember/saveUser can attach a user
                 // from this event's project to CurrentUserDTO's relationships.
                 let currentUserId = session.currentUser?.user(of: event.cid.projectId)?.userId
+                let channel = session.channel(cid: event.cid)
+                let wasPending = channel?.members.contains {
+                    $0.user.userId == event.member.userId && $0.channelRoleRaw == MemberRole.pending.rawValue
+                } ?? false
                 let member = try session.saveMember(payload: event.member, channelId: event.cid)
-                if let channel = session.channel(cid: event.cid) {
+                if let channel {
                     channel.members.insert(member)
+                    if event.cid.type == .team, event.payload.channel == nil, member.isJoined {
+                        if wasPending, channel.memberCount < Int64.max {
+                            channel.memberCount += 1
+                        }
+                        let knownJoined = channel.members.reduce(0) { $0 + ($1.isJoined ? 1 : 0) }
+                        channel.memberCount = max(channel.memberCount, Int64(knownJoined))
+                    }
                     insertMemberToMemberListQueries(channel, member)
 
                     // A removal clears membership. Match the authenticated project user
@@ -153,6 +167,9 @@ struct MemberEventMiddleware: EventMiddleware {
                 let channel = try session.channel(cid: event.cid)
                 let member = try session.saveMember(payload: event.member, channelId: event.cid)
                 channel?.members.remove(member)
+                if channel?.membership?.user.userId == event.member.userId {
+                    channel?.membership = nil
+                }
                 member.queries.removeAll()
             case let event as NotificationInviteMessagingRejectedEventDTO:
                 let member = try session.saveMember(payload: event.member, channelId: event.cid)
