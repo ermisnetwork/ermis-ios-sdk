@@ -140,7 +140,9 @@ final class E2eeBootstrapQueue {
     private var promoted = Set<UUID>()
     private var deferredSync = Set<String>()
     private var invitationSyncRequired = Set<String>()
+    private var localAccepts = Set<String>()
     private var active: Entry?
+    private var foregroundInvitation: Entry?
     private var isRunning = false
     private var prepared: [Entry] = []
     private var preparedHead = 0
@@ -176,10 +178,29 @@ final class E2eeBootstrapQueue {
             let entry = Entry(cid: cid, ticket: UUID())
             admitted[cid.rawValue] = entry.ticket; pending.append(entry)
         }
-        if active?.cid != cid, let ticket = admitted[cid.rawValue], promoted.insert(ticket).inserted {
+        if active?.cid != cid, foregroundInvitation?.cid != cid,
+           let ticket = admitted[cid.rawValue], promoted.insert(ticket).inserted {
             urgent.append(Entry(cid: cid, ticket: ticket))
         }
         return startIfNeeded()
+    }
+
+    /// An accepted invitation can use one independent network turn while another scope
+    /// owns startup preparation. A scope with an existing owner keeps its operation.
+    func beginForegroundInvitation(_ cid: ChannelId) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let active, active.cid != cid, foregroundInvitation == nil,
+              syncing.isEmpty, !preparedIds.contains(cid.rawValue) else { return false }
+        let ticket = admitted[cid.rawValue] ?? UUID()
+        admitted[cid.rawValue] = ticket
+        promoted.remove(ticket)
+        foregroundInvitation = Entry(cid: cid, ticket: ticket)
+        return true
+    }
+
+    func ownsForegroundInvitation(_ cid: ChannelId) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return foregroundInvitation?.cid == cid
     }
 
     private func startIfNeeded() -> Bool {
@@ -189,7 +210,7 @@ final class E2eeBootstrapQueue {
 
     func dequeue() -> ChannelId? {
         lock.lock(); defer { lock.unlock() }
-        guard active == nil, syncing.isEmpty else { return nil }
+        guard active == nil, foregroundInvitation == nil, syncing.isEmpty else { return nil }
         // Every entry is skipped/dequeued once. Ticket identity fences old promoted slots
         // if the same scope is legitimately re-enqueued after an earlier completion.
         while head < pending.count {
@@ -220,6 +241,10 @@ final class E2eeBootstrapQueue {
     func finish(_ cid: ChannelId) -> Bool {
         lock.lock(); defer { lock.unlock() }
         if active?.cid == cid { admitted.removeValue(forKey: cid.rawValue); active = nil }
+        if foregroundInvitation?.cid == cid {
+            admitted.removeValue(forKey: cid.rawValue)
+            foregroundInvitation = nil
+        }
         pointReads.remove(cid.rawValue)
         return deferredSync.remove(cid.rawValue) != nil
     }
@@ -238,7 +263,7 @@ final class E2eeBootstrapQueue {
     /// The normal path drains joins first; an explicit open may request one point read.
     func takeSyncBatch(limit: Int = Int.max, pointOnly: Bool = false) -> [ChannelId] {
         lock.lock(); defer { lock.unlock() }
-        guard active == nil, syncing.isEmpty else { return [] }
+        guard active == nil, foregroundInvitation == nil, syncing.isEmpty else { return [] }
         var result: [ChannelId] = []
         if pointOnly {
             guard priorityStreak < 2 else { return [] }
@@ -278,9 +303,15 @@ final class E2eeBootstrapQueue {
         deferredSync.insert(cid.rawValue); return true
     }
 
-    func requireInvitationSync(_ cid: ChannelId) {
+    func requireInvitationSync(_ cid: ChannelId, locallyAccepted: Bool = false) {
         lock.lock(); defer { lock.unlock() }
         invitationSyncRequired.insert(cid.rawValue)
+        if locallyAccepted { localAccepts.insert(cid.rawValue) }
+    }
+
+    func takeLocalAccept(_ cid: ChannelId) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return localAccepts.remove(cid.rawValue) != nil
     }
 
     func needsInvitationSync(_ cid: ChannelId) -> Bool {
@@ -307,7 +338,7 @@ final class E2eeBootstrapQueue {
     /// Called only after dequeue has drained join preparation, before claiming transport.
     func takeFullSyncRequest() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard active == nil, syncing.isEmpty, fullSyncRequested else { return false }
+        guard active == nil, foregroundInvitation == nil, syncing.isEmpty, fullSyncRequested else { return false }
         fullSyncRequested = false
         return true
     }
@@ -316,7 +347,7 @@ final class E2eeBootstrapQueue {
         lock.lock(); defer { lock.unlock() }
         pending.removeAll(); urgent.removeAll(); head = 0; urgentHead = 0; priorityStreak = 0
         admitted.removeAll(); promoted.removeAll(); deferredSync.removeAll(); active = nil; isRunning = false
-        invitationSyncRequired.removeAll()
+        invitationSyncRequired.removeAll(); localAccepts.removeAll(); foregroundInvitation = nil
         prepared.removeAll(); preparedHead = 0; preparedIds.removeAll(); pointReads.removeAll(); syncing.removeAll()
         preparedPoints.removeAll(); preparedPointHead = 0
         fullSyncRequested = false
@@ -838,16 +869,16 @@ class E2eRepository: EventsControllerDelegate {
     private var foregroundProofs: Set<String> = []
     private var readinessCallbacks: [String: [(E2eeChannelReadiness) -> Void]] = [:]
 
-    /// Missing-group bootstraps are serialized because every external commit mutates the same
-    /// OpenMLS provider and publishes a new group epoch/GroupInfo.
+    /// Bootstrap owns each scope until catch-up. The mutation executor still owns all
+    /// native writes, including those from a foreground invitation's network turn.
     private let bootstrapQueue = E2eeBootstrapQueue()
 
     private var membershipRefresh: E2eeMembershipRefreshCoordinator?
 
     /// Also used by local accept when realtime delivery is missing or arrives later.
-    func reconcileAcceptedMembership(in cid: ChannelId) {
+    func reconcileAcceptedMembership(in cid: ChannelId, locallyAccepted: Bool = false) {
         let scope = mlsGroupCid(for: cid)
-        bootstrapQueue.requireInvitationSync(scope)
+        bootstrapQueue.requireInvitationSync(scope, locallyAccepted: locallyAccepted)
         membershipRefresh?.refresh(scope, recheckIfInFlight: true)
     }
 
@@ -919,8 +950,9 @@ class E2eRepository: EventsControllerDelegate {
             finished: { [weak self] cid, result in
                 guard let self else { return }
                 switch result {
-                case .success: self.enqueueBootstrap(for: cid)
+                case .success: self.enqueueAcceptedMembership(for: cid)
                 case .failure:
+                    _ = self.bootstrapQueue.takeLocalAccept(cid)
                     if self.observedScopeMembership(cid.rawValue) == false {
                         self.sessionProgress.excludeScope(cid.rawValue, owner: self.sessionProgress.owner)
                     }
@@ -2940,6 +2972,22 @@ class E2eRepository: EventsControllerDelegate {
         if shouldStart { runNextBootstrap() }
     }
 
+    private func enqueueAcceptedMembership(for cid: ChannelId) {
+        guard bootstrapQueue.takeLocalAccept(cid) else {
+            enqueueBootstrap(for: cid)
+            return
+        }
+        let owner = sessionProgress.owner
+        syncThrottleQueue.async { [weak self] in
+            guard let self, self.sessionProgress.owns(owner) else { return }
+            if self.bootstrapQueue.beginForegroundInvitation(cid) {
+                self.startBootstrap(cid)
+            } else if self.bootstrapQueue.enqueuePriority(cid) {
+                self.runNextBootstrap()
+            }
+        }
+    }
+
     private func recoveryControlOwner() throws -> (String, String, String, Identity) {
         guard let user = mlsClient.userId, let device = mlsClient.currentDeviceId,
               let identity = mlsClient.identity else { throw ClientError.MlsNoIdentityError() }
@@ -3004,6 +3052,10 @@ class E2eRepository: EventsControllerDelegate {
             if !batch.isEmpty { runBootstrapBatchSync(batch) }
             return
         }
+        startBootstrap(cid)
+    }
+
+    private func startBootstrap(_ cid: ChannelId) {
         let workStarted = ProcessInfo.processInfo.systemUptime
         readinessLock.lock(); bootstrapStartedAt[cid.rawValue] = workStarted; readinessLock.unlock()
         let alias = SHA256.hash(data: Data(cid.rawValue.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -3747,6 +3799,10 @@ class E2eRepository: EventsControllerDelegate {
 
     private func prepareBootstrapBatchSync(_ cid: ChannelId) {
         setReadiness(.syncing, for: cid.rawValue)
+        if bootstrapQueue.ownsForegroundInvitation(cid) {
+            runBootstrapBatchSync([cid], sessionBatch: false, foregroundInvitation: true)
+            return
+        }
         bootstrapQueue.prepareForBatchSync(cid)
         runNextBootstrap()
     }
@@ -3765,7 +3821,8 @@ class E2eRepository: EventsControllerDelegate {
         enqueueGroupOperation(operation, cidStrings: [cid.rawValue])
     }
 
-    private func runBootstrapBatchSync(_ cids: [ChannelId], full: Bool = false, sessionBatch: Bool = true) {
+    private func runBootstrapBatchSync(_ cids: [ChannelId], full: Bool = false, sessionBatch: Bool = true,
+                                       foregroundInvitation: Bool = false) {
         let owner = sessionProgress.owner
         if sessionBatch { sessionProgress.startReadiness(owner: owner) }
         let completed = { [weak self] in
@@ -3776,8 +3833,9 @@ class E2eRepository: EventsControllerDelegate {
                 for cid in cids {
                     let state = self.hasVerifiedLiveSync(cid.rawValue)
                         ? self.bootstrapCompletionState(for: cid) : .infrastructureRetryable
-                    self.finishBootstrap(cid: cid, state: state, advanceQueue: false)
+                    self.finishBootstrap(cid: cid, state: state, advanceQueue: foregroundInvitation)
                 }
+                guard !foregroundInvitation else { return }
                 self.bootstrapQueue.finishSyncBatch(cids)
                 self.runNextBootstrap()
             }

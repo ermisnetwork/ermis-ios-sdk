@@ -219,16 +219,18 @@ can qualify only with the explicit unavailable monitor and all other cache/accou
 Keep first-login admission dependent on authentication. This query does not complete the connection
 or authorize MLS sends; normal connection recovery and synchronization still apply when online.
 
-#### Owner field capture (Debug opt-in)
+#### MLS diagnostics for tester reports
 
-`MlsFieldLogDestination` is an optional destination for fixed MLS markers only. The Uhm host
-adds it alongside `ConsoleLogDestination` only in Debug `live.sub2s.uhm`, before creating
-its client. Default SDK and production logging remain unchanged. The bundled
-`MlsFieldMarkerContract.json` is the shared enum/regex privacy contract with the workspace exporter.
+`MlsFieldLogDestination` captures fixed MLS, request and storage metadata.
+The Uhm app enables it for its standard Release endpoint and eligible Debug variants.
+In Uhm, More → Support → Report a problem exports the retained log via the system share sheet.
+The ZIP contains `report.json` with build and OS metadata and `events.log` with the safe
+diagnostic records. The exporter validates record shape and hashes correlation identifiers.
+The bundled `MlsFieldMarkerContract.json` is the shared privacy contract with the workspace exporter.
 
 Two private, backup-excluded files in `Documents/mls-field-capture/` retain at most 256KiB each.
-Original device UTC timestamps are retained. Unknown fields, IDs, trace sequences, epochs,
-plaintext, keys, tokens and raw errors are omitted/rejected before disk. Newline/oversized messages
+Original device UTC timestamps and known technical fields are retained. Unknown fields,
+plaintext, keys, tokens and raw errors are omitted or rejected before disk. Newline/oversized messages
 are rejected. A recovered write failure leaves a fixed failure marker. Diagnostics run on the
 Logger queue and are best-effort; they do not establish crash atomicity or authorize cursor/readiness.
 Only the opted-in main app is covered, not the notification extension or other processes.

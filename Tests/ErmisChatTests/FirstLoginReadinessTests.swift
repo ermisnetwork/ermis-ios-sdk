@@ -55,6 +55,7 @@ final class FirstLoginReadinessTests: XCTestCase {
         var events: [String: [[String: Any]]] = [:]
         var groupInfo: [String: Any]?
         var acceptedMembership: [String: Any]?
+        var acceptRequests: [ChannelId] = []
         var onSubmission: (([String: Any]) throws -> Void)?
         var syncPayload: ((E2eSyncRequestBody) -> [String: Any])?
         var onScopeSync: ((E2eSyncRequestBody) -> Void)?
@@ -96,6 +97,9 @@ final class FirstLoginReadinessTests: XCTestCase {
                 catch { completion(.failure(error)) }
             }
             switch endpoint.path {
+            case .invite(let cid, let type) where type == "accept":
+                lock.lock(); acceptRequests.append(cid); lock.unlock()
+                reply([:])
             case .updateChannel:
                 if let acceptedMembership { reply(acceptedMembership) }
                 else { completion(.failure(ClientError("No fixture membership response"))) }
@@ -1795,6 +1799,135 @@ final class FirstLoginReadinessTests: XCTestCase {
         wait(for: [opened], timeout: 5)
         XCTAssertEqual(f.api.discovered, [head: 1])
         XCTAssertTrue(f.api.synced.isEmpty)
+    }
+
+    func testAcceptedWelcomeBecomesReadyWhileOldDiscoveryIsHeld() throws {
+        try assertAcceptedInvitationWhileOldDiscoveryIsHeld(useWelcome: true)
+    }
+
+    func testAcceptedExternalJoinBecomesReadyWhileOldDiscoveryIsHeld() throws {
+        try assertAcceptedInvitationWhileOldDiscoveryIsHeld(useWelcome: false)
+    }
+
+    private func assertAcceptedInvitationWhileOldDiscoveryIsHeld(useWelcome: Bool) throws {
+        let head = "team:project:held-first-login"
+        let old = [head, "team:project:queued-first-login"]
+        let scope = "team:project:foreground-invitation"
+        let cid = try ChannelId(cid: scope)
+        let peer = try Peer(scope)
+        var welcome: [String: Any] = [:]
+        let f = try fixture(rows: old.map { row($0) }, groups: old, prepare: { client in
+            if useWelcome { welcome = try peer.welcome(client, user: self.user, at: "2026-11-19T00:00:01Z").0 }
+        })
+        try persistInvitationAccount(in: f)
+        let pending = try payload([row(scope, role: "pending")]).channels[0]
+        try f.db.writeAndWait { session in
+            _ = try session.saveChannel(payload: pending, query: nil, cache: nil)
+        }
+        let firstId = "00000000-0000-4000-8000-000000000003"
+        let text = "held discovery peer message"
+        let firstWelcomeMessage: [String: Any]?
+        if useWelcome {
+            let first = try peer.message(firstId, at: "2026-11-19T00:00:02Z", text: text)
+            firstWelcomeMessage = first
+            f.api.setEvents([welcome, first], scope: scope)
+            f.api.holdSyncScope = scope
+        } else {
+            firstWelcomeMessage = nil
+            let info = try peer.group.exportGroupInfo(provider: peer.provider, sender: peer.identity, withRatchetTree: true)
+            f.api.groupInfo = ["channel": row(scope)["channel"] ?? [:], "group_info": info.base64EncodedString(),
+                "epoch": peer.group.epoch(), "hash": SHA256.hash(data: info).map { String(format: "%02x", $0) }.joined(),
+                "is_stale": false, "group_generation": 0, "external_join_prerequisite": ["reason": "active_member_recovery"]]
+            f.api.onSubmission = { body in
+                let encoded = try XCTUnwrap(body["commit"] as? String)
+                let commit = try XCTUnwrap(Data(base64Encoded: encoded))
+                _ = try peer.group.processMessage(provider: peer.provider, msg: commit)
+                try peer.group.saveState(provider: peer.provider)
+            }
+            f.api.holdSubmission = true
+        }
+        f.api.acceptedMembership = row(scope)
+        f.api.holdScope = head
+        f.updater.update(channelListQuery: query(), userId: user)
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.scopeReply != nil }
+
+        let updater = ChannelUpdater(channelRepository: .init(database: f.db, apiClient: f.api),
+            callRepository: .init(apiClient: f.api), e2eRepository: f.repo,
+            paginationStateHandler: MessagesPaginationStateHandler(), database: f.db, apiClient: f.api)
+        let accepted = expectation(description: "Accept HTTP completes with old discovery still held")
+        updater.acceptInvite(cid: cid) { error in XCTAssertNil(error); accepted.fulfill() }
+        wait(for: [accepted], timeout: 5)
+        f.api.lock.lock(); let requests = f.api.acceptRequests; f.api.lock.unlock()
+        XCTAssertEqual(requests, [cid])
+        awaitState(f) {
+            let context = f.db.backgroundReadOnlyContext
+            return context.performAndWait { ChannelDTO.load(cid: cid, context: context)?.membership?.isJoined == true }
+        }
+        let opened = expectation(description: "New scope reaches Ready before old discovery resumes")
+        f.repo.prepareForegroundConversation(cid) { state in
+            XCTAssertEqual(state, .ready)
+            opened.fulfill()
+        }
+        if let first = firstWelcomeMessage {
+            awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.syncReply != nil }
+            XCTAssertFalse(f.client.isGroupLoaded(cid: scope))
+            try injectSocket(first, into: f)
+            XCTAssertFalse(hasPlaintext(f, id: firstId, text: text))
+            f.api.lock.lock()
+            let finish = f.api.syncReply
+            f.api.syncReply = nil
+            f.api.holdSyncScope = nil
+            f.api.lock.unlock()
+            try XCTUnwrap(finish)()
+        } else {
+            awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.submitReply != nil }
+            let candidate = try XCTUnwrap(f.client.loadPendingGenerationJoin(cid: scope))
+            XCTAssertFalse(f.client.isGroupLoaded(cid: scope))
+            let body = try XCTUnwrap(f.api.submitted)
+            let commitTime = "2026-11-19T00:00:01Z"
+            let commit: [String: Any] = ["event_id": f.api.commitEventId, "created_at": commitTime, "type": "protocol",
+                "data": ["type": "external_commit", "epoch": body["epoch"] ?? 1, "created_at": commitTime,
+                    "group_generation": 0, "commit": body["commit"] ?? "",
+                    "device_id": try XCTUnwrap(f.client.currentDeviceId), "user": ["id": user, "project_id": "project"]]]
+            let first = try peer.message(firstId, at: "2026-11-19T00:00:02Z", text: text)
+            f.api.setEvents([commit, first], scope: scope)
+            try injectSocket(first, into: f)
+            let context = f.db.backgroundReadOnlyContext
+            XCTAssertTrue(context.performAndWait {
+                MessageDTO.load(id: firstId, context: context)?.encryptedData != nil
+            }, "Realtime must retain the first ciphertext before receipt activation")
+            XCTAssertFalse(hasPlaintext(f, id: firstId, text: text))
+            XCTAssertEqual(f.client.loadPendingGenerationJoin(cid: scope)?.externalJoinBody, candidate.externalJoinBody)
+            f.api.lock.lock(); let finish = f.api.submitReply; f.api.submitReply = nil; f.api.lock.unlock()
+            try XCTUnwrap(finish)()
+        }
+        wait(for: [opened], timeout: 8)
+        awaitState(f) { self.hasPlaintext(f, id: firstId, text: text) }
+        XCTAssertTrue(hasPlaintext(f, id: firstId, text: text))
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            let request = NSFetchRequest<MessageDTO>(entityName: MessageDTO.entityName)
+            request.predicate = NSPredicate(format: "id == %@", firstId)
+            XCTAssertEqual(try context.count(for: request), 1)
+        }
+        f.api.lock.lock(); let wasStillHeld = f.api.scopeReply != nil; f.api.lock.unlock()
+        XCTAssertTrue(wasStillHeld)
+        XCTAssertEqual(f.api.discovered[scope], 1)
+        let acceptedScopeReads = Array(repeating: Set([scope]), count: useWelcome ? 1 : 2)
+        XCTAssertEqual(f.api.synced, acceptedScopeReads)
+        XCTAssertEqual(f.api.externalJoins, useWelcome ? 0 : 1)
+        let reply = E2ePayload(text: "first outgoing after Ready", attachments: [], stickerUrl: nil)
+        let (ciphertext, epoch) = try f.repo.encryptedMessage(reply, in: cid)
+        XCTAssertEqual(epoch, Int(peer.group.epoch()))
+        let processed = try peer.group.processMessage(provider: peer.provider, msg: Data(ciphertext))
+        let cleartext = try XCTUnwrap(processed.content)
+        XCTAssertEqual(try JSONDecoder.default.decode(E2ePayload.self, from: cleartext), reply)
+        releaseHead(f)
+        awaitState(f) { old.allSatisfy { raw in
+            (try? ChannelId(cid: raw)).map { f.repo.readiness(for: $0) == .ready } ?? false
+        } }
+        XCTAssertEqual(f.api.discovered, Dictionary(uniqueKeysWithValues: (old + [scope]).map { ($0, 1) }))
+        XCTAssertEqual(f.api.synced, acceptedScopeReads + [Set(old)])
     }
 
     func testConcurrentOpenUsesAlreadyAdmittedScopeAndOldSessionResponseCannotPublish() throws {

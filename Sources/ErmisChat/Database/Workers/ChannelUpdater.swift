@@ -488,7 +488,7 @@ class ChannelUpdater: Worker {
                 completion?(nil)
                 return
             }
-            self.e2eRepository.reconcileAcceptedMembership(in: cid)
+            self.e2eRepository.reconcileAcceptedMembership(in: cid, locallyAccepted: true)
             completion?(result.error)
         }
     }

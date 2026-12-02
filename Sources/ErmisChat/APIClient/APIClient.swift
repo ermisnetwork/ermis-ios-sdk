@@ -529,9 +529,16 @@ class APIClient {
             case .e2eSync, .e2eChannelSync: return "sync"
             case .mlsGeneration: return "generation"
             case .externalJoin: return "join_submit"
+            case .invite(_, let action): return action == "accept" ? "invite_accept" : "invite"
+            case .sendMessage: return "message"
+            case .refreshToken: return "auth"
             case .getGroupInfo, .getGroupInfoRefresh, .uploadGroupInfo, .claimGroupInfoRefresh, .reportGroupInfoFailure: return "group_info"
             case .mlsControl(let path): return path.contains("/external_join/operations/") ? "join_receipt" : "control"
-            default: return endpoint.path.value.contains("key_packages") ? "keypackage" : nil
+            default:
+                let path = endpoint.path.value
+                if path.contains("key_packages") { return "keypackage" }
+                if path.contains("/auth/") { return "auth" }
+                return "other"
             }
         }()
         func traceListHttp(_ stage: String, status: Int = 0, bytes: Int = 0) {
