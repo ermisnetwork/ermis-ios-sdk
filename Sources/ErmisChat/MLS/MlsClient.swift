@@ -190,6 +190,13 @@ public class MlsClient {
     private let recoveryCheckpointLock = NSRecursiveLock()
     private let pendingGenerationJoinPrefix = "ermis_mls_generation_join_v1:"
 
+    private struct LegacyWelcomeActivation: Codable, Equatable {
+        let deviceId: String
+        let retired: GroupGenerationMarker
+        let epoch: UInt64
+        let welcomeDigest: Data
+    }
+
     struct GroupGenerationMarker: Codable, Equatable {
         let cid: String
         let generation: UInt64
@@ -816,6 +823,7 @@ public class MlsClient {
         // DEC084 candidates are private staging state until canonical receipt activation.
         let marker = pending?.candidateFenceVersion == 1 ? loadGenerationMarker(cid: cid) : (pending ?? loadGenerationMarker(cid: cid))
         if marker?.status == "checkpoint_corrupt" { throw ClientError("MLS recovery checkpoint is corrupt") }
+        if marker?.status == "retired" { throw MlsError.GroupNotFound(message: "MLS membership was retired") }
         let context = try generationContext(for: marker)
         let group: Group
         if let marker, marker.generation > 0, let groupId = marker.groupId {
@@ -917,6 +925,21 @@ public class MlsClient {
         try writeRecoveryCheckpoint(encoded, key: key)
         userDefaults.set(encoded, forKey: key); userDefaults.set(encoded, forKey: historicalKey)
         if let groupId = marker.groupId { archiveScopesByGroupId[groupId] = (marker.cid, marker.generation) }
+    }
+
+    private func saveActiveGenerationMarker(_ marker: GroupGenerationMarker) throws {
+        recoveryCheckpointLock.lock(); defer { recoveryCheckpointLock.unlock() }
+        guard let key = generationMarkerKey(prefix: generationMarkerPrefix, cid: marker.cid) else {
+            throw ClientError.MlsNoIdentityError()
+        }
+        let encoded = try JSONEncoder().encode(marker)
+        try writeRecoveryCheckpoint(encoded, key: key)
+        userDefaults.set(encoded, forKey: key)
+    }
+
+    private func retiredLegacyMarker(_ marker: GroupGenerationMarker, epoch: UInt64? = nil) -> GroupGenerationMarker {
+        .init(cid: marker.cid, generation: 0, groupId: marker.groupId, epoch: max(marker.epoch, epoch ?? 0),
+              status: "retired", operationId: nil, providerPath: marker.providerPath)
     }
 
     func loadPendingGenerationJoin(cid: String) -> GroupGenerationMarker? {
@@ -1484,17 +1507,138 @@ public class MlsClient {
         }
     }
 
+    private func legacyWelcomeActivationKey(cid: String) throws -> String {
+        guard let key = generationMarkerKey(prefix: "ermis_mls_legacy_welcome_activation_v1:", cid: cid) else {
+            throw ClientError.MlsNoIdentityError()
+        }
+        return key
+    }
+
+    private func legacyWelcomeActivation(cid: String) throws -> LegacyWelcomeActivation? {
+        let key = try legacyWelcomeActivationKey(cid: cid)
+        guard let data = try readRecoveryCheckpoint(key: key) else { return nil }
+        return try JSONDecoder().decode(LegacyWelcomeActivation.self, from: data)
+    }
+
+    func hasRetiredLegacyBinding(cid: String) -> Bool {
+        guard let marker = loadGenerationMarker(cid: cid) else { return false }
+        return marker.generation == 0 && marker.status == "retired"
+    }
+
+    func hasPreparedLegacyWelcome(cid: String) throws -> Bool {
+        guard hasRetiredLegacyBinding(cid: cid) else { return false }
+        return try legacyWelcomeActivation(cid: cid) != nil
+    }
+
+    private func primaryLegacyGroup(cid: String, provider: Provider) throws -> Group? {
+        do { return try Group.loadFromStorage(provider: provider, cid: cid) }
+        catch let error as MlsError {
+            if case .GroupNotFound = error { return nil }
+            throw error
+        }
+    }
+
+    private func prepareLegacyWelcome(
+        marker: GroupGenerationMarker, welcome: Data, ratchetTree: RatchetTree,
+        expectedEpoch: UInt64?, groupId: Data?, provider: Provider
+    ) throws -> Group {
+        let cid = marker.cid
+        let expectedGroupId = Data(cid.utf8)
+        guard let expectedEpoch, expectedEpoch > marker.epoch,
+              groupId == nil || groupId == expectedGroupId,
+              marker.groupId == nil || marker.groupId == expectedGroupId,
+              let deviceId = currentDeviceId, loadPendingGenerationJoin(cid: cid) == nil else {
+            throw ClientError.Unexpected("Legacy Welcome does not advance the retired device scope.")
+        }
+        let retired = retiredLegacyMarker(marker)
+        let key = try legacyWelcomeActivationKey(cid: cid)
+        let proof = LegacyWelcomeActivation(deviceId: deviceId, retired: retired, epoch: expectedEpoch,
+                                            welcomeDigest: Data(SHA256.hash(data: welcome)))
+        let primary = try primaryLegacyGroup(cid: cid, provider: provider)
+        if let retained = try legacyWelcomeActivation(cid: cid) {
+            guard retained == proof, marker == retired else {
+                throw ClientError.Unexpected("Another legacy Welcome activation is pending.")
+            }
+            if let primary, primary.epoch() >= expectedEpoch {
+                guard primary.epoch() == expectedEpoch, primary.isOperational() else {
+                    throw ClientError.Unexpected("Legacy Welcome native readback does not match its checkpoint.")
+                }
+                return primary
+            }
+        } else {
+            guard marker.status == "retired" || marker.status == "active" else {
+                throw ClientError.Unexpected("Legacy Welcome has no retired membership binding.")
+            }
+            if marker.status == "active" {
+                do {
+                    _ = try loadGroup(with: cid)
+                    throw ClientError.Unexpected("Legacy Welcome cannot replace a readable active group.")
+                } catch let error as MlsError {
+                    guard case .GroupNotFound = error else { throw error }
+                }
+            }
+            guard primary.map({ $0.epoch() < expectedEpoch }) ?? true else {
+                throw ClientError.Unexpected("Primary MLS state has no matching Welcome checkpoint.")
+            }
+            try saveActiveGenerationMarker(retired)
+            try writeRecoveryCheckpoint(JSONEncoder().encode(proof), key: key)
+        }
+        let group: Group
+        do {
+            group = try Group.joinWithWelcomeWithPolicy(provider: provider, welcome: welcome, ratchetTree: ratchetTree,
+                                                        allowExpiredTreeLeaves: allowExpiredJoinTreeLeaves)
+        } catch {
+            // Native Welcome persists the group and consumes its KeyPackage in one transaction.
+            // A thrown native error leaves neither published, so a genuine missing key can fall back.
+            try removeRecoveryCheckpoint(key: key)
+            throw error
+        }
+        guard group.groupId() == expectedGroupId, group.epoch() == expectedEpoch, group.isOperational() else {
+            throw ClientError.Unexpected("Installed legacy Welcome does not match its scope.")
+        }
+        return group
+    }
+
+    func finishLegacyWelcomeActivation(cid: String, welcome: Data, epoch: UInt64) throws {
+        assertMutationExecutor()
+        guard let proof = try legacyWelcomeActivation(cid: cid),
+              proof.deviceId == currentDeviceId, proof.epoch == epoch,
+              proof.welcomeDigest == Data(SHA256.hash(data: welcome)),
+              loadGenerationMarker(cid: cid) == proof.retired,
+              loadPendingGenerationJoin(cid: cid) == nil,
+              let provider, let group = try primaryLegacyGroup(cid: cid, provider: provider),
+              group.epoch() == epoch, group.isOperational() else {
+            throw ClientError.Unexpected("Prepared legacy Welcome changed before activation.")
+        }
+        let active = GroupGenerationMarker(cid: cid, generation: 0, groupId: group.groupId(), epoch: epoch,
+                                           status: "active", operationId: nil)
+        try saveGenerationMarker(active)
+        guard loadGenerationMarker(cid: cid) == active, try loadGroup(with: cid).epoch() == epoch else {
+            throw ClientError.Unexpected("Legacy Welcome binding failed readback.")
+        }
+        captureArchive(group)
+        try removeRecoveryCheckpoint(key: legacyWelcomeActivationKey(cid: cid))
+    }
+
     @discardableResult
     func joinWithWelcome(
         cid: String,
         welcome: Data,
         ratchetTree: RatchetTree,
         generation: UInt64 = 0,
-        groupId: Data? = nil
+        groupId: Data? = nil,
+        expectedEpoch: UInt64? = nil
     ) throws -> Group {
         assertMutationExecutor()
         guard let provider else {
             throw ClientError.MlsNoProviderError()
+        }
+        if generation == 0, let marker = loadGenerationMarker(cid: cid) {
+            guard marker.generation == 0 else {
+                throw ClientError.Unexpected("Legacy Welcome cannot replace a newer generation.")
+            }
+            return try prepareLegacyWelcome(marker: marker, welcome: welcome, ratchetTree: ratchetTree,
+                                            expectedEpoch: expectedEpoch, groupId: groupId, provider: provider)
         }
         log.debug("[MLS] Join with welcome", subsystems: .mls)
         let group = try Group.joinWithWelcomeWithPolicy(provider: provider, welcome: welcome, ratchetTree: ratchetTree,
@@ -1542,11 +1686,20 @@ public class MlsClient {
     }
 
     func externalJoinIsolated(cid: String, generation: UInt64, groupInfo: Data, expectedGroupId: Data?) throws -> ExternalJoinResult {
+        try externalJoinIsolated(cid: cid, generation: generation, groupInfo: groupInfo, expectedGroupId: expectedGroupId,
+                                 expectedTargetEpoch: nil)
+    }
+
+    func externalJoinIsolated(cid: String, generation: UInt64, groupInfo: Data, expectedGroupId: Data?,
+                              expectedTargetEpoch: UInt64?) throws -> ExternalJoinResult {
         assertMutationExecutor()
         guard provider != nil, let identity, let userId, let providerDatabaseURL else {
             throw ClientError.MlsNoIdentityError()
         }
         guard loadPendingGenerationJoin(cid: cid) == nil else { throw ClientError("External join outcome pending") }
+        guard try !hasPreparedLegacyWelcome(cid: cid) else {
+            throw ClientError.Unexpected("A legacy Welcome is awaiting its local anchor.")
+        }
         let baseMarker = try JSONEncoder().encode(loadGenerationMarker(cid: cid))
         let baseEpoch = activeGroupEpoch(cid: cid)
         let root = providerDatabaseURL.deletingLastPathComponent().appendingPathComponent("recovery", isDirectory: true)
@@ -1562,6 +1715,9 @@ public class MlsClient {
             throw ClientError.Unexpected("External recovery group identity mismatch.")
         }
         if result.group.hasPendingCommit() { try result.group.mergePendingCommit(provider: candidate) }
+        if let expectedTargetEpoch, result.group.epoch() != expectedTargetEpoch {
+            throw ClientError.Unexpected("External recovery GroupInfo epoch mismatch.")
+        }
         try result.group.saveState(provider: candidate)
         generationProviders[path] = candidate
         generationIdentities[path] = candidateIdentity
@@ -1635,15 +1791,29 @@ public class MlsClient {
     
     func deleteGroup(cid: String) throws {
         assertMutationExecutor()
+        let marker = loadGenerationMarker(cid: cid)
+        var deletedEpoch: UInt64?
         do {
             let group = try loadGroup(with: cid)
+            deletedEpoch = group.epoch()
             let provider = try generationProvider(for: group)
             try group.deleteState(provider: provider)
         } catch let error as MlsError {
-            if case .GroupNotFound = error {
-                return
+            guard case .GroupNotFound = error else { throw error }
+        }
+        guard let marker, marker.generation == 0, loadPendingGenerationJoin(cid: cid) == nil else { return }
+        if marker.status == "active" {
+            try saveActiveGenerationMarker(retiredLegacyMarker(marker, epoch: deletedEpoch))
+            if marker.providerPath == nil, let proof = try legacyWelcomeActivation(cid: cid),
+               proof.deviceId == currentDeviceId, proof.epoch == marker.epoch {
+                try removeRecoveryCheckpoint(key: legacyWelcomeActivationKey(cid: cid))
             }
-            throw error
+        } else if marker.status == "retired", let proof = try legacyWelcomeActivation(cid: cid), proof.retired == marker {
+            // A second removal can supersede a Welcome whose native save completed before its anchor.
+            if let provider, let group = try primaryLegacyGroup(cid: cid, provider: provider), group.epoch() == proof.epoch {
+                try group.deleteState(provider: provider)
+            }
+            try removeRecoveryCheckpoint(key: legacyWelcomeActivationKey(cid: cid))
         }
     }
     

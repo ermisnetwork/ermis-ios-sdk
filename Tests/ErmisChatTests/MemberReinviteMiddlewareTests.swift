@@ -1,6 +1,7 @@
 import CoreData
 import XCTest
 @testable import ErmisChat
+import ErmisChatUI
 
 final class MemberReinviteMiddlewareTests: XCTestCase {
     private let cid = ChannelId(type: .team, projectId: "project", id: "reinvite")
@@ -49,6 +50,22 @@ final class MemberReinviteMiddlewareTests: XCTestCase {
         }
     }
 
+    func testDelayedDeclineDoesNotOverwriteReinvitedMembership() throws {
+        let db = try database()
+        let old = try payload(type: "notification.invite_rejected", user: "target").event()
+        let newer = try XCTUnwrap(payload(type: "notification.invite_accepted", user: "target").memberContainer?.member)
+        try db.writeAndWait { session in
+            let channel = try XCTUnwrap(session.channel(cid: self.cid))
+            let member = try session.saveMember(payload: newer, channelId: self.cid)
+            member.memberCreatedAt = Date(timeIntervalSince1970: 1_800_000_000).bridgeDate
+            member.channelRoleRaw = MemberRole.pending.rawValue
+            channel.members.insert(member)
+            channel.membership = member
+            XCTAssertNil(EventDataProcessorMiddleware().handle(event: old, session: session))
+            XCTAssertEqual(channel.membership?.channelRoleRaw, MemberRole.pending.rawValue)
+        }
+    }
+
     func testCachedMlsAcceptanceRetainsExistingPublicEvent() throws {
         let db = try database()
         let event = try payload(type: "notification.invite_accepted", user: "target").event()
@@ -74,6 +91,67 @@ final class MemberReinviteMiddlewareTests: XCTestCase {
             _ = EventDataProcessorMiddleware().handle(event: event, session: session)
             _ = MemberEventMiddleware().handle(event: event, session: session)
             XCTAssertNil(EventDTOConverterMiddleware().handle(event: event, session: session))
+        }
+    }
+
+    func testTeamAcceptAndRemovalUpdateMemberCountOnceWithPartialRoster() throws {
+        let db = try database()
+        let accepted = try NotificationInviteAcceptedEventDTO(from: payload(type: "notification.invite_accepted", user: "peer"))
+        let removed = try MemberRemovedEventDTO(from: payload(type: "member.removed", user: "peer"))
+        try db.writeAndWait { session in
+            let channel = try XCTUnwrap(session.channel(cid: self.cid))
+            let pending = try session.saveMember(payload: accepted.member, channelId: self.cid)
+            pending.channelRoleRaw = MemberRole.pending.rawValue
+            channel.members.insert(pending)
+            channel.memberCount = 43
+
+            for _ in 0..<2 {
+                _ = MemberEventMiddleware().handle(event: accepted, session: session)
+                XCTAssertEqual(channel.memberCount, 44)
+            }
+            for _ in 0..<2 {
+                _ = MemberEventMiddleware().handle(event: removed, session: session)
+                XCTAssertEqual(channel.memberCount, 43)
+            }
+        }
+    }
+
+    func testAcceptanceWithoutPriorMembershipRepairsSmallRosterWithoutInflatingPartialRoster() throws {
+        let db = try database()
+        let accepted = try NotificationInviteAcceptedEventDTO(from: payload(type: "notification.invite_accepted", user: "peer"))
+        let owner = try NotificationInviteAcceptedEventDTO(from: payload(type: "notification.invite_accepted", user: "owner"))
+        try db.writeAndWait { session in
+            let channel = try XCTUnwrap(session.channel(cid: self.cid))
+            channel.members.insert(try session.saveMember(payload: owner.member, channelId: self.cid))
+            channel.memberCount = 1
+            _ = MemberEventMiddleware().handle(event: accepted, session: session)
+            XCTAssertEqual(channel.memberCount, 2)
+            channel.memberCount = 43
+            _ = MemberEventMiddleware().handle(event: accepted, session: session)
+            XCTAssertEqual(channel.memberCount, 43)
+        }
+    }
+
+    func testDeclineUsesFormerMembersCachedNameAndHidesUnknownIdentifier() throws {
+        let db = try database()
+        let rejected = try NotificationInviteRejectedEventDTO(from: payload(
+            type: "notification.invite_rejected", user: "known-peer", name: "Fixture Profile"
+        ))
+        try db.writeAndWait { session in
+            let channel = try XCTUnwrap(session.channel(cid: self.cid))
+            let member = try session.saveMember(payload: rejected.member, channelId: self.cid)
+            member.channelRoleRaw = MemberRole.pending.rawValue
+            channel.members.insert(member)
+            _ = MemberEventMiddleware().handle(event: rejected, session: session)
+            let model = try XCTUnwrap(try channel.asModel())
+            XCTAssertFalse(channel.members.contains(member))
+            let formatter = DefaultSystemMessageFormatter()
+            let known = try XCTUnwrap(formatter.format(systemMessage: .inviteRejected(userId: "known-peer"), in: model))
+            XCTAssertTrue(known.contains("Fixture Profile"))
+            XCTAssertFalse(known.contains("known-peer"))
+            let unknown = try XCTUnwrap(formatter.format(systemMessage: .inviteRejected(userId: "unknown-peer"), in: model))
+            XCTAssertFalse(unknown.contains("unknown-peer"))
+            XCTAssertFalse(unknown.isEmpty)
         }
     }
 
@@ -105,16 +183,18 @@ final class MemberReinviteMiddlewareTests: XCTestCase {
         return db
     }
 
-    private func payload(type: String, user: String, channel: ChannelId? = nil, mlsEnabled: Bool = true) throws -> EventPayload {
+    private func payload(
+        type: String, user: String, channel: ChannelId? = nil, mlsEnabled: Bool = true, name: String = "Member"
+    ) throws -> EventPayload {
         let channel = channel ?? cid
         let bytes = Data("""
         {"type":"\(type)","cid":"\(channel.rawValue)","mls_enabled":\(mlsEnabled),
          "created_at":"2026-10-05T16:53:13.000Z","self_remove":false,
          "user":{"id":"owner","name":"Owner","role":"user",
            "created_at":"2026-10-05T16:00:00.000Z","updated_at":"2026-10-05T16:53:13.000Z"},
-         "member":{"user_id":"\(user)","channel_role":"member",
+         "member":{"user_id":"\(user)","channel_role":"member","banned":false,"blocked":false,
            "created_at":"2026-10-05T16:53:13.000Z",
-           "user":{"id":"\(user)","name":"Member","role":"user",
+           "user":{"id":"\(user)","name":"\(name)","role":"user",
              "created_at":"2026-10-05T16:00:00.000Z","updated_at":"2026-10-05T16:53:13.000Z"}}}
         """.utf8)
         return try JSONDecoder.default.decode(EventPayload.self, from: bytes)
@@ -131,10 +211,16 @@ final class MemberReinviteMiddlewareTests: XCTestCase {
             dto.membership = initialMember
             _ = MemberEventMiddleware().handle(event: removed, session: session)
             XCTAssertNil(dto.membership)
+        }
+        try db.writeAndWait { session in
             XCTAssertTrue(ChannelDTO.fetchAllJoinedMlsEnabled(context: (try XCTUnwrap(session as? NSManagedObjectContext))).isEmpty)
+            let dto = try XCTUnwrap(session.channel(cid: self.cid))
             _ = MemberEventMiddleware().handle(event: accepted, session: session)
             XCTAssertEqual(dto.membership?.user.userId, "target")
             XCTAssertEqual(dto.members.filter { $0.user.userId == "target" }.count, 1)
+        }
+        // Startup discovery reads committed membership, after the event transaction.
+        try db.writeAndWait { session in
             XCTAssertEqual(ChannelDTO.fetchAllJoinedMlsEnabled(context: (try XCTUnwrap(session as? NSManagedObjectContext))).count, 1)
         }
     }
@@ -198,6 +284,8 @@ final class MemberReinviteMiddlewareTests: XCTestCase {
                 let dto = try XCTUnwrap(session.channel(cid: self.cid))
                 XCTAssertEqual(dto.membership?.user.userId, "target", type)
                 XCTAssertEqual(dto.members.filter { $0.user.userId == "target" }.count, 1, type)
+            }
+            try db.writeAndWait { session in
                 XCTAssertEqual(ChannelDTO.fetchAllJoinedMlsEnabled(context: try XCTUnwrap(session as? NSManagedObjectContext)).count, 1, type)
             }
         }

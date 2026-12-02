@@ -4,7 +4,7 @@ import open_mls_ios
 import CryptoKit
 
 final class MlsPersistenceTests: XCTestCase {
-    private final class DeviceIdSecureStore: MlsDeviceIdSecureStoring {
+    final class DeviceIdSecureStore: MlsDeviceIdSecureStoring {
         var values: [UserId: String] = [:]
 
         func load(userId: UserId) throws -> String? {
@@ -280,6 +280,90 @@ final class MlsPersistenceTests: XCTestCase {
         XCTAssertEqual(try resumed.loadGroup(with: cid).epoch(), 3)
     }
 
+    func testReinviteWelcomeReplacesDeletedLegacyIsolatedProvider() throws {
+        let client = try makeCheckpointBackedClient(userId: "receiver")
+        let provider = Provider()
+        let sender = try Identity(provider: provider, userId: "sender")
+        let cid = "team:project:legacy-reinvite"
+        let group = try Group.createWithCid(provider: provider, founder: sender, cid: cid)
+        let info = try group.exportGroupInfo(provider: provider, sender: sender, withRatchetTree: true)
+        let isolated = try client.externalJoinIsolated(cid: cid, generation: 0, groupInfo: info, expectedGroupId: group.groupId())
+        let pending = try XCTUnwrap(client.loadPendingGenerationJoin(cid: cid))
+        try client.activateExternalJoinCandidate(cid: cid, expected: pending, group: isolated.group)
+        try client.finishExternalJoinCandidate(cid: cid, expected: pending)
+        let legacyMarker = try XCTUnwrap(client.loadGenerationMarker(cid: cid))
+        XCTAssertNotNil(legacyMarker.providerPath)
+        try client.deleteGroup(cid: cid)
+        XCTAssertEqual(client.loadGenerationMarker(cid: cid)?.status, "retired")
+        XCTAssertThrowsError(try client.loadGroup(with: cid))
+        // Reproduce the persisted pointer left by a pre-fix build after native deletion.
+        try client.saveGenerationMarker(legacyMarker)
+
+        _ = try group.selfUpdate(provider: provider, sender: sender)
+        try group.mergePendingCommit(provider: provider)
+        let otherProvider = Provider()
+        let other = try Identity(provider: otherProvider, userId: "other-device")
+        let otherAdd = try group.addMembers(provider: provider, sender: sender,
+            newMembers: [other.keyPackage(provider: otherProvider)])
+        try group.mergePendingCommit(provider: provider)
+        XCTAssertThrowsError(try client.joinWithWelcome(cid: cid, welcome: XCTUnwrap(otherAdd.welcome),
+            ratchetTree: group.exportRatchetTree(), expectedEpoch: group.epoch())) { error in
+            guard let mlsError = error as? MlsError, case .NoMatchingKeyPackage = mlsError else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertFalse(try client.hasPreparedLegacyWelcome(cid: cid), "A missing local key must not fence fallback")
+
+        let add = try group.addMembers(provider: provider, sender: sender,
+            newMembers: [KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))])
+        try group.mergePendingCommit(provider: provider)
+        let welcome = try XCTUnwrap(add.welcome)
+        let joined = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: group.exportRatchetTree(),
+                                                expectedEpoch: group.epoch())
+        XCTAssertThrowsError(try client.loadGroup(with: cid), "Prepared MLS state is private before its anchor")
+        XCTAssertTrue(try client.hasPreparedLegacyWelcome(cid: cid))
+
+        // Model process loss after native consumed the KeyPackage and persisted the group.
+        try client.reset()
+        try client.setup(with: "receiver")
+        XCTAssertThrowsError(try client.joinWithWelcome(cid: cid, welcome: Data([0]),
+            ratchetTree: group.exportRatchetTree(), expectedEpoch: group.epoch()))
+        let retained = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: group.exportRatchetTree(),
+                                                   expectedEpoch: group.epoch())
+        XCTAssertEqual(retained.epoch(), joined.epoch())
+        XCTAssertThrowsError(try client.externalJoinIsolated(cid: cid, generation: 0,
+            groupInfo: info, expectedGroupId: group.groupId()))
+        try client.finishLegacyWelcomeActivation(cid: cid, welcome: welcome, epoch: retained.epoch())
+        XCTAssertFalse(try client.hasPreparedLegacyWelcome(cid: cid))
+
+        XCTAssertEqual(try client.loadGroup(with: cid).epoch(), group.epoch())
+        XCTAssertNil(client.loadGenerationMarker(cid: cid)?.providerPath)
+        let message = Data("fresh membership".utf8)
+        let ciphertext = try group.createMessage(provider: provider, sender: sender, plaintext: message)
+        let receiver = try client.loadGroup(with: cid)
+        XCTAssertEqual(receiver.groupId(), joined.groupId())
+        XCTAssertEqual(try receiver.processMessageDeferred(provider: XCTUnwrap(client.provider), msg: ciphertext).content, message)
+
+        let indices = group.membersByUserId(userId: "receiver").map(\.index)
+        XCTAssertFalse(indices.isEmpty)
+        _ = try group.removeMembers(provider: provider, sender: sender, memberIndices: indices)
+        try group.mergePendingCommit(provider: provider)
+        let excluded = try group.createMessage(provider: provider, sender: sender, plaintext: Data("while removed".utf8))
+        try client.deleteGroup(cid: cid)
+        let nextAdd = try group.addMembers(provider: provider, sender: sender,
+            newMembers: [KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))])
+        try group.mergePendingCommit(provider: provider)
+        let nextWelcome = try XCTUnwrap(nextAdd.welcome)
+        let second = try client.joinWithWelcome(cid: cid, welcome: nextWelcome, ratchetTree: group.exportRatchetTree(),
+                                                 expectedEpoch: group.epoch())
+        try client.finishLegacyWelcomeActivation(cid: cid, welcome: nextWelcome, epoch: second.epoch())
+        let current = try client.loadGroup(with: cid)
+        XCTAssertEqual(current.epoch(), group.epoch())
+        XCTAssertThrowsError(try current.processMessageDeferred(provider: XCTUnwrap(client.provider), msg: excluded))
+        let next = try group.createMessage(provider: provider, sender: sender, plaintext: message)
+        XCTAssertEqual(try current.processMessageDeferred(provider: XCTUnwrap(client.provider), msg: next).content, message)
+    }
+
     func testIsolatedCandidateCannotOverwriteInterveningActiveEpoch() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ermis-isolated-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -376,13 +460,7 @@ final class MlsPersistenceTests: XCTestCase {
     }
 
     func testNoMatchingWelcomeIsTypedAndDoesNotDeleteExistingGroupForRetry() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ermis-mls-welcome-error-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let client = MlsClient(storageFolderURL: root)
-        try client.setup(with: "local-user")
+        let client = try makeCheckpointBackedClient(userId: "local-user")
         let provider = try XCTUnwrap(client.provider)
         let identity = try XCTUnwrap(client.identity)
         let cid = "team:typed-welcome"

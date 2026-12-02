@@ -60,7 +60,9 @@ class ChannelUpdater: Worker {
                     return
                 }
                 let queued = self.e2eRepository.getPendingRemoveMemberUserIds(channelCid: cid.rawValue)
-                let ghosts = queued.filter { !active.contains($0) }
+                // The roster also verifies inactive Add targets whose earlier Decline was
+                // missed. The native composite commit ignores targets with no old leaves.
+                let ghosts = Set(queued).union(userIds).subtracting(active).sorted()
                 log.info(
                     "[MLS] state=ghost_roster_verified member_count=\(members.count) queued_count=\(queued.count) inactive_count=\(ghosts.count)",
                     subsystems: .mls

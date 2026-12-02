@@ -84,6 +84,19 @@ public struct Channel {
     public var lastActiveMembers: [ChannelMember] { _lastActiveMembers }
     @CoreDataLazy private var _lastActiveMembers: [ChannelMember]
 
+    private weak var userLookupContext: NSManagedObjectContext?
+
+    /// Resolves a locally known user in this channel's project, including former members.
+    public func cachedDisplayName(forUserId userId: UserId) -> String? {
+        guard let context = userLookupContext else { return nil }
+        var name: String?
+        context.performAndWait {
+            name = UserDTO.load(id: userId, projectId: cid.projectId, context: context)?.name
+        }
+        guard let name, !name.isEmpty, name != userId else { return nil }
+        return name
+    }
+
     /// A list of currently typing users.
     public var currentlyTypingUsers: Set<ChatUser> { _currentlyTypingUsers }
     @CoreDataLazy private var _currentlyTypingUsers: Set<ChatUser>
@@ -294,6 +307,7 @@ public struct Channel {
         $_latestMessages = (latestMessages, underlyingContext)
         $_lastMessageFromCurrentUser = (lastMessageFromCurrentUser, underlyingContext)
         $_lastActiveMembers = (lastActiveMembers, underlyingContext)
+        userLookupContext = underlyingContext
         $_currentlyTypingUsers = (currentlyTypingUsers, underlyingContext)
         $_lastActiveWatchers = (lastActiveWatchers, underlyingContext)
         $_pinnedMessages = (pinnedMessages, underlyingContext)

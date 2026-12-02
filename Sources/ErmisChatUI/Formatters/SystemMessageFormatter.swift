@@ -100,7 +100,11 @@ class DefaultSystemMessageFormatter: SystemMessageFormatter {
             }
         case .inviteRejected(let userId):
             if !channel.isDirectMessageChannel {
-                let userName = userName(of: userId, in: channel)
+                let userName = channel.cachedDisplayName(forUserId: userId)
+                    ?? channel.lastActiveMembers.first(where: {
+                        $0.userId == userId && $0.name?.isEmpty == false && $0.name != userId
+                    })?.name
+                    ?? L10n.MemberRole.member
                 return L10n.Message.System.userRejectedInvitation(userName)
             }
             return nil

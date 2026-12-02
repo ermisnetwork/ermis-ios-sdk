@@ -145,6 +145,13 @@ final class MlsFieldLogDestinationTests: XCTestCase {
         XCTAssertNil(MlsFieldMarkerProjector.project("mls_join_http stage=registration result=response status=2000"))
     }
 
+    func testPendingWelcomeMarkerKeepsOnlyFixedMetadata() {
+        let marker = "join_checkpoint stage=welcome_deferred source=websocket reason=membership_pending"
+        let input = "[E2EE_JOIN] stage=welcome_deferred source=websocket reason=membership_pending"
+        XCTAssertTrue(MlsFieldMarkerProjector.isCanonical(marker))
+        XCTAssertEqual(MlsFieldMarkerProjector.project(input + " payload=private-fixture"), marker)
+    }
+
     func testReadinessMarkersUseActualLifecycleRawValues() {
         for state in [E2eeChannelReadiness.restoring, .recovered, .historyIncomplete,
                       .waitingForRepair, .clientUpgradeRequired, .infrastructureRetryable] {

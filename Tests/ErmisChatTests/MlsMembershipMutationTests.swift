@@ -32,6 +32,8 @@ final class MlsMembershipMutationTests: XCTestCase {
         let peerProvider: Provider
         let peerIdentity: Identity
         let peerGroup: Group
+        let reinviteProvider: Provider
+        let reinviteIdentity: Identity
     }
     private func makeClient(root: URL, defaults: UserDefaults, store: MlsDeviceIdStore) throws -> MlsClient {
         let client = MlsClient(storageFolderURL: root, deviceIdStore: store, userDefaults: defaults)
@@ -82,13 +84,22 @@ final class MlsMembershipMutationTests: XCTestCase {
             session.savePendingRemoveMember(userId: "ios", channelCid: cid.rawValue)
         }
         try body(Fixture(client: client, repository: repository, database: database, root: root, defaults: defaults, deviceStore: store, cid: cid,
-                         peerProvider: providers[3], peerIdentity: identities[3], peerGroup: peerGroup))
+                         peerProvider: providers[3], peerIdentity: identities[3], peerGroup: peerGroup,
+                         reinviteProvider: providers[0], reinviteIdentity: identities[0]))
     }
     private func stage(_ f: Fixture) throws -> MlsMembershipMutation {
         try f.repository.prepareMembershipRemove(cid: f.cid, targets: ["target"], ghosts: ["ghost"])
         return try XCTUnwrap(f.client.membershipMutationStore().load(cid: f.cid.rawValue))
     }
     func testDelayedRemovalTombstonePreservesReaddedNativeGroupAndPendingInbox() throws {
+        try checkRemovalWithFreshInvitation(joinedAt: 1_001, retained: true)
+    }
+
+    func testKickRetiresOldGroupWithoutDiscardingNewPendingInvitation() throws {
+        try checkRemovalWithFreshInvitation(joinedAt: 999, retained: false)
+    }
+
+    private func checkRemovalWithFreshInvitation(joinedAt: TimeInterval, retained: Bool) throws {
         for role in [MemberRole.member, .pending] {
             try fixture { f in
                 let memberJSON = """
@@ -104,7 +115,7 @@ final class MlsMembershipMutationTests: XCTestCase {
                     let saved = try session.saveMember(payload: member, channelId: f.cid)
                     channel.members.insert(saved)
                     channel.membership = saved
-                    channel.mlsGroupJoinedAt = Date(timeIntervalSince1970: 999).bridgeDate
+                    channel.mlsGroupJoinedAt = Date(timeIntervalSince1970: joinedAt).bridgeDate
                 }
                 let eventId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
                 let eventJSON = """
@@ -124,7 +135,7 @@ final class MlsMembershipMutationTests: XCTestCase {
                     done.fulfill()
                 }
                 wait(for: [done], timeout: 5)
-                XCTAssertTrue(f.client.isGroupLoaded(cid: f.cid.rawValue), "New active/pending membership must protect the current native group")
+                XCTAssertEqual(f.client.isGroupLoaded(cid: f.cid.rawValue), retained)
                 if let group = try? f.client.loadGroup(with: f.cid.rawValue) {
                     XCTAssertTrue(group.isOperational())
                     XCTAssertEqual(group.membersByUserId(userId: "ios").count, 2)
@@ -132,6 +143,11 @@ final class MlsMembershipMutationTests: XCTestCase {
                 XCTAssertEqual(try store.fetchCursor(accountId: "admin", scopeCid: f.cid.rawValue), cursor)
                 XCTAssertEqual(try store.loadPendingEvents(accountId: "admin", scopeCid: f.cid.rawValue).map(\.eventId), [eventId])
                 XCTAssertEqual(try store.removedCursor(accountId: "admin"), removed.nextCursor)
+                try f.database.writeAndWait { session in
+                    let dto = try XCTUnwrap(session.channel(cid: f.cid))
+                    XCTAssertEqual(dto.membership?.channelRoleRaw, role.rawValue)
+                    XCTAssertEqual(dto.mlsGroupJoinedAt?.bridgeDate, retained ? Date(timeIntervalSince1970: joinedAt) : nil)
+                }
             }
         }
     }
@@ -270,6 +286,60 @@ final class MlsMembershipMutationTests: XCTestCase {
             XCTAssertEqual(group.epoch(), before + 1)
             XCTAssertEqual(group.membersByUserId(userId: "ios").count, 1)
             XCTAssertTrue(group.isOperational())
+        }
+    }
+
+    func testH4InviteDeclineQueuesExistingLeavesForTheNextAdd() throws {
+        try fixture { f in
+            try f.database.writeAndWait { $0.deletePendingRemoveMember(userId: "ios", channelCid: f.cid.rawValue) }
+            let source = """
+            {"user_id":"ios","channel_role":"rejected","created_at":"2026-11-19T00:00:00Z","user":{"id":"ios","name":"ios"}}
+            """
+            let payload = try JSONDecoder.default.decode(MemberPayload.self, from: Data(source.utf8))
+            var event: NotificationInviteRespondBackEvent?
+            try f.database.writeAndWait { session in
+                let context = try XCTUnwrap(session as? NSManagedObjectContext)
+                let dto = ChannelDTO.loadOrCreate(cid: f.cid, context: context, cache: nil)
+                dto.createdAt = Date().bridgeDate
+                dto.updatedAt = dto.createdAt
+                dto.mlsEnabled = true
+                let member = try session.saveMember(payload: payload, channelId: f.cid)
+                event = try NotificationInviteRespondBackEvent(topicCids: [], channel: dto.asModel(),
+                    mlsEnabled: true, member: member.asModel(), respondBackType: .reject, createdAt: Date())
+            }
+            let center = EventNotificationCenter(database: f.database)
+            let key = try f.reinviteIdentity.keyPackage(provider: f.reinviteProvider)
+            // Bellboy membership has gone, but the tree still has the old signer. With no
+            // removal the native Add filters the package and can produce no valid operation.
+            let oldGroup = try f.client.loadGroup(with: f.cid.rawValue)
+            XCTAssertThrowsError(try oldGroup.commitMemberAddWithRemovals(provider: XCTUnwrap(f.client.provider),
+                sender: XCTUnwrap(f.client.identity), removeUserIds: [], addMembers: [key])) { error in
+                guard let mlsError = error as? MlsError, case .InvalidState = mlsError else {
+                    return XCTFail("Expected the stale signer to block the native Add")
+                }
+            }
+            f.repository.eventsController(EventsController(notificationCenter: center), didReceiveEvent: try XCTUnwrap(event))
+            let queued = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                f.repository.hasPendingRemoveMember(userId: "ios", channelCid: f.cid.rawValue)
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [queued], timeout: 5), .completed)
+            let ghosts = f.repository.getPendingRemoveMemberUserIds(channelCid: f.cid.rawValue)
+            try f.repository.prepareMembershipAdd(cid: f.cid, targets: ["ios"], ghosts: ghosts, keyPackages: [key])
+            let record = try XCTUnwrap(f.client.membershipMutationStore().load(cid: f.cid.rawValue))
+            f.repository.membershipMutationSender = { _, settle in settle(nil) }
+            let done = expectation(description: "Declined invitation replaced")
+            XCTAssertTrue(try f.repository.resumeMembershipMutation(cid: f.cid) { error in XCTAssertNil(error); done.fulfill() })
+            wait(for: [done], timeout: 5)
+            let group = try f.client.loadGroup(with: f.cid.rawValue)
+            XCTAssertEqual(group.membersByUserId(userId: "ios").count, 1)
+            let joined = try Group.joinWithWelcome(provider: f.reinviteProvider, welcome: record.welcome,
+                                                   ratchetTree: group.exportRatchetTree())
+            XCTAssertEqual(joined.epoch(), group.epoch())
+            let text = Data("after decline and re-invite".utf8)
+            let cipher = try group.createMessage(provider: XCTUnwrap(f.client.provider),
+                                                 sender: XCTUnwrap(f.client.identity), plaintext: text)
+            XCTAssertEqual(try joined.processMessage(provider: f.reinviteProvider, msg: cipher).content, text)
+            XCTAssertFalse(f.repository.hasPendingRemoveMember(userId: "ios", channelCid: f.cid.rawValue))
         }
     }
     func testBoundedSmallAndLargeMutationCost() throws {

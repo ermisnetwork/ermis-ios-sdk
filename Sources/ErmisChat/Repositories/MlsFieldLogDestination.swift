@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import ErmisShared
 
 /// Opt-in diagnostics for owner-operated device tests. Only fixed markers reach disk.
@@ -17,6 +18,21 @@ public final class MlsFieldLogDestination: BaseLogDestination {
                   showIdentifier: false, showThreadName: false, showFileName: false,
                   showLineNumber: false, showFunctionName: false)
         self.directoryURL = directoryURL
+    }
+
+    /// Copies the retained diagnostic history in rotation order and hashes identifiers for sharing.
+    public static func supportSnapshot() throws -> Data {
+        guard let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            throw MlsFieldLogWriter.Failure.invalidDirectory
+        }
+        return try MlsFieldLogWriter.supportSnapshot(
+            directoryURL: directory.appendingPathComponent("mls-field-capture", isDirectory: true)
+        )
+    }
+
+    public static func recordSupportUI(openingReport: Bool) {
+        let action = openingReport ? "report_opened" : "export_requested"
+        log.info("support_ui action=\(action)", subsystems: .mls)
     }
 
     public override func process(logDetails: LogDetails) {
@@ -150,6 +166,42 @@ final class MlsFieldLogWriter {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try excludedDirectory.setResourceValues(values)
+    }
+
+    static func supportSnapshot(directoryURL: URL) throws -> Data {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        let manager = FileManager.default
+        let clock = ISO8601DateFormatter()
+        clock.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let identifiers = try NSRegularExpression(pattern: #"\b(cid|uuid|event_id|operation_id|request_id|message_id)=([a-zA-Z0-9_:-]{1,256})(?![a-zA-Z0-9_:-])"#)
+        var output = Data()
+        for name in ["previous.log", "current.log"] {
+            let file = directoryURL.appendingPathComponent(name)
+            guard manager.fileExists(atPath: file.path) else { continue }
+            let attributes = try manager.attributesOfItem(atPath: file.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = attributes[.size] as? NSNumber, size.intValue <= maximumFileBytes,
+                  let lines = String(data: try Data(contentsOf: file), encoding: .utf8) else {
+                throw Failure.invalidFile
+            }
+            for line in lines.split(separator: "\n") {
+                guard let split = line.firstIndex(of: " "),
+                      clock.date(from: String(line[..<split])) != nil else { continue }
+                let marker = String(line[line.index(after: split)...])
+                guard MlsFieldMarkerProjector.isCanonical(marker) else { continue }
+                var safe = marker
+                for match in identifiers.matches(in: marker, range: NSRange(marker.startIndex..., in: marker)).reversed() {
+                    guard let whole = Range(match.range, in: safe),
+                          let key = Range(match.range(at: 1), in: marker),
+                          let raw = Range(match.range(at: 2), in: marker) else { continue }
+                    let digest = SHA256.hash(data: Data(marker[raw].utf8)).map { String(format: "%02x", $0) }.joined()
+                    safe.replaceSubrange(whole, with: "\(marker[key])_sha256=\(digest)")
+                }
+                output.append(Data("\(line[..<split]) \(safe)\n".utf8))
+            }
+        }
+        return output
     }
 
     func append(marker: String, date: Date) throws {
