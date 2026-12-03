@@ -140,7 +140,8 @@ final class E2eeBootstrapQueue {
     private var promoted = Set<UUID>()
     private var deferredSync = Set<String>()
     private var invitationSyncRequired = Set<String>()
-    private var localAccepts = Set<String>()
+    private var localAccepts: [String: UUID] = [:]
+    private var handledLocalAccepts: [String: UUID] = [:]
     private var active: Entry?
     private var foregroundInvitation: Entry?
     private var isRunning = false
@@ -303,15 +304,39 @@ final class E2eeBootstrapQueue {
         deferredSync.insert(cid.rawValue); return true
     }
 
-    func requireInvitationSync(_ cid: ChannelId, locallyAccepted: Bool = false) {
+    @discardableResult
+    func markLocalAccept(_ cid: ChannelId) -> UUID {
+        lock.lock(); defer { lock.unlock() }
+        let token = UUID()
+        localAccepts[cid.rawValue] = token
+        return token
+    }
+
+    func clearLocalAccept(_ cid: ChannelId, token: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        if localAccepts[cid.rawValue] == token {
+            localAccepts.removeValue(forKey: cid.rawValue)
+        }
+    }
+
+    func hasHandledLocalAccept(_ cid: ChannelId, token: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return handledLocalAccepts[cid.rawValue] == token
+    }
+
+    func requireInvitationSync(_ cid: ChannelId, locallyAccepted: Bool = false, localAcceptToken: UUID? = nil) {
         lock.lock(); defer { lock.unlock() }
         invitationSyncRequired.insert(cid.rawValue)
-        if locallyAccepted { localAccepts.insert(cid.rawValue) }
+        if locallyAccepted {
+            localAccepts[cid.rawValue] = localAcceptToken ?? localAccepts[cid.rawValue] ?? UUID()
+        }
     }
 
     func takeLocalAccept(_ cid: ChannelId) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return localAccepts.remove(cid.rawValue) != nil
+        guard let token = localAccepts.removeValue(forKey: cid.rawValue) else { return false }
+        handledLocalAccepts[cid.rawValue] = token
+        return true
     }
 
     func needsInvitationSync(_ cid: ChannelId) -> Bool {
@@ -347,7 +372,7 @@ final class E2eeBootstrapQueue {
         lock.lock(); defer { lock.unlock() }
         pending.removeAll(); urgent.removeAll(); head = 0; urgentHead = 0; priorityStreak = 0
         admitted.removeAll(); promoted.removeAll(); deferredSync.removeAll(); active = nil; isRunning = false
-        invitationSyncRequired.removeAll(); localAccepts.removeAll(); foregroundInvitation = nil
+        invitationSyncRequired.removeAll(); localAccepts.removeAll(); handledLocalAccepts.removeAll(); foregroundInvitation = nil
         prepared.removeAll(); preparedHead = 0; preparedIds.removeAll(); pointReads.removeAll(); syncing.removeAll()
         preparedPoints.removeAll(); preparedPointHead = 0
         fullSyncRequested = false
@@ -843,7 +868,21 @@ class E2eRepository: EventsControllerDelegate {
     private var pendingSyncCompletions: [() -> Void] = []
     private let membershipRequestLock = NSLock()
     private var membershipRequestsInFlight: Set<String> = []
+    private var membershipPreparationInFlight: Set<String> = []
     private var membershipLastAttempt: [String: Date] = [:]
+
+    func tryBeginMembershipPreparation(cid: ChannelId) -> Bool {
+        membershipRequestLock.lock()
+        defer { membershipRequestLock.unlock() }
+        guard !membershipRequestsInFlight.contains(cid.rawValue) else { return false }
+        return membershipPreparationInFlight.insert(cid.rawValue).inserted
+    }
+
+    func endMembershipPreparation(cid: ChannelId) {
+        membershipRequestLock.lock()
+        membershipPreparationInFlight.remove(cid.rawValue)
+        membershipRequestLock.unlock()
+    }
     var membershipMutationSender: ((MlsMembershipMutation, @escaping (Error?) -> Void) -> Void)?
     var membershipMutationStageHook: (String) throws -> Void = { _ in }
 
@@ -875,10 +914,29 @@ class E2eRepository: EventsControllerDelegate {
 
     private var membershipRefresh: E2eeMembershipRefreshCoordinator?
 
+    /// Mark an in-flight local invite accept before the HTTP request finishes so an
+    /// early WebSocket accept notification still receives foreground priority.
+    @discardableResult
+    func beginLocalInviteAccept(in cid: ChannelId) -> UUID {
+        bootstrapQueue.markLocalAccept(mlsGroupCid(for: cid))
+    }
+
+    func cancelLocalInviteAccept(in cid: ChannelId, token: UUID) {
+        bootstrapQueue.clearLocalAccept(mlsGroupCid(for: cid), token: token)
+    }
+
     /// Also used by local accept when realtime delivery is missing or arrives later.
-    func reconcileAcceptedMembership(in cid: ChannelId, locallyAccepted: Bool = false) {
+    func reconcileAcceptedMembership(in cid: ChannelId, locallyAccepted: Bool = false, localAcceptToken: UUID? = nil) {
         let scope = mlsGroupCid(for: cid)
-        bootstrapQueue.requireInvitationSync(scope, locallyAccepted: locallyAccepted)
+        if locallyAccepted {
+            if bootstrapQueue.ownsForegroundInvitation(scope) {
+                return
+            }
+            if let localAcceptToken, bootstrapQueue.hasHandledLocalAccept(scope, token: localAcceptToken) {
+                return
+            }
+        }
+        bootstrapQueue.requireInvitationSync(scope, locallyAccepted: locallyAccepted, localAcceptToken: localAcceptToken)
         membershipRefresh?.refresh(scope, recheckIfInFlight: true)
     }
 
@@ -1294,7 +1352,8 @@ class E2eRepository: EventsControllerDelegate {
                     case .admitted:
                         break
                     }
-                    guard !self.shouldSkipWelcome(cid: cid, incomingGeneration: mlsProtocol.groupGeneration) else {
+                    guard !self.shouldSkipWelcome(cid: cid, incomingGeneration: mlsProtocol.groupGeneration,
+                                                  incomingEpoch: mlsProtocol.epoch) else {
                         trace.info(stage: "welcome_skipped", source: "websocket", result: "skipped", reason: "group_exists",
                             groupLoaded: true, eventEpoch: mlsProtocol.epoch)
                         return
@@ -1381,8 +1440,11 @@ class E2eRepository: EventsControllerDelegate {
                             anchorSaved(nil)
                         } catch { anchorSaved(error) }
                     } else {
-                        self.saveMlsGroupJoinedAt(cidString: cid, epoch: joinedEpoch,
-                            welcomeAt: mlsEvent.createdAt, completion: anchorSaved)
+                        do {
+                            try self.saveMlsGroupJoinedAtAndWait(cidString: cid, epoch: joinedEpoch,
+                                welcomeAt: mlsEvent.createdAt, requireChannel: false)
+                            anchorSaved(nil)
+                        } catch { anchorSaved(error) }
                     }
                 case .proposal:
                     throw E2eeSyncApplyError.invalidCommit(reason: "standalone proposal is reserved")
@@ -1446,9 +1508,13 @@ class E2eRepository: EventsControllerDelegate {
             scheduleDurableDrain(cid: scope, cidString: scope.rawValue)
             return
         }
-        _ = try processSingleE2eSyncEvent(envelope, accountId: account, cid: scope, cidString: scope.rawValue)
-        try durableInboxStore.markRecoveredCommitApplied(accountId: account, scopeCid: scope.rawValue,
-            eventId: envelope.eventId)
+        let disposition = try processSingleE2eSyncEvent(envelope, accountId: account, cid: scope, cidString: scope.rawValue)
+        if case .cursorAdvancedAtomically = disposition {
+            // Already finalized atomically via markCommitSuperseded (e.g. companion Welcome Commit).
+        } else {
+            try durableInboxStore.markRecoveredCommitApplied(accountId: account, scopeCid: scope.rawValue,
+                eventId: envelope.eventId)
+        }
         reDecryptPendingMessages(in: scope)
     }
 
@@ -1782,6 +1848,15 @@ class E2eRepository: EventsControllerDelegate {
         enqueueGroupOperation(op, cidString: scope)
     }
 
+    private func fetchStoredMessageRow(id: MessageId, in context: NSManagedObjectContext) -> MessageDTO? {
+        let request = NSFetchRequest<MessageDTO>(entityName: MessageDTO.entityName)
+        request.predicate = NSPredicate(format: "id == %@", id)
+        request.fetchLimit = 1
+        request.returnsObjectsAsFaults = false
+        request.includesPendingChanges = false
+        return try? context.fetch(request).first
+    }
+
     /// Global WS receive owner, after MessageDTO commit, running on the serialized MLS writer.
     /// Does not manufacture a scope event/cursor or fetch offline history on a cache miss.
     private func receiveStoredRealtimeApplication(messageId: MessageId, encryptedData: Data,
@@ -1798,14 +1873,27 @@ class E2eRepository: EventsControllerDelegate {
             return
         }
         var generation: Int64?, epoch: Int64?, createdAt: Date?
+        var rowWasMissing = false
         e2eReadContext.performAndWait {
-            guard let row = MessageDTO.load(id: messageId, context: e2eReadContext),
-                  row.cid == cid.rawValue, row.encryptedData == encryptedData,
+            var row = self.fetchStoredMessageRow(id: messageId, in: self.e2eReadContext)
+            if row == nil {
+                self.e2eReadContext.refreshAllObjects()
+                row = self.fetchStoredMessageRow(id: messageId, in: self.e2eReadContext)
+            }
+            guard let row else {
+                rowWasMissing = true
+                return
+            }
+            let rowCid = row.cid ?? row.channel?.cid
+            guard rowCid == cid.rawValue, row.encryptedData == encryptedData,
                   row.deletedAt == nil, !row.isHardDeleted, row.type != "deleted" else { return }
             generation = row.mlsGroupGeneration; epoch = row.mlsEpoch; createdAt = row.createdAt.bridgeDate
         }
         guard let generation, let epoch, let createdAt else {
             deferred(.storedMessageMismatch)
+            if rowWasMissing {
+                performE2eChannelSync(cid: cid)
+            }
             return
         }
         guard generation >= 0, UInt64(generation) == (mlsClient.loadGenerationMarker(cid: scope.rawValue)?.generation ?? 0) else {
@@ -2822,7 +2910,20 @@ class E2eRepository: EventsControllerDelegate {
                 let pending = self.sessionProgress.owns(owner) && self.readinessCallbacks[raw]?.isEmpty == false
                 if !pending { self.foregroundProofs.remove(raw) }
                 self.readinessLock.unlock()
-                if pending, self.bootstrapQueue.enqueuePriority(group.id) { self.runNextBootstrap() }
+                if pending {
+                    if self.bootstrapQueue.takeLocalAccept(group.id) {
+                        self.syncThrottleQueue.async { [weak self] in
+                            guard let self, self.sessionProgress.owns(owner) else { return }
+                            if self.bootstrapQueue.beginForegroundInvitation(group.id) {
+                                self.startBootstrap(group.id)
+                            } else if self.bootstrapQueue.enqueuePriority(group.id) {
+                                self.runNextBootstrap()
+                            }
+                        }
+                    } else if self.bootstrapQueue.enqueuePriority(group.id) {
+                        self.runNextBootstrap()
+                    }
+                }
             }
         }
     }
@@ -6474,6 +6575,31 @@ class E2eRepository: EventsControllerDelegate {
                         data.user.id == accountId &&
                             mlsClient.ownsDeviceId(eventDeviceId, userId: accountId)
                     } ?? false
+                    if existingProof == nil, !receiptMatches, !isOwnCommit,
+                       isWelcomeCompanionCommit(
+                           cidString: cidString,
+                           data: data,
+                           envelope: envelope,
+                           targetEpoch: targetEpoch,
+                           incomingGeneration: incomingGeneration,
+                           receipt: receipt
+                       ) {
+                        try durableInboxStore.markCommitSuperseded(
+                            accountId: accountId,
+                            scopeCid: cidString,
+                            envelope: envelope,
+                            ciphertextHash: ciphertextHash,
+                            targetEpoch: targetEpoch
+                        )
+                        durableApplyLock.lock()
+                        blockedDurableScopes.remove(cidString)
+                        durableApplyLock.unlock()
+                        log.warning(
+                            "[E2eSync] state=welcome_companion_commit_superseded target_epoch=\(targetEpoch) local_epoch=\(localEpoch)",
+                            subsystems: .mls
+                        )
+                        return .cursorAdvancedAtomically
+                    }
                     guard existingProof != nil || receiptMatches || isOwnCommit else {
                         throw E2eeSyncApplyError.invalidCommit(
                             reason: "target epoch is already active without a prior proof"
@@ -6573,7 +6699,8 @@ class E2eRepository: EventsControllerDelegate {
                 }
                 guard !self.shouldSkipWelcome(
                     cid: cidString,
-                    incomingGeneration: data.groupGeneration
+                    incomingGeneration: data.groupGeneration,
+                    incomingEpoch: data.epoch
                 ) else {
                     trace.info(
                         stage: "welcome_skipped",
@@ -6696,6 +6823,52 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
     
+    private func isWelcomeCompanionCommit(
+        cidString: String,
+        data: E2eSyncProtocolData,
+        envelope: E2eSyncEventEnvelope,
+        targetEpoch: UInt64,
+        incomingGeneration: UInt64,
+        receipt: E2eeDurableInboxStore.LocalJoinReceiptProof?
+    ) -> Bool {
+        guard data.type == .commit,
+              receipt == nil,
+              mlsClient.loadPendingGenerationJoin(cid: cidString) == nil,
+              !mlsClient.hasNonOperationalGroup(cid: cidString),
+              targetEpoch <= UInt64(Int64.max) else {
+            return false
+        }
+        if incomingGeneration > 0 {
+            guard let marker = mlsClient.loadGenerationMarker(cid: cidString),
+                  marker.status == "active",
+                  marker.generation == incomingGeneration,
+                  let markerGroupId = marker.groupId,
+                  let incomingGroupId = data.groupId.map({ Data($0) }),
+                  markerGroupId == incomingGroupId else {
+                return false
+            }
+        }
+        var joinedAt: Date?
+        var firstEpoch: Int64?
+        e2eReadContext.performAndWait {
+            let request = NSFetchRequest<ChannelDTO>(entityName: ChannelDTO.entityName)
+            request.predicate = NSPredicate(format: "cid == %@", cidString)
+            request.fetchLimit = 1
+            request.returnsObjectsAsFaults = false
+            request.includesPendingChanges = false
+            if let dto = try? e2eReadContext.fetch(request).first {
+                joinedAt = dto.mlsGroupJoinedAt?.bridgeDate
+                firstEpoch = dto.mlsFirstDecryptableEpoch?.int64Value
+            }
+        }
+        guard let firstEpoch, firstEpoch == Int64(targetEpoch),
+              let joinedAt,
+              abs(joinedAt.timeIntervalSince(envelope.createdAt)) < 0.001 else {
+            return false
+        }
+        return true
+    }
+
     private func saveSyncCursors(_ cursors: [String: ScopeSyncCursorPayload]) {
         saveE2eSyncCursorsToUserDefaults(cursors)
     }
@@ -8685,21 +8858,35 @@ class E2eRepository: EventsControllerDelegate {
     }
     
     /// Returns `true` when we should skip a welcome message for the given channel.
-    /// A welcome is skipped only when the group already exists locally **and** the
-    /// current user is an active member (i.e. the channel exists in the DB with a
-    /// role that is NOT `pending` or `rejected`).
-    ///
-    /// Returns `false` (= process the welcome) when:
-    /// - The group is not loaded yet, OR
-    /// - The group is loaded but the channel doesn't exist in the DB, OR
-    /// - The group is loaded, the channel exists, but the member role is `pending` or `rejected`
-    ///   (user was kicked and re-added — the old MLS group is stale).
-    private func shouldSkipWelcome(cid cidString: String, incomingGeneration: Int = 0) -> Bool {
+    /// A welcome is skipped when an operational local group already exists for the
+    /// same (or newer) generation. When the local group was evicted/non-operational
+    /// (for example after a re-add or duplicate-invite commit removed this device's
+    /// older leaf), a same-or-newer epoch Welcome is admitted so the device can
+    /// restore operational decryption.
+    private func shouldSkipWelcome(cid cidString: String, incomingGeneration: Int = 0, incomingEpoch: Int? = nil) -> Bool {
         if incomingGeneration > 0 {
             let localGeneration = mlsClient.loadGenerationMarker(cid: cidString)?.generation ?? 0
-            return localGeneration >= UInt64(incomingGeneration)
+            if localGeneration > UInt64(incomingGeneration) { return true }
+            if localGeneration == UInt64(incomingGeneration) {
+                guard mlsClient.hasNonOperationalGroup(cid: cidString) else { return true }
+                if let incomingEpoch,
+                   let localEpoch = (try? mlsClient.loadGroup(with: cidString).epoch()),
+                   UInt64(max(0, incomingEpoch)) < localEpoch {
+                    return true
+                }
+                return false
+            }
+            return false
         }
         guard mlsClient.isGroupLoaded(cid: cidString) else {
+            return false
+        }
+        if mlsClient.hasNonOperationalGroup(cid: cidString) {
+            if let incomingEpoch,
+               let localEpoch = (try? mlsClient.loadGroup(with: cidString).epoch()),
+               UInt64(max(0, incomingEpoch)) < localEpoch {
+                return true
+            }
             return false
         }
         return true

@@ -238,6 +238,7 @@ class DatabaseContainer: NSPersistentContainer {
                 } else {
 //                    log.debug("Context has no changes. Skipping save.", subsystems: .database)
                 }
+                FetchCache.clear()
 
 //                log.debug("Database session succesfully saved.", subsystems: .database)
                 trace.record(.saved)
@@ -274,6 +275,7 @@ class DatabaseContainer: NSPersistentContainer {
                 if writableContext.hasChanges {
                     try writableContext.save()
                 }
+                FetchCache.clear()
                 trace.record(.saved)
             } catch {
                 writableContext.rollback()

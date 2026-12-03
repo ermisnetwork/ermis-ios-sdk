@@ -259,9 +259,9 @@ open class ChannelViewController: _ViewController,
         NotificationCenter.default
             .publisher(for: UIApplication.didBecomeActiveNotification)
             .receive(on: RunLoop.main)
-            .sink { [weak self] notificaiton in
-                self?.channelController.synchronize { [weak self] error in
-                }
+            .sink { [weak self] _ in
+                guard let self, !self.channelController.isJumpingToMessage else { return }
+                self.channelController.synchronize()
             }
             .store(in: &cancelBags)
 

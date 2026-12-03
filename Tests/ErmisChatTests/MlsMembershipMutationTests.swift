@@ -518,4 +518,107 @@ final class MlsMembershipMutationTests: XCTestCase {
         }
     }
 
+    private final class HoldingAddMembersAPIClient: APIClient {
+        let lock = NSLock()
+        var rosterRequests = 0
+        var keyPackageRequests = 0
+        var heldRosterReply: (() -> Void)?
+
+        override func request<Response: Decodable>(
+            endpoint: Endpoint<Response>,
+            completion: @escaping (Result<Response, Error>) -> Void
+        ) {
+            switch endpoint.path {
+            case .updateChannel:
+                lock.lock()
+                rosterRequests += 1
+                let hold = { completion(.failure(ClientError.Unexpected("Held roster cancelled"))) }
+                if heldRosterReply == nil {
+                    heldRosterReply = hold
+                    lock.unlock()
+                } else {
+                    lock.unlock()
+                    hold()
+                }
+            case .consumeKeyPackagesBatch:
+                lock.lock()
+                keyPackageRequests += 1
+                lock.unlock()
+                completion(.failure(ClientError.Unexpected("Should not reach key package consume on duplicate add")))
+            default:
+                completion(.failure(ClientError.Unexpected("Unexpected endpoint in test")))
+            }
+        }
+    }
+
+    func testConcurrentMlsAddMembersRejectsDuplicateBeforeSecondKeyPackageConsume() throws {
+        try fixture { f in
+            let base = try XCTUnwrap(URL(string: "https://example.invalid"))
+            let encoder = DefaultRequestEncoder(baseURL: base, authURL: base, stickerURL: base, apiKey: APIKey("fixture"))
+            let decoder = DefaultRequestDecoder()
+            let config = URLSessionConfiguration.ephemeral
+            let api = HoldingAddMembersAPIClient(
+                sessionConfiguration: config,
+                requestEncoder: encoder,
+                requestDecoder: decoder,
+                uploader: ErmisUploader(uploadClient: ErmisUploadClient(encoder: encoder, decoder: decoder, sessionConfiguration: config)),
+                downloader: ErmisDownloader(client: ErmisDownloadClient(sessionConfiguration: config))
+            )
+            let repo = E2eRepository(
+                database: f.database,
+                eventNotificationCenter: EventNotificationCenter(database: f.database),
+                mlsClient: f.client,
+                apiClient: api
+            )
+            let updater = ChannelUpdater(
+                channelRepository: ChannelRepository(database: f.database, apiClient: api),
+                callRepository: CallRepository(apiClient: api),
+                e2eRepository: repo,
+                paginationStateHandler: MessagesPaginationStateHandler(),
+                database: f.database,
+                apiClient: api
+            )
+
+            let firstDone = expectation(description: "first addMembers settles")
+            let secondDone = expectation(description: "duplicate addMembers rejected immediately")
+            var secondError: Error?
+
+            updater.addMembers(cid: f.cid, isMlsEnabled: true, userIds: ["reinvite-target"]) { _ in
+                firstDone.fulfill()
+            }
+            updater.addMembers(cid: f.cid, isMlsEnabled: true, userIds: ["reinvite-target"]) { error in
+                secondError = error
+                secondDone.fulfill()
+            }
+
+            wait(for: [secondDone], timeout: 3)
+            XCTAssertNotNil(secondError, "Concurrent duplicate addMembers must fail fast while first add is preparing")
+            api.lock.lock()
+            let rosterCount = api.rosterRequests
+            let kpCount = api.keyPackageRequests
+            let release = api.heldRosterReply
+            api.lock.unlock()
+            XCTAssertEqual(rosterCount, 1, "Duplicate addMembers must not issue a second roster or KP request")
+            XCTAssertEqual(kpCount, 0)
+            release?()
+            wait(for: [firstDone], timeout: 3)
+
+            // After the first request settles, a subsequent call must be permitted again.
+            api.lock.lock()
+            api.heldRosterReply = nil
+            api.lock.unlock()
+            let thirdDone = expectation(description: "subsequent addMembers allowed after settlement")
+            updater.addMembers(cid: f.cid, isMlsEnabled: true, userIds: ["reinvite-target"]) { _ in
+                thirdDone.fulfill()
+            }
+            api.lock.lock()
+            let releaseThird = api.heldRosterReply
+            let totalRoster = api.rosterRequests
+            api.lock.unlock()
+            XCTAssertEqual(totalRoster, 2)
+            releaseThird?()
+            wait(for: [thirdDone], timeout: 3)
+        }
+    }
+
 }

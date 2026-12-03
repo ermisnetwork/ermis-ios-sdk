@@ -56,6 +56,8 @@ final class FirstLoginReadinessTests: XCTestCase {
         var groupInfo: [String: Any]?
         var acceptedMembership: [String: Any]?
         var acceptRequests: [ChannelId] = []
+        var holdAccept = false
+        var acceptReply: (() -> Void)?
         var onSubmission: (([String: Any]) throws -> Void)?
         var syncPayload: ((E2eSyncRequestBody) -> [String: Any])?
         var onScopeSync: ((E2eSyncRequestBody) -> Void)?
@@ -98,8 +100,9 @@ final class FirstLoginReadinessTests: XCTestCase {
             }
             switch endpoint.path {
             case .invite(let cid, let type) where type == "accept":
-                lock.lock(); acceptRequests.append(cid); lock.unlock()
-                reply([:])
+                lock.lock(); acceptRequests.append(cid); let shouldHold = holdAccept; lock.unlock()
+                let send = { reply([:]) }
+                if shouldHold { lock.lock(); acceptReply = send; lock.unlock() } else { send() }
             case .updateChannel:
                 if let acceptedMembership { reply(acceptedMembership) }
                 else { completion(.failure(ClientError("No fixture membership response"))) }
@@ -2349,5 +2352,609 @@ final class FirstLoginReadinessTests: XCTestCase {
         try reopened.writeAndWait { session in
             XCTAssertEqual(session.channel(cid: try ChannelId(cid: "topic:project:legacy"))?.mlsGroupCid, "topic:project:legacy")
         }
+    }
+
+    func testDoubleInviteEvictedGroupAcceptsReplacementWelcomeAndDecryptsMessages() throws {
+        let cid = "team:project:double-invite-evict", id = try ChannelId(cid: cid), peer = try Peer(cid)
+        let formatter = ISO8601DateFormatter()
+        let stamps = (0...4).map { formatter.string(from: Date().addingTimeInterval(Double($0) - 120)) }
+        var commit2Envelope: [String: Any] = [:]
+        var welcome2Envelope: [String: Any] = [:]
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, firstWelcome, firstTree) = try peer.welcome(client, user: self.user, at: stamps[0])
+            _ = try client.joinWithWelcome(cid: cid, welcome: firstWelcome, ratchetTree: firstTree, expectedEpoch: 1)
+            let secondKp = try KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))
+            let readd = try peer.group.commitMemberAddWithRemovals(
+                provider: peer.provider, sender: peer.identity, removeUserIds: [self.user], addMembers: [secondKp]
+            )
+            try peer.group.mergePendingCommit(provider: peer.provider)
+            try peer.group.saveState(provider: peer.provider)
+            let secondWelcome = try XCTUnwrap(readd.welcome)
+            let secondTree = peer.group.exportRatchetTree()
+            commit2Envelope = [
+                "event_id": "00000000-0000-4000-8000-000000000021",
+                "created_at": stamps[1],
+                "type": "protocol",
+                "data": [
+                    "type": "commit",
+                    "epoch": peer.group.epoch(),
+                    "group_generation": 0,
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "created_at": stamps[1],
+                    "commit": readd.commit.base64EncodedString()
+                ]
+            ]
+            welcome2Envelope = [
+                "event_id": "00000000-0000-4000-8000-000000000022",
+                "created_at": stamps[2],
+                "type": "protocol",
+                "data": [
+                    "type": "welcome",
+                    "epoch": peer.group.epoch(),
+                    "group_generation": 0,
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "created_at": stamps[2],
+                    "target_user_ids": [self.user],
+                    "target_device_ids": [try XCTUnwrap(client.currentDeviceId)],
+                    "welcome": secondWelcome.base64EncodedString(),
+                    "ratchet_tree": secondTree.toBytes().base64EncodedString()
+                ]
+            ]
+        })
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 1)
+        var membershipRow = row(cid)
+        var membership = try XCTUnwrap(membershipRow["membership"] as? [String: Any])
+        membership["created_at"] = stamps[0]
+        membershipRow["membership"] = membership
+        let channel = try payload([membershipRow]).channels[0]
+        try persistInvitationAccount(in: f)
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = formatter.date(from: stamps[0])?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+        let messageId = "00000000-0000-4000-8000-000000000023"
+        let message = try peer.message(messageId, at: stamps[3], text: "owner after second invite")
+        f.api.setEvents([commit2Envelope, welcome2Envelope, message], scope: cid)
+        f.repo.loginTime = formatter.date(from: stamps[0])
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        f.repo.performE2eChannelSync(cid: id)
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == messageId
+                && !f.client.hasNonOperationalGroup(cid: cid)
+        }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), peer.group.epoch())
+        XCTAssertTrue(try f.client.loadGroup(with: cid).isOperational())
+        XCTAssertEqual(f.api.externalJoins, 0)
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: messageId, context: context)?.text, "owner after second invite")
+        }
+    }
+
+    /// Reproduces tester `logbug009.zip` (build 214) & Bug 1:
+    /// Bellboy persists `Welcome (epoch N)` and its companion `Add Commit (epoch N)` with the exact
+    /// same server timestamp. When UUIDv4 tie-break orders `Welcome` before `Commit` (~50% chance),
+    /// `Welcome` joins epoch N and the immediately following companion `Commit (epoch N)` previously
+    /// threw `invalidCommit("target epoch is already active without a prior proof")`, permanently
+    /// setting `scope_blocked = true` and dropping subsequent realtime and sync messages.
+    func testWelcomeFollowedBySameTimestampCompanionCommitDoesNotBlockScopeAndDecryptsMessages() throws {
+        let cid = "team:project:welcome-companion-commit"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let joinTime = "2026-12-03T04:06:40.997Z"
+        let firstMsgTime = "2026-12-03T04:06:41.500Z"
+        let realtimeMsgTime = "2026-12-03T04:06:42.500Z"
+        var welcomeEnvelope: [String: Any] = [:]
+        var commitEnvelope: [String: Any] = [:]
+
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let kp = try KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))
+            let add = try peer.group.addMembers(provider: peer.provider, sender: peer.identity, newMembers: [kp])
+            try peer.group.mergePendingCommit(provider: peer.provider)
+            try peer.group.saveState(provider: peer.provider)
+            let welcome = try XCTUnwrap(add.welcome)
+            let tree = peer.group.exportRatchetTree()
+            let targetEpoch = peer.group.epoch()
+            // Exact same timestamp; Welcome UUID sorts lexicographically BEFORE Commit UUID (50% Bellboy case).
+            welcomeEnvelope = [
+                "event_id": "00000000-0000-4000-8000-000000000031",
+                "created_at": joinTime,
+                "type": "protocol",
+                "data": [
+                    "type": "welcome",
+                    "epoch": targetEpoch,
+                    "group_generation": 0,
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "created_at": joinTime,
+                    "target_user_ids": [self.user],
+                    "target_device_ids": [try XCTUnwrap(client.currentDeviceId)],
+                    "welcome": welcome.base64EncodedString(),
+                    "ratchet_tree": tree.toBytes().base64EncodedString()
+                ]
+            ]
+            commitEnvelope = [
+                "event_id": "00000000-0000-4000-8000-000000000032",
+                "created_at": joinTime,
+                "type": "protocol",
+                "data": [
+                    "type": "commit",
+                    "epoch": targetEpoch,
+                    "group_generation": 0,
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "created_at": joinTime,
+                    "commit": add.commit.base64EncodedString()
+                ]
+            ]
+        })
+        try persistInvitationAccount(in: f)
+        var membershipRow = row(cid)
+        var membership = try XCTUnwrap(membershipRow["membership"] as? [String: Any])
+        membership["created_at"] = joinTime
+        membershipRow["membership"] = membership
+        let channel = try payload([membershipRow]).channels[0]
+        try f.db.writeAndWait { session in
+            _ = try session.saveChannel(payload: channel, query: nil, cache: nil)
+        }
+
+        let syncMessageId = "00000000-0000-4000-8000-000000000033"
+        let syncMessage = try peer.message(syncMessageId, at: firstMsgTime, text: "first sync after companion commit")
+        f.api.setEvents([welcomeEnvelope, commitEnvelope, syncMessage], scope: cid)
+        f.repo.loginTime = formatter.date(from: joinTime)
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        f.repo.performE2eChannelSync(cid: id)
+
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == syncMessageId
+        }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 1)
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: syncMessageId, context: context)?.text, "first sync after companion commit")
+        }
+        XCTAssertEqual(f.api.externalJoins, 0)
+
+        // Realtime message arriving right after Welcome + companion Commit must also decrypt cleanly (not blocked).
+        let realtimeId = "00000000-0000-4000-8000-000000000034"
+        let realtimeMsg = try peer.message(realtimeId, at: realtimeMsgTime, text: "realtime after companion commit")
+        try injectSocket(realtimeMsg, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: realtimeId, text: "realtime after companion commit") }
+        XCTAssertTrue(hasPlaintext(f, id: realtimeId, text: "realtime after companion commit"))
+    }
+
+    /// Negative control for companion Welcome Commit:
+    /// A foreign Commit at the active epoch with a DIFFERENT server timestamp than the Welcome
+    /// must NOT be silently superseded and must still fail/block durable sync.
+    func testForeignSameEpochCommitWithDifferentTimestampStillBlocksScope() throws {
+        let cid = "team:project:foreign-same-epoch-commit"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let joinTime = "2026-12-03T04:06:40.997Z"
+        let differentTime = "2026-12-03T04:06:45.000Z"
+        var welcomeEnvelope: [String: Any] = [:]
+        var rogueCommitEnvelope: [String: Any] = [:]
+
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let kp = try KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))
+            let add = try peer.group.addMembers(provider: peer.provider, sender: peer.identity, newMembers: [kp])
+            try peer.group.mergePendingCommit(provider: peer.provider)
+            try peer.group.saveState(provider: peer.provider)
+            let welcome = try XCTUnwrap(add.welcome)
+            let tree = peer.group.exportRatchetTree()
+            welcomeEnvelope = [
+                "event_id": "00000000-0000-4000-8000-000000000041",
+                "created_at": joinTime,
+                "type": "protocol",
+                "data": [
+                    "type": "welcome",
+                    "epoch": peer.group.epoch(),
+                    "group_generation": 0,
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "created_at": joinTime,
+                    "target_user_ids": [self.user],
+                    "target_device_ids": [try XCTUnwrap(client.currentDeviceId)],
+                    "welcome": welcome.base64EncodedString(),
+                    "ratchet_tree": tree.toBytes().base64EncodedString()
+                ]
+            ]
+            rogueCommitEnvelope = [
+                "event_id": "00000000-0000-4000-8000-000000000042",
+                "created_at": differentTime,
+                "type": "protocol",
+                "data": [
+                    "type": "commit",
+                    "epoch": peer.group.epoch(),
+                    "group_generation": 0,
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "created_at": differentTime,
+                    "commit": add.commit.base64EncodedString()
+                ]
+            ]
+        })
+        try persistInvitationAccount(in: f)
+        var membershipRow = row(cid)
+        var membership = try XCTUnwrap(membershipRow["membership"] as? [String: Any])
+        membership["created_at"] = joinTime
+        membershipRow["membership"] = membership
+        let channel = try payload([membershipRow]).channels[0]
+        try f.db.writeAndWait { session in
+            _ = try session.saveChannel(payload: channel, query: nil, cache: nil)
+        }
+
+        f.api.setEvents([welcomeEnvelope, rogueCommitEnvelope], scope: cid)
+        f.repo.loginTime = formatter.date(from: joinTime)
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        f.repo.performE2eChannelSync(cid: id)
+
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == "00000000-0000-4000-8000-000000000041"
+        }
+        // Give durable drain time to attempt the rogue commit and confirm it did NOT advance past it.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(try inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId, "00000000-0000-4000-8000-000000000041")
+    }
+
+    /// Reproduces tester `logbug007.zip` (`ios-007` stored_message_mismatch):
+    /// A stale empty FetchCache entry for a newly saved MessageDTO caused `MessageDTO.load(id:context:)`
+    /// on `e2eReadContext` to return `nil`, triggering `mls_realtime_receive reason=stored_message_mismatch`
+    /// and leaving the realtime message permanently stuck as encrypted.
+    func testRealtimeDecryptIgnoresStaleEmptyFetchCacheAndDecryptsMessage() throws {
+        let cid = "team:project:realtime-fetch-cache-race"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-03T03:47:17.000Z"
+        let msgTime = "2026-12-03T03:47:36.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-03T03:47:17Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+
+        let msgId = "00000000-0000-4000-8000-000000000051"
+        let msg = try peer.message(msgId, at: msgTime, text: "ios-007 realtime text")
+        let messagePayload = try XCTUnwrap(msg["data"] as? [String: Any])
+        let wireBytes = try JSONSerialization.data(withJSONObject: [
+            "type": "message.new",
+            "cid": cid,
+            "message": messagePayload,
+            "user": ["id": "fixture-peer", "project_id": "project"],
+            "created_at": msgTime
+        ])
+        let received = try EventDecoder().decode(from: wireBytes)
+        let messageEventDTO = try XCTUnwrap(received as? MessageNewEventDTO)
+
+        var domainEvent: Event?
+        let writer = f.db.newBackgroundContext()
+        try writer.performAndWait {
+            try writer.saveEvent(payload: messageEventDTO.payload)
+            // Simulate DatabaseContainer.write clearing FetchCache before save(), followed by a
+            // concurrent read before writableContext.save() commits — caching empty `[]`.
+            FetchCache.clear()
+            f.db.viewContext.performAndWait {
+                XCTAssertNil(MessageDTO.load(id: msgId, context: f.db.viewContext))
+            }
+            try writer.save()
+            domainEvent = messageEventDTO.toDomainEvent(session: writer)
+        }
+        let messageEvent = try XCTUnwrap(domainEvent as? MessageNewEvent)
+        f.repo.eventsController(EventsController(notificationCenter: f.center), didReceiveEvent: messageEvent)
+
+        awaitState(f) { self.hasPlaintext(f, id: msgId, text: "ios-007 realtime text") }
+        XCTAssertTrue(hasPlaintext(f, id: msgId, text: "ios-007 realtime text"))
+    }
+
+    /// Bug 1 (`LOR-E2EE-REJOIN-FIRST-MESSAGE`) repeated same-CID Leave -> reinvite -> Accept
+    /// across two full cycles with same-timestamp Welcome + companion Commit, WS+sync duplicate
+    /// delivery of the first peer message during activation, and immediate outgoing send from A
+    /// decrypted by peer B.
+    func testRepeatedSameCidRejoinWithCompanionCommitDecryptsFirstPeerMessageAndSendsImmediately() throws {
+        let cid = "team:project:repeated-rejoin-bug1"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        let round1JoinAt = "2026-12-03T04:05:00.100Z"
+        let round1MsgAt = "2026-12-03T04:05:01.000Z"
+        let round2JoinAt = "2026-12-03T04:06:40.997Z"
+        let round2FirstAt = "2026-12-03T04:06:41.200Z"
+        let round2ControlAt = "2026-12-03T04:06:42.000Z"
+
+        var round1Welcome: [String: Any] = [:]
+        var round1Commit: [String: Any] = [:]
+        var kp2Bytes = Data()
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let kp1 = try KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))
+            kp2Bytes = try XCTUnwrap(client.getKeyPackage())
+            let add1 = try peer.group.addMembers(provider: peer.provider, sender: peer.identity, newMembers: [kp1])
+            try peer.group.mergePendingCommit(provider: peer.provider)
+            try peer.group.saveState(provider: peer.provider)
+            let w1 = try XCTUnwrap(add1.welcome)
+            let t1 = peer.group.exportRatchetTree()
+            round1Welcome = [
+                "event_id": "00000000-0000-4000-8000-000000000061",
+                "created_at": round1JoinAt,
+                "type": "protocol",
+                "data": [
+                    "type": "welcome",
+                    "epoch": peer.group.epoch(),
+                    "group_generation": 0,
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "created_at": round1JoinAt,
+                    "target_user_ids": [self.user],
+                    "target_device_ids": [try XCTUnwrap(client.currentDeviceId)],
+                    "welcome": w1.base64EncodedString(),
+                    "ratchet_tree": t1.toBytes().base64EncodedString()
+                ]
+            ]
+            round1Commit = [
+                "event_id": "00000000-0000-4000-8000-000000000062",
+                "created_at": round1JoinAt,
+                "type": "protocol",
+                "data": [
+                    "type": "commit",
+                    "epoch": peer.group.epoch(),
+                    "group_generation": 0,
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "created_at": round1JoinAt,
+                    "commit": add1.commit.base64EncodedString()
+                ]
+            ]
+        })
+        try persistInvitationAccount(in: f)
+        var membershipRow = row(cid)
+        var membership = try XCTUnwrap(membershipRow["membership"] as? [String: Any])
+        membership["created_at"] = round1JoinAt
+        membershipRow["membership"] = membership
+        let channel1 = try payload([membershipRow]).channels[0]
+        try f.db.writeAndWait { session in
+            _ = try session.saveChannel(payload: channel1, query: nil, cache: nil)
+        }
+
+        // Round 1: Welcome + companion Commit + first peer message delivered over both WS and sync.
+        let r1MsgId = "00000000-0000-4000-8000-000000000063"
+        let r1Msg = try peer.message(r1MsgId, at: round1MsgAt, text: "round1 first peer")
+        try injectSocket(r1Msg, into: f)
+        f.api.setEvents([round1Welcome, round1Commit, r1Msg], scope: cid)
+        f.repo.loginTime = formatter.date(from: round1JoinAt)
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        f.repo.performE2eChannelSync(cid: id)
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == r1MsgId
+                && self.hasPlaintext(f, id: r1MsgId, text: "round1 first peer")
+        }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 1)
+        // Verify A can immediately encrypt via E2eRepository & peer B decrypts round 1 outgoing message.
+        let (r1OutCipher, r1OutEpoch) = try f.repo.encryptedMessage(
+            E2ePayload(text: "round1 from A", attachments: [], stickerUrl: nil),
+            in: id
+        )
+        XCTAssertEqual(r1OutEpoch, 1)
+        let r1OutProcessed = try peer.group.processMessage(provider: peer.provider, msg: Data(r1OutCipher))
+        try peer.group.saveState(provider: peer.provider)
+        let r1OutDecoded = try JSONDecoder.default.decode(E2ePayload.self, from: XCTUnwrap(r1OutProcessed.content))
+        XCTAssertEqual(r1OutDecoded.text, "round1 from A")
+
+        // Leave: A deletes local group (self-leave) via E2eRepository, Owner removes A and re-invites A on SAME CID.
+        try f.repo.deleteGroup(cid: cid)
+        let kp2 = try KeyPackage.fromBytes(data: kp2Bytes)
+        let readd = try peer.group.commitMemberAddWithRemovals(
+            provider: peer.provider,
+            sender: peer.identity,
+            removeUserIds: [user],
+            addMembers: [kp2]
+        )
+        try peer.group.mergePendingCommit(provider: peer.provider)
+        try peer.group.saveState(provider: peer.provider)
+        let w2 = try XCTUnwrap(readd.welcome)
+        let t2 = peer.group.exportRatchetTree()
+        let round2Epoch = peer.group.epoch()
+        let round2Welcome: [String: Any] = [
+            "event_id": "00000000-0000-4000-8000-000000000071",
+            "created_at": round2JoinAt,
+            "type": "protocol",
+            "data": [
+                "type": "welcome",
+                "epoch": round2Epoch,
+                "group_generation": 0,
+                "user": ["id": "fixture-peer", "project_id": "project"],
+                "created_at": round2JoinAt,
+                "target_user_ids": [user],
+                "target_device_ids": [try XCTUnwrap(f.client.currentDeviceId)],
+                "welcome": w2.base64EncodedString(),
+                "ratchet_tree": t2.toBytes().base64EncodedString()
+            ]
+        ]
+        let round2Commit: [String: Any] = [
+            "event_id": "00000000-0000-4000-8000-000000000072",
+            "created_at": round2JoinAt,
+            "type": "protocol",
+            "data": [
+                "type": "commit",
+                "epoch": round2Epoch,
+                "group_generation": 0,
+                "user": ["id": "fixture-peer", "project_id": "project"],
+                "created_at": round2JoinAt,
+                "commit": readd.commit.base64EncodedString()
+            ]
+        ]
+
+        // Round 2: B sends first message while A has NOT activated provider yet (injected via WS + also in sync).
+        let r2FirstId = "00000000-0000-4000-8000-000000000073"
+        let r2First = try peer.message(r2FirstId, at: round2FirstAt, text: "round2 first peer during activation")
+        try injectSocket(r2First, into: f)
+
+        // Now A accepts and syncs round 2 Welcome + same-timestamp companion Commit + first peer message.
+        f.api.setEvents([round2Welcome, round2Commit, r2First], scope: cid)
+        f.repo.performE2eChannelSync(cid: id)
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == r2FirstId
+                && self.hasPlaintext(f, id: r2FirstId, text: "round2 first peer during activation")
+        }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), round2Epoch)
+        XCTAssertTrue(hasPlaintext(f, id: r2FirstId, text: "round2 first peer during activation"))
+        XCTAssertEqual(f.api.externalJoins, 0)
+
+        // Control realtime message on round 2 must also decrypt cleanly (scope not blocked).
+        let r2ControlId = "00000000-0000-4000-8000-000000000074"
+        let r2Control = try peer.message(r2ControlId, at: round2ControlAt, text: "round2 control peer")
+        try injectSocket(r2Control, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: r2ControlId, text: "round2 control peer") }
+
+        // Outgoing message from A immediately after round 2 rejoin must decrypt on peer B.
+        let (r2OutCipher, r2OutEpoch) = try f.repo.encryptedMessage(
+            E2ePayload(text: "round2 from A", attachments: [], stickerUrl: nil),
+            in: id
+        )
+        XCTAssertEqual(r2OutEpoch, Int(round2Epoch))
+        let r2OutProcessed = try peer.group.processMessage(provider: peer.provider, msg: Data(r2OutCipher))
+        try peer.group.saveState(provider: peer.provider)
+        let r2OutDecoded = try JSONDecoder.default.decode(E2ePayload.self, from: XCTUnwrap(r2OutProcessed.content))
+        XCTAssertEqual(r2OutDecoded.text, "round2 from A")
+
+        // Verify zero duplicate rows for WS+sync delivered first peer message.
+        var r2RowCount = 0
+        f.db.backgroundReadOnlyContext.performAndWait {
+            let req = NSFetchRequest<MessageDTO>(entityName: MessageDTO.entityName)
+            req.predicate = NSPredicate(format: "id == %@", r2FirstId)
+            r2RowCount = (try? f.db.backgroundReadOnlyContext.count(for: req)) ?? -1
+        }
+        XCTAssertEqual(r2RowCount, 1)
+    }
+
+    func testInvitationListErmisClientAcceptExternalJoinCompletesBeforeHeldOldDiscovery() throws {
+        try assertInvitationListErmisClientAccept(earlyWebSocketBeforeHttp200: false)
+    }
+
+    func testInvitationListErmisClientAcceptEarlyWebSocketBeforeHttp200CompletesWithoutDuplicateDiscovery() throws {
+        try assertInvitationListErmisClientAccept(earlyWebSocketBeforeHttp200: true)
+    }
+
+    private func assertInvitationListErmisClientAccept(earlyWebSocketBeforeHttp200: Bool) throws {
+        let head = "team:project:held-first-login"
+        let old = [head, "team:project:queued-first-login"]
+        let scope = "team:project:foreground-invite-list"
+        let cid = try ChannelId(cid: scope)
+        let peer = try Peer(scope)
+        let f = try fixture(rows: old.map { row($0) }, groups: old)
+        try persistInvitationAccount(in: f)
+        let pending = try payload([row(scope, role: "pending")]).channels[0]
+        try f.db.writeAndWait { session in
+            _ = try session.saveChannel(payload: pending, query: nil, cache: nil)
+        }
+        let info = try peer.group.exportGroupInfo(provider: peer.provider, sender: peer.identity, withRatchetTree: true)
+        f.api.groupInfo = [
+            "channel": row(scope)["channel"] ?? [:],
+            "group_info": info.base64EncodedString(),
+            "epoch": peer.group.epoch(),
+            "hash": SHA256.hash(data: info).map { String(format: "%02x", $0) }.joined(),
+            "is_stale": false,
+            "group_generation": 0,
+            "external_join_prerequisite": ["reason": "active_member_recovery"]
+        ]
+        f.api.onSubmission = { body in
+            let encoded = try XCTUnwrap(body["commit"] as? String)
+            let commit = try XCTUnwrap(Data(base64Encoded: encoded))
+            _ = try peer.group.processMessage(provider: peer.provider, msg: commit)
+            try peer.group.saveState(provider: peer.provider)
+            let commitTime = "2026-11-19T00:00:01Z"
+            let commitEvent: [String: Any] = [
+                "event_id": f.api.commitEventId,
+                "created_at": commitTime,
+                "type": "protocol",
+                "data": [
+                    "type": "external_commit",
+                    "epoch": body["epoch"] ?? 1,
+                    "created_at": commitTime,
+                    "group_generation": 0,
+                    "commit": encoded,
+                    "device_id": try XCTUnwrap(f.client.currentDeviceId),
+                    "user": ["id": self.user, "project_id": "project"]
+                ]
+            ]
+            f.api.setEvents([commitEvent], scope: scope)
+        }
+        f.api.acceptedMembership = row(scope)
+        f.api.holdScope = head
+        f.api.holdAccept = earlyWebSocketBeforeHttp200
+        f.updater.update(channelListQuery: query(), userId: user)
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.scopeReply != nil }
+
+        // Exercise the exact Invitation list call path: InvitedChannelListViewController ->
+        // ChannelListController.acceptInvite -> ErmisClient.acceptInvite(cid:).
+        var config = ErmisClientConfig(
+            apiKeyString: "fixture-key",
+            endpointEnviroment: .init(baseURL: try XCTUnwrap(URL(string: "https://example.invalid"))),
+            isErmis: false
+        )
+        config.localStorageScope = .inMemory
+        var env = ErmisClient.Environment()
+        env.backgroundTaskSchedulerBuilder = { nil }
+        env.databaseContainerBuilder = { _, _, _, _, _, _ in f.db }
+        env.apiClientBuilder = { _, _, _, _, _ in f.api }
+        env.notificationCenterBuilder = { _ in f.center }
+        env.e2eRepositoryBuilder = { _, _, _, _ in f.repo }
+        let ermisClient = ErmisClient(
+            config: config,
+            clientId: "fixture-client",
+            projectId: "project",
+            rootProjectId: "project",
+            chainId: 1,
+            environment: env,
+            notificationTokenProvider: DefaultNotificationTokenProvider(),
+            factory: ErmisClientFactory(config: config, environment: env)
+        )
+
+        let accepted = expectation(description: "ErmisClient.acceptInvite HTTP completes")
+        ermisClient.acceptInvite(cid: cid) { error in
+            XCTAssertNil(error)
+            accepted.fulfill()
+        }
+
+        if earlyWebSocketBeforeHttp200 {
+            awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.acceptReply != nil }
+            f.center.process(E2eeInviteAcceptedSignalEvent(cid: cid, targetUserId: user, topicCids: []))
+        } else {
+            wait(for: [accepted], timeout: 5)
+        }
+
+        awaitState(f) { f.repo.readiness(for: cid) == .ready }
+        XCTAssertTrue(f.client.isGroupLoaded(cid: scope))
+        // Old CID discovery MUST still be held when the accepted invitation reaches Ready.
+        f.api.lock.lock(); let wasStillHeld = f.api.scopeReply != nil; f.api.lock.unlock()
+        XCTAssertTrue(wasStillHeld, "Accepted invitation must finish before unrelated held discovery releases")
+
+        if earlyWebSocketBeforeHttp200 {
+            f.api.lock.lock(); let finishAccept = f.api.acceptReply; f.api.acceptReply = nil; f.api.lock.unlock()
+            try XCTUnwrap(finishAccept)()
+            wait(for: [accepted], timeout: 5)
+        }
+
+        // First peer message must decrypt while old discovery is still held.
+        let firstId = "00000000-0000-4000-8000-000000000091"
+        let firstText = "invitation list peer message before barrier release"
+        let first = try peer.message(firstId, at: "2026-11-19T00:00:05Z", text: firstText)
+        try injectSocket(first, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: firstId, text: firstText) }
+        XCTAssertTrue(hasPlaintext(f, id: firstId, text: firstText))
+        XCTAssertEqual(f.api.discovered[scope], 1, "Must not trigger duplicate generation discovery")
+        XCTAssertEqual(f.api.externalJoins, 1)
+
+        // Release old discovery barrier and confirm old groups finish cleanly.
+        releaseHead(f)
+        awaitState(f) { old.allSatisfy { raw in
+            (try? ChannelId(cid: raw)).map { f.repo.readiness(for: $0) == .ready } ?? false
+        } }
+        XCTAssertEqual(f.api.discovered, Dictionary(uniqueKeysWithValues: (old + [scope]).map { ($0, 1) }))
     }
 }

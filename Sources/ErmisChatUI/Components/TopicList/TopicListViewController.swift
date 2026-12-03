@@ -284,7 +284,11 @@ open class TopicListViewController: _ViewController,
             log.warning("[TopicList] Parent CID not set")
         }
         navigationItem.leftItemsSupplementBackButton = true
-        navigationItem.leftBarButtonItem = UIBarButtonItem(customView: headerView)
+        if #available(iOS 26.0, *) {
+            navigationItem.titleView = headerView
+        } else {
+            navigationItem.leftBarButtonItem = UIBarButtonItem(customView: headerView)
+        }
         navigationItem.largeTitleDisplayMode = .never
     }
 
