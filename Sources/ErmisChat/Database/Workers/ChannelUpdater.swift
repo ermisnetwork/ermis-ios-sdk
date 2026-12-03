@@ -12,6 +12,8 @@ class ChannelUpdater: Worker {
     private let callRepository: CallRepository
     private let e2eRepository: E2eRepository
     private let paginationStateHandler: MessagesPaginationStateHandling
+    private let nonMlsAddLock = NSLock()
+    private var nonMlsAddsInFlight: Set<String> = []
 
     init(
         channelRepository: ChannelRepository,
@@ -370,22 +372,44 @@ class ChannelUpdater: Worker {
                 if try e2eRepository.resumeMembershipMutation(cid: cid, action: "add", targets: userIds,
                     completion: { completion?($0) }) { return }
             } catch { completion?(error); return }
+            guard e2eRepository.tryBeginMembershipPreparation(cid: cid) else {
+                completion?(ClientError.Unexpected("Membership operation is already in flight"))
+                return
+            }
+            let finishPreparation: (Error?) -> Void = { [weak e2eRepository] error in
+                e2eRepository?.endMembershipPreparation(cid: cid)
+                completion?(error)
+            }
             verifiedPendingGhosts(cid: cid, adding: userIds) { [weak self] roster in
-                guard let self else { return }
+                guard let self else {
+                    finishPreparation(ClientError.Unexpected("ChannelUpdater deallocated"))
+                    return
+                }
                 switch roster {
-                case .failure(let error): completion?(error)
+                case .failure(let error): finishPreparation(error)
                 case .success(let ghosts):
                     self.e2eRepository.consumeKeyPackagesBatch(targetUserIds: Array(userIds)) { [weak self] packages in
-                        guard let self else { return }
+                        guard let self else {
+                            finishPreparation(ClientError.Unexpected("ChannelUpdater deallocated"))
+                            return
+                        }
                         do {
                             try self.e2eRepository.prepareMembershipAdd(cid: cid, targets: userIds,
                                 ghosts: ghosts, keyPackages: packages.get())
                             try self.e2eRepository.resumeMembershipMutation(cid: cid, action: "add", targets: userIds,
-                                completion: { completion?($0) })
-                        } catch { completion?(error) }
+                                completion: finishPreparation)
+                        } catch { finishPreparation(error) }
                     }
                 }
             }
+            return
+        }
+
+        nonMlsAddLock.lock()
+        let inserted = nonMlsAddsInFlight.insert(cid.rawValue).inserted
+        nonMlsAddLock.unlock()
+        guard inserted else {
+            completion?(ClientError.Unexpected("Membership operation is already in flight"))
             return
         }
 
@@ -395,8 +419,13 @@ class ChannelUpdater: Worker {
                 userIds: userIds,
                 mlsBody: nil
             )
-        ) {
-            completion?($0.error)
+        ) { [weak self] result in
+            if let self {
+                self.nonMlsAddLock.lock()
+                self.nonMlsAddsInFlight.remove(cid.rawValue)
+                self.nonMlsAddLock.unlock()
+            }
+            completion?(result.error)
         }
     }
 
@@ -437,13 +466,24 @@ class ChannelUpdater: Worker {
                 if try e2eRepository.resumeMembershipMutation(cid: cid, action: "remove", targets: userIds,
                     completion: { completion?($0) }) { return }
             } catch { completion?(error); return }
+            guard e2eRepository.tryBeginMembershipPreparation(cid: cid) else {
+                completion?(ClientError.Unexpected("Membership operation is already in flight"))
+                return
+            }
+            let finishPreparation: (Error?) -> Void = { [weak e2eRepository] error in
+                e2eRepository?.endMembershipPreparation(cid: cid)
+                completion?(error)
+            }
             verifiedPendingGhosts(cid: cid) { [weak self] roster in
-                guard let self else { return }
+                guard let self else {
+                    finishPreparation(ClientError.Unexpected("ChannelUpdater deallocated"))
+                    return
+                }
                 do {
                     try self.e2eRepository.prepareMembershipRemove(cid: cid, targets: userIds, ghosts: roster.get())
                     try self.e2eRepository.resumeMembershipMutation(cid: cid, action: "remove", targets: userIds,
-                        completion: { completion?($0) })
-                } catch { completion?(error) }
+                        completion: finishPreparation)
+                } catch { finishPreparation(error) }
             }
             return
         }
@@ -467,12 +507,14 @@ class ChannelUpdater: Worker {
         cid: ChannelId,
         completion: ((Error?) -> Void)? = nil
     ) {
+        let acceptToken = e2eRepository.beginLocalInviteAccept(in: cid)
         apiClient.request(endpoint: .acceptInvite(cid: cid)) { [weak self] (result: Result<EmptyResponse, Error>) in
             guard let self else {
                 completion?(result.error)
                 return
             }
             guard result.error == nil else {
+                self.e2eRepository.cancelLocalInviteAccept(in: cid, token: acceptToken)
                 completion?(result.error)
                 return
             }
@@ -485,10 +527,11 @@ class ChannelUpdater: Worker {
                 }
             }
             guard isMlsEnabled else {
+                self.e2eRepository.cancelLocalInviteAccept(in: cid, token: acceptToken)
                 completion?(nil)
                 return
             }
-            self.e2eRepository.reconcileAcceptedMembership(in: cid)
+            self.e2eRepository.reconcileAcceptedMembership(in: cid, locallyAccepted: true, localAcceptToken: acceptToken)
             completion?(result.error)
         }
     }

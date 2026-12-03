@@ -203,6 +203,12 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
     private var messagesObserver: ListDatabaseObserverWrapper<ChatMessage, MessageDTO>?
     
     private var eventObservers: [EventObserver] = []
+    internal let connectionEventsController: EventsController
+    private let syncQueue = DispatchQueue(label: "network.ermis.channel-sync")
+    private var latestSyncInFlight = false
+    private var latestSyncCompletions: [(Error?) -> Void] = []
+    private var pendingReconnectSync = false
+    private var isChannelConnectionConnected = false
     private let environment: Environment
     
     var _basePublishers: Any?
@@ -246,8 +252,12 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
             client.databaseContainer,
             client.apiClient
         )
+        connectionEventsController = client.eventsController()
         
         super.init()
+        
+        isChannelConnectionConnected = client.connectionStatus == .connected
+        connectionEventsController.delegate = self
         
         setChannelObserver()
         setTopicObserver()
@@ -434,10 +444,11 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         }
         
         let limit = limit ?? channelQuery.pagination?.pageSize ?? .messagesPageSize
-        channelQuery.pagination = MessagesPagination(pageSize: limit, parameter: .lessThan(messageId))
+        var query = channelQuery
+        query.pagination = MessagesPagination(pageSize: limit, parameter: .lessThan(messageId))
         
         updater.update(
-            channelQuery: channelQuery,
+            channelQuery: query,
             isInRecoveryMode: false,
             completion: { [weak self] result in
                 switch result {
@@ -481,10 +492,11 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         }
         
         let limit = limit ?? channelQuery.pagination?.pageSize ?? .messagesPageSize
-        channelQuery.pagination = MessagesPagination(pageSize: limit, parameter: .greaterThan(messageId))
+        var query = channelQuery
+        query.pagination = MessagesPagination(pageSize: limit, parameter: .greaterThan(messageId))
         
         updater.update(
-            channelQuery: channelQuery,
+            channelQuery: query,
             isInRecoveryMode: false,
             completion: { [weak self] result in
                 switch result {
@@ -520,9 +532,10 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         }
         
         let limit = limit ?? channelQuery.pagination?.pageSize ?? .messagesPageSize
-        channelQuery.pagination = MessagesPagination(pageSize: limit, parameter: .around(messageId))
+        var query = channelQuery
+        query.pagination = MessagesPagination(pageSize: limit, parameter: .around(messageId))
         updater.update(
-            channelQuery: channelQuery,
+            channelQuery: query,
             isInRecoveryMode: false,
             completion: { [weak self] result in
                 switch result {
@@ -1335,6 +1348,18 @@ public enum MessageOrdering {
 
 private extension ChannelController {
     func synchronize(isInRecoveryMode: Bool, _ completion: ((_ error: Error?) -> Void)? = nil) {
+        /// Setup observers if we know the channel `cid` (if it's missing, it'll be set in `set(cid:)`
+        /// Otherwise they will be set up after channel creation, in `set(cid:)`.
+        if let cid = cid {
+            setupEventObservers(for: cid)
+            setLocalStateBasedOnError(startDatabaseObservers())
+        }
+
+        if isChannelAlreadyCreated, cid != nil, channelQuery.pagination?.parameter == nil {
+            enqueueLatestPageSynchronize(isInRecoveryMode: isInRecoveryMode, completion)
+            return
+        }
+
         let channelCreatedCallback = isChannelAlreadyCreated ? nil : channelCreated(forwardErrorTo: setLocalStateBasedOnError)
         updater.update(
             channelQuery: channelQuery,
@@ -1355,12 +1380,93 @@ private extension ChannelController {
                 }
             }
         )
-        
-        /// Setup observers if we know the channel `cid` (if it's missing, it'll be set in `set(cid:)`
-        /// Otherwise they will be set up after channel creation, in `set(cid:)`.
-        if let cid = cid {
-            setupEventObservers(for: cid)
-            setLocalStateBasedOnError(startDatabaseObservers())
+    }
+
+    private func enqueueLatestPageSynchronize(
+        isInRecoveryMode: Bool,
+        _ completion: ((_ error: Error?) -> Void)? = nil
+    ) {
+        syncQueue.async { [weak self] in
+            guard let self else {
+                completion?(nil)
+                return
+            }
+            if let completion {
+                self.latestSyncCompletions.append(completion)
+            }
+            if self.latestSyncInFlight {
+                if isInRecoveryMode {
+                    self.pendingReconnectSync = true
+                }
+                return
+            }
+            self.startLatestPageSynchronizeLocked(isInRecoveryMode: isInRecoveryMode)
+        }
+    }
+
+    private func startLatestPageSynchronizeLocked(isInRecoveryMode: Bool) {
+        latestSyncInFlight = true
+        var query = channelQuery
+        query.pagination = MessagesPagination(
+            pageSize: channelQuery.pagination?.pageSize ?? .messagesPageSize,
+            parameter: nil
+        )
+        updater.update(
+            channelQuery: query,
+            isInRecoveryMode: isInRecoveryMode,
+            onChannelCreated: nil,
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.syncQueue.async { [weak self] in
+                    guard let self else { return }
+                    let completions = self.latestSyncCompletions
+                    self.latestSyncCompletions.removeAll()
+                    let shouldFollowUp = self.pendingReconnectSync && !self.isJumpingToMessage
+                    self.pendingReconnectSync = false
+
+                    let error: Error?
+                    switch result {
+                    case .success:
+                        self.state = .remoteDataFetched
+                        error = nil
+                    case let .failure(err):
+                        self.state = .remoteDataFetchFailed(ClientError(with: err))
+                        error = err
+                    }
+
+                    if shouldFollowUp {
+                        self.startLatestPageSynchronizeLocked(isInRecoveryMode: true)
+                    } else {
+                        self.latestSyncInFlight = false
+                    }
+
+                    if !completions.isEmpty {
+                        self.callback {
+                            completions.forEach { $0(error) }
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    func refreshAfterConnectionUpdate(_ event: ConnectionStatusUpdated) {
+        syncQueue.async { [weak self] in
+            guard let self else { return }
+            guard case .connected = event.webSocketConnectionState else {
+                self.isChannelConnectionConnected = false
+                return
+            }
+            guard !self.isChannelConnectionConnected else { return }
+            self.isChannelConnectionConnected = true
+            guard self.cid != nil, self.isChannelAlreadyCreated else { return }
+            guard self.canBeRecovered || self.latestSyncInFlight else { return }
+            guard !self.isJumpingToMessage else { return }
+            if self.latestSyncInFlight {
+                self.pendingReconnectSync = true
+            } else {
+                self.startLatestPageSynchronizeLocked(isInRecoveryMode: true)
+            }
         }
     }
     
@@ -1627,6 +1733,14 @@ private extension ChannelController {
     
     private func messageId(at index: Int) -> MessageId? {
         message(at: index)?.id
+    }
+}
+
+extension ChannelController: EventsControllerDelegate {
+    public func eventsController(_ controller: EventsController, didReceiveEvent event: Event) {
+        if let connectionEvent = event as? ConnectionStatusUpdated {
+            refreshAfterConnectionUpdate(connectionEvent)
+        }
     }
 }
 

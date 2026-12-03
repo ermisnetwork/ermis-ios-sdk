@@ -135,9 +135,6 @@ class InvitedChannelListViewController: ChannelListViewController, EventsControl
                                                         message: error.localizedDescription)
                     }
                 } else {
-                    guard let channel = self.getChannel(at: indexPath) else {
-                        return
-                    }
                     self.router.showChannel(for: channel.cid)
                 }
             }

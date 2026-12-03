@@ -1544,7 +1544,9 @@ public class MlsClient {
     ) throws -> Group {
         let cid = marker.cid
         let expectedGroupId = Data(cid.utf8)
-        guard let expectedEpoch, expectedEpoch > marker.epoch,
+        let replacingNonOperational = marker.status == "active" && hasNonOperationalGroup(cid: cid)
+        let advancesEpoch = expectedEpoch.map { replacingNonOperational ? $0 >= marker.epoch : $0 > marker.epoch } ?? false
+        guard let expectedEpoch, advancesEpoch,
               groupId == nil || groupId == expectedGroupId,
               marker.groupId == nil || marker.groupId == expectedGroupId,
               let deviceId = currentDeviceId, loadPendingGenerationJoin(cid: cid) == nil else {
@@ -1571,13 +1573,21 @@ public class MlsClient {
             }
             if marker.status == "active" {
                 do {
-                    _ = try loadGroup(with: cid)
-                    throw ClientError.Unexpected("Legacy Welcome cannot replace a readable active group.")
+                    let existing = try loadGroup(with: cid)
+                    if existing.isOperational() || existing.hasPendingCommit() {
+                        throw ClientError.Unexpected("Legacy Welcome cannot replace a readable active group.")
+                    }
+                    guard expectedEpoch >= existing.epoch() else {
+                        throw ClientError.Unexpected("Legacy Welcome does not advance the evicted device scope.")
+                    }
                 } catch let error as MlsError {
                     guard case .GroupNotFound = error else { throw error }
                 }
             }
-            guard primary.map({ $0.epoch() < expectedEpoch }) ?? true else {
+            let primaryCompatible = primary.map {
+                replacingNonOperational ? ($0.epoch() <= expectedEpoch && !$0.isOperational()) : ($0.epoch() < expectedEpoch)
+            } ?? true
+            guard primaryCompatible else {
                 throw ClientError.Unexpected("Primary MLS state has no matching Welcome checkpoint.")
             }
             try saveActiveGenerationMarker(retired)

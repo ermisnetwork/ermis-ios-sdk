@@ -1345,12 +1345,14 @@ public class ErmisClient {
     }
     // MARK: - Invite
     public func acceptInvite(cid: ChannelId, completion: @escaping ((Error?) -> Void)) {
+        let acceptToken = e2eRepository.beginLocalInviteAccept(in: cid)
         apiClient.request(endpoint: .acceptInvite(cid: cid)) { [weak self] result in
             guard let self else {
                 completion(result.error)
                 return
             }
             guard result.error == nil else {
+                self.e2eRepository.cancelLocalInviteAccept(in: cid, token: acceptToken)
                 completion(result.error)
                 return
             }
@@ -1363,10 +1365,11 @@ public class ErmisClient {
                 }
             }
             guard isMlsEnabled else {
+                self.e2eRepository.cancelLocalInviteAccept(in: cid, token: acceptToken)
                 completion(nil)
                 return
             }
-            self.e2eRepository.reconcileAcceptedMembership(in: cid)
+            self.e2eRepository.reconcileAcceptedMembership(in: cid, locallyAccepted: true, localAcceptToken: acceptToken)
             completion(result.error)
         }
     }

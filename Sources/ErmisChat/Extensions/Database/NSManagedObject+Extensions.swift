@@ -140,7 +140,7 @@ class FetchCache {
     }
 
     private func clear() {
-        queue.async(flags: .barrier) {
+        queue.sync(flags: .barrier) {
             self.cache.removeAll()
         }
     }
@@ -148,14 +148,18 @@ class FetchCache {
 
 extension NSManagedObjectContext {
     func fetch<T>(_ request: NSFetchRequest<T>, using cache: FetchCache) throws -> [T] where T: NSFetchRequestResult {
-        if let objectIds = cache.get(request), !objectIds.contains(where: { $0.isTemporaryID }) {
+        if let objectIds = cache.get(request),
+           !objectIds.isEmpty,
+           !objectIds.contains(where: { $0.isTemporaryID }) {
             return try objectIds.compactMap { try existingObject(with: $0) as? T }
         }
 
-        // We haven't `fetch`ed the request yet
+        // We haven't `fetch`ed the request yet (never cache empty negative lookups across contexts).
         let objects = try fetch(request)
         let objectIds = objects.compactMap { ($0 as? NSManagedObject)?.objectID }
-        cache.set(request, objectIds: objectIds)
+        if !objectIds.isEmpty {
+            cache.set(request, objectIds: objectIds)
+        }
         return objects
     }
 }

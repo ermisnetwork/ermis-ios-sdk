@@ -770,7 +770,7 @@ extension NSManagedObjectContext: MessageDatabaseSession {
             dto.isHardDeleted = false
         }
 
-        dto.cid = payload.cid?.rawValue
+        dto.cid = payload.cid?.rawValue ?? channelDTO.cid
         dto.text = payload.text
         if payload.encryptedData == nil, let sequence = payload.canonicalEventSequence { dto.standardEventSequence = String(sequence) }
         if let encryptedData = payload.encryptedData {
