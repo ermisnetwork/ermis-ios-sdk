@@ -717,6 +717,62 @@ final class FirstLoginReadinessTests: XCTestCase {
         try assertReconnectAfterPeerAccept(retained: false)
     }
 
+    func testOwnerSecondaryDeviceFetchesWelcomeBeforeExternalJoinForNewE2eeChannel() throws {
+        try assertSecondaryDeviceNewChannelFetchesWelcome(cid: "team:project:owner-secondary-welcome", role: "owner")
+    }
+
+    func testMessagingSecondaryDeviceFetchesWelcomeBeforeExternalJoinForNewE2eeChannel() throws {
+        try assertSecondaryDeviceNewChannelFetchesWelcome(cid: "messaging:project:dm-secondary-welcome", role: "member")
+    }
+
+    private func assertSecondaryDeviceNewChannelFetchesWelcome(cid: String, role: String) throws {
+        let id = try ChannelId(cid: cid), peer = try Peer(cid)
+        let createdAt = "2026-11-19T00:00:10Z", welcomeAt = "2026-11-19T00:00:10Z", messageAt = "2026-11-19T00:00:12Z"
+        var welcome: [String: Any] = [:]
+        var joined = row(cid, role: role)
+        var channel = try XCTUnwrap(joined["channel"] as? [String: Any])
+        channel["created_at"] = createdAt
+        channel["updated_at"] = createdAt
+        joined["channel"] = channel
+        var membership = try XCTUnwrap(joined["membership"] as? [String: Any])
+        membership["created_at"] = createdAt
+        membership["updated_at"] = createdAt
+        joined["membership"] = membership
+        let f = try fixture(rows: [joined], groups: [], prepare: { client in
+            welcome = try peer.welcome(client, user: self.user, at: welcomeAt).0
+        })
+        try persistInvitationAccount(in: f)
+        XCTAssertFalse(f.client.isGroupLoaded(cid: cid))
+        let messageId = "00000000-0000-4000-8000-000000000021"
+        let message = try peer.message(messageId, at: messageAt, text: "owner epoch-1 welcome plaintext")
+        f.api.setEvents([welcome, message], scope: cid)
+        f.api.syncPayload = { [api = f.api] body in
+            guard let cursor = body.cursors[cid],
+                  let after = DateFormatter.Ermis.rfc3339Date(from: cursor.createdAt) else {
+                XCTFail("Expected a first sync cursor")
+                return ["channels": [:]]
+            }
+            let events = (api.events[cid] ?? []).filter { row in
+                guard let raw = row["created_at"] as? String, let date = DateFormatter.Ermis.rfc3339Date(from: raw),
+                      let eventId = row["event_id"] as? String else { return false }
+                return date > after || (date == after && eventId > cursor.eventId)
+            }
+            let next = events.last.map { ["created_at": $0["created_at"], "event_id": $0["event_id"]] }
+            return ["channels": [cid: ["events": events, "has_more": false, "next_cursor": next as Any? ?? NSNull()]]]
+        }
+        // Device logged in before the other device created the E2EE channel (inviteAcceptedAt == nil, updated == created).
+        f.repo.loginTime = ISO8601DateFormatter().date(from: "2026-11-19T00:00:00Z")
+        f.updater.update(channelListQuery: query(), userId: user)
+        awaitState(f) { [.ready, .failed, .needsRetry, .infrastructureRetryable].contains(f.repo.readiness(for: id)) }
+        XCTAssertEqual(f.repo.readiness(for: id), .ready)
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: messageId, context: context)?.text, "owner epoch-1 welcome plaintext")
+        }
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 1)
+        XCTAssertEqual(f.api.externalJoins, 0, "Secondary device logged in before channel creation must join via Welcome, not external_commit")
+    }
+
     private func assertReconnectAfterPeerAccept(retained: Bool) throws {
         let cid = "team:project:offline-peer-accept", id = try ChannelId(cid: cid), peer = try Peer(cid)
         let welcomeAt = "2026-11-19T00:00:01Z", messageAt = "2026-11-19T00:00:03Z"
