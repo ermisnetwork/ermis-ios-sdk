@@ -3398,14 +3398,21 @@ class E2eRepository: EventsControllerDelegate {
     }
 
     private func membershipMayHaveBeenAcceptedOffline(_ cid: ChannelId, accountId: String) -> Bool {
-        guard cid.type == .team || cid.type == .topic else { return false }
+        guard cid.type == .team || cid.type == .topic || cid.type == .messaging else { return false }
+        let deviceLoginTime = loginTime
         return e2eReadContext.performAndWait {
             guard let membership = ChannelDTO.load(cid: cid, context: e2eReadContext)?.membership,
                   membership.user.userId == accountId, membership.isJoined,
                   !membership.isBanned, !membership.isBlocked else { return false }
             if membership.inviteAcceptedAt != nil { return true }
-            guard let created = membership.memberCreatedAt?.bridgeDate,
-                  let updated = membership.memberUpdatedAt?.bridgeDate else { return false }
+            guard let created = membership.memberCreatedAt?.bridgeDate else { return false }
+            // A channel created (or directly joined as owner/DM participant) on another
+            // device after this device logged in emits a Welcome targeting this device's
+            // uploaded KeyPackages even when inviteAcceptedAt is nil and updated == created.
+            if let deviceLoginTime, created >= deviceLoginTime.addingTimeInterval(-60) {
+                return true
+            }
+            guard let updated = membership.memberUpdatedAt?.bridgeDate else { return false }
             // Bellboy updates the joined role and updated_at on Accept, keeping created_at.
             // Other membership edits can also update it, so use it only to fetch the
             // authoritative Welcome before attempting active-member recovery.
