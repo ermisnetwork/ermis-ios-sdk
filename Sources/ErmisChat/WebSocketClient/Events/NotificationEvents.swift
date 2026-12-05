@@ -26,6 +26,9 @@ public struct NotificationMessageNewEvent: ChannelSpecificEvent, HasUnreadCount 
 
     /// The unread counts of the current user.
     public let unreadCount: UnreadCount?
+
+    /// Server-assigned monotonic per-channel message sequence (`msg_seq`), when present.
+    let canonicalMessageSequence: UInt64?
 }
 
 class NotificationMessageNewEventDTO: EventDTO {
@@ -56,7 +59,8 @@ class NotificationMessageNewEventDTO: EventDTO {
             channel: channelDTO.asModel(),
             message: messageDTO.asModel(),
             createdAt: createdAt,
-            unreadCount: unreadCount
+            unreadCount: unreadCount,
+            canonicalMessageSequence: message.canonicalMessageSequence
         )
     }
 }

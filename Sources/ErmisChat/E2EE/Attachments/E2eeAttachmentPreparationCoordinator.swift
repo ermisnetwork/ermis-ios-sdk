@@ -696,7 +696,7 @@ final class E2eeAttachmentPreparationCoordinator {
 #endif
     }
 
-    private static func makePreview(
+    static func makePreview(
         at sourceURL: URL,
         isVideo: Bool,
         duration: TimeInterval?

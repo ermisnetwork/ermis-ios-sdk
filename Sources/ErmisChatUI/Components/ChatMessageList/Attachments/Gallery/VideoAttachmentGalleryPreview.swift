@@ -19,6 +19,14 @@ open class VideoAttachmentGalleryPreview: _View, UIProvider, RemoteImageDisplaya
     /// A handler that will be invoked when action button on uploading overlay is tapped
     open var didTapOnUploadingActionButton: ((MessageVideoAttachment) -> Void)?
 
+    private var e2eePreviewObserver: NSObjectProtocol? {
+        didSet {
+            if let oldValue {
+                NotificationCenter.default.removeObserver(oldValue)
+            }
+        }
+    }
+
     /// An image view used to display video preview image
     open private(set) lazy var imageView = UIImageView()
         .withoutAutoresizingMaskConstraints
@@ -105,9 +113,11 @@ open class VideoAttachmentGalleryPreview: _View, UIProvider, RemoteImageDisplaya
 
     override open func contentDidChanged() {
         super.contentDidChanged()
+        e2eePreviewObserver = nil
 
         if content == nil {
             imageView.image = nil
+            loadingIndicator.isHidden = true
             durationLabel.isHidden = true
             return
         }
@@ -123,6 +133,13 @@ open class VideoAttachmentGalleryPreview: _View, UIProvider, RemoteImageDisplaya
         if let thumbnailData = content?.thumbnailData, let thumbImage = UIImage(data: thumbnailData) {
             imageView.currentImageLoadingTask?.cancel()
             showPreview(using: thumbImage)
+            loadingIndicator.isHidden = true
+        } else if let url = content?.videoURL,
+                  url.scheme?.lowercased() == "ermis-e2ee-attachment",
+                  let cachedData = E2eeAttachmentPreviewCache.shared.data(forOpaqueURL: url),
+                  let cachedImage = UIImage(data: cachedData) {
+            imageView.currentImageLoadingTask?.cancel()
+            showPreview(using: cachedImage)
             loadingIndicator.isHidden = true
         } else if let thumbnailURL = content?.thumbnailURL {
             showPreview(using: thumbnailURL)
@@ -146,10 +163,41 @@ open class VideoAttachmentGalleryPreview: _View, UIProvider, RemoteImageDisplaya
             imageView.image = nil
             loadingIndicator.isHidden = true
             playButton.isVisible = content?.uploadingState == nil
+            if let url = content?.videoURL, url.scheme?.lowercased() == "ermis-e2ee-attachment" {
+                observeE2eePreviewHydration(for: url)
+            }
         }
 
         uploadingOverlay.content = content?.uploadingState
         uploadingOverlay.isVisible = uploadingOverlay.content != nil
+    }
+
+    private func observeE2eePreviewHydration(for opaqueURL: URL) {
+        let expectedAttachmentId = E2eeAttachmentPreviewCache.opaqueAttachmentId(from: opaqueURL)
+        e2eePreviewObserver = NotificationCenter.default.addObserver(
+            forName: E2eeAttachmentPreviewCache.didInsertPreviewNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            let apply = { [weak self] in
+                guard let self, self.content?.videoURL == opaqueURL else { return }
+                if let expectedAttachmentId,
+                   let notifiedAttachmentId = notification.userInfo?[E2eeAttachmentPreviewCache.attachmentIdUserInfoKey] as? String,
+                   notifiedAttachmentId != expectedAttachmentId {
+                    return
+                }
+                guard let cachedData = E2eeAttachmentPreviewCache.shared.data(forOpaqueURL: opaqueURL),
+                      let cachedImage = UIImage(data: cachedData) else { return }
+                self.showPreview(using: cachedImage)
+                self.loadingIndicator.isHidden = true
+                self.e2eePreviewObserver = nil
+            }
+            if Thread.isMainThread {
+                apply()
+            } else {
+                DispatchQueue.main.async(execute: apply)
+            }
+        }
     }
 
     private func showPreview(using thumbnailURL: URL) {
@@ -182,6 +230,7 @@ open class VideoAttachmentGalleryPreview: _View, UIProvider, RemoteImageDisplaya
     }
 
     deinit {
+        e2eePreviewObserver = nil
         content = nil
     }
 }

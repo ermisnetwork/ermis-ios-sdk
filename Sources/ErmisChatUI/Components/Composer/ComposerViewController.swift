@@ -664,8 +664,10 @@ open class ComposerViewController: _ViewController,
         }
     }()
 
-    /// The view controller for selecting image attachments.
-    open private(set) lazy var mediaPickerVC: UIViewController = {
+    /// Creates a fresh view controller for selecting photo/video attachments.
+    /// Reusing a single `PHPickerViewController` retains previously picked assets across
+    /// presentations, causing already-sent photos to reappear in the composer tray.
+    open func makeMediaPickerVC() -> UIViewController {
         var configuration = PHPickerConfiguration(photoLibrary: .shared())
         configuration.filter = .any(of: [.images, .videos])
         configuration.selectionLimit = 0
@@ -674,7 +676,12 @@ open class ComposerViewController: _ViewController,
         picker.view.tintColor = theme.colors.primary
         picker.delegate = self
         return picker
-    }()
+    }
+
+    /// The view controller for selecting image attachments.
+    open var mediaPickerVC: UIViewController {
+        makeMediaPickerVC()
+    }
 
     /// The View Controller for taking a picture.
     open private(set) lazy var cameraVC: UIViewController = {
@@ -1239,7 +1246,7 @@ open class ComposerViewController: _ViewController,
             DispatchQueue.main.async {
                 switch status {
                 case .authorized, .limited:
-                    self.present(self.mediaPickerVC, animated: true)
+                    self.present(self.makeMediaPickerVC(), animated: true)
                 default:
                     self.showPhotoPermissionDeniedAlert()
                 }

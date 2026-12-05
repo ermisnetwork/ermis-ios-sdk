@@ -37,6 +37,16 @@ extension Endpoint {
         createOrUpdateChannel(path: .updateChannel(query.apiPath), query: query)
     }
 
+    static func queryChannelWithoutConnectionId(query: ChannelQuery) -> Endpoint<ChannelPayload> {
+        .init(
+            path: .updateChannel(query.apiPath),
+            method: .post,
+            query: nil,
+            body: query,
+            needConnectionId: false
+        )
+    }
+
     /// Create the endpoint for create or update channel.
     ///
     /// - Parameters:

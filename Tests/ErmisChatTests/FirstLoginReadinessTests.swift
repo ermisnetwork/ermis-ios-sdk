@@ -2,6 +2,7 @@ import XCTest
 import CoreData
 import open_mls_ios
 import CryptoKit
+import UserNotifications
 @testable import ErmisChat
 
 final class FirstLoginReadinessTests: XCTestCase {
@@ -289,17 +290,18 @@ final class FirstLoginReadinessTests: XCTestCase {
             group = try Group.createWithCid(provider: provider, founder: identity, cid: cid)
             try group.saveState(provider: provider)
         }
-        func message(_ id: String, at: String, text: String) throws -> [String: Any] {
+        func message(_ id: String, at: String, text: String, msgSeq: UInt64? = nil) throws -> [String: Any] {
             let body = try JSONEncoder().encode(E2ePayload(text: text, attachments: [], stickerUrl: nil))
             // The current text-only lane uses empty AAD. Nonempty authenticated metadata
             // is reserved for forwarding/attachments and must not be fabricated by a fixture.
             let cipher = try group.createMessage(provider: provider, sender: identity, plaintext: body)
             try group.saveState(provider: provider)
-            return ["event_id": id, "created_at": at, "type": "application",
-                "data": ["id": id, "cid": cid, "type": "regular", "content_type": "mls", "text": "",
-                    "created_at": at, "updated_at": at, "user": ["id": "fixture-peer", "project_id": "project"],
-                    "mls_ciphertext": cipher.base64EncodedString(), "mls_epoch": group.epoch(), "group_generation": 0,
-                    "e2ee_group_id": cid]]
+            var data: [String: Any] = ["id": id, "cid": cid, "type": "regular", "content_type": "mls", "text": "",
+                "created_at": at, "updated_at": at, "user": ["id": "fixture-peer", "project_id": "project"],
+                "mls_ciphertext": cipher.base64EncodedString(), "mls_epoch": group.epoch(), "group_generation": 0,
+                "e2ee_group_id": cid]
+            if let msgSeq { data["msg_seq"] = msgSeq }
+            return ["event_id": id, "created_at": at, "type": "application", "data": data]
         }
         func welcome(_ client: MlsClient, user: String, at: String, keyPackage: KeyPackage? = nil) throws -> ([String: Any], Data, RatchetTree) {
             let target = try keyPackage ?? KeyPackage.fromBytes(data: XCTUnwrap(client.getKeyPackage()))
@@ -723,6 +725,82 @@ final class FirstLoginReadinessTests: XCTestCase {
 
     func testMessagingSecondaryDeviceFetchesWelcomeBeforeExternalJoinForNewE2eeChannel() throws {
         try assertSecondaryDeviceNewChannelFetchesWelcome(cid: "messaging:project:dm-secondary-welcome", role: "member")
+    }
+
+    func testOutOfOrderWebsocketCommitBeforeWelcomeDoesNotSkipPostWelcomeEpochProgression() throws {
+        let cid = "team:project:ws-commit-before-welcome", id = try ChannelId(cid: cid), peer = try Peer(cid)
+        let formatter = ISO8601DateFormatter()
+        let base = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let loginDate = base.addingTimeInterval(-30)
+        let createdAt = formatter.string(from: base.addingTimeInterval(-20))
+        let welcomeAt = formatter.string(from: base.addingTimeInterval(-20))
+        let ep1MsgAt = formatter.string(from: base.addingTimeInterval(-15))
+        let ep2CommitAt = formatter.string(from: base.addingTimeInterval(-10))
+        let ep2MsgAt = formatter.string(from: base.addingTimeInterval(-5))
+        var welcome: [String: Any] = [:]
+        var joined = row(cid, role: "owner")
+        var channel = try XCTUnwrap(joined["channel"] as? [String: Any])
+        channel["created_at"] = createdAt; channel["updated_at"] = createdAt
+        joined["channel"] = channel
+        var membership = try XCTUnwrap(joined["membership"] as? [String: Any])
+        membership["created_at"] = createdAt; membership["updated_at"] = createdAt
+        joined["membership"] = membership
+        let f = try fixture(rows: [joined], groups: [], prepare: { client in
+            welcome = try peer.welcome(client, user: self.user, at: welcomeAt).0
+        })
+        try persistInvitationAccount(in: f)
+        let ep1MsgId = "00000000-0000-4000-8000-000000000031"
+        let ep1Msg = try peer.message(ep1MsgId, at: ep1MsgAt, text: "epoch-1 before ws commit")
+
+        // Peer advances group to Epoch 2 (e.g. re-inviting another member).
+        let extraProvider = Provider()
+        let extraIdentity = try Identity(provider: extraProvider, userId: "extra-member")
+        let addExtra = try peer.group.addMembers(provider: peer.provider, sender: peer.identity,
+            newMembers: [try extraIdentity.keyPackage(provider: extraProvider)])
+        try peer.group.mergePendingCommit(provider: peer.provider)
+        try peer.group.saveState(provider: peer.provider)
+        let ep2CommitId = "00000000-0000-4000-8000-000000000032"
+        let ep2Commit: [String: Any] = ["event_id": ep2CommitId, "created_at": ep2CommitAt, "type": "protocol",
+            "data": ["type": "commit", "epoch": peer.group.epoch(), "group_generation": 0,
+                "user": ["id": "fixture-peer", "project_id": "project"], "created_at": ep2CommitAt,
+                "commit": addExtra.commit.base64EncodedString()]]
+        let ep2MsgId = "00000000-0000-4000-8000-000000000033"
+        let ep2Msg = try peer.message(ep2MsgId, at: ep2MsgAt, text: "epoch-2 after ws commit")
+
+        // Out-of-order realtime WebSocket delivers Epoch-2 Commit BEFORE initial sync fetches Epoch-1 Welcome!
+        try injectProtocol(ep2Commit, cid: cid, into: f)
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        awaitState(f) { (try? inbox.loadPendingEvents(accountId: self.user, scopeCid: cid).contains { $0.eventId == ep2CommitId }) == true }
+        XCTAssertNil(try inbox.applyCursor(accountId: user, scopeCid: cid),
+            "Out-of-order WS commit on unfetched scope must NOT advance applyCursor before Welcome")
+
+        // Now channel-list refresh fetches ordered history [Welcome ep=1, ep1Msg, ep2Commit, ep2Msg].
+        f.api.setEvents([welcome, ep1Msg, ep2Commit, ep2Msg], scope: cid)
+        f.api.syncPayload = { [api = f.api] body in
+            guard let cursor = body.cursors[cid],
+                  let after = DateFormatter.Ermis.rfc3339Date(from: cursor.createdAt) else {
+                return ["channels": [:]]
+            }
+            let events = (api.events[cid] ?? []).filter { row in
+                guard let raw = row["created_at"] as? String, let date = DateFormatter.Ermis.rfc3339Date(from: raw),
+                      let eventId = row["event_id"] as? String else { return false }
+                return date > after || (date == after && eventId > cursor.eventId)
+            }
+            let next = events.last.map { ["created_at": $0["created_at"], "event_id": $0["event_id"]] }
+            return ["channels": [cid: ["events": events, "has_more": false, "next_cursor": next as Any? ?? NSNull()]]]
+        }
+        f.repo.loginTime = loginDate
+        f.updater.update(channelListQuery: query(), userId: user)
+        awaitState(f) { [.ready, .failed, .needsRetry, .infrastructureRetryable].contains(f.repo.readiness(for: id)) }
+        XCTAssertEqual(f.repo.readiness(for: id), .ready)
+        XCTAssertEqual(f.api.externalJoins, 0)
+        XCTAssertEqual(try f.client.loadGroup(with: cid).epoch(), 2,
+            "Deferred WS Epoch-2 Commit must apply cleanly after Epoch-1 Welcome joins")
+        try f.db.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: ep1MsgId, context: context)?.text, "epoch-1 before ws commit")
+            XCTAssertEqual(MessageDecryptDTO.load(messageId: ep2MsgId, context: context)?.text, "epoch-2 after ws commit")
+        }
     }
 
     private func assertSecondaryDeviceNewChannelFetchesWelcome(cid: String, role: String) throws {
@@ -3012,5 +3090,792 @@ final class FirstLoginReadinessTests: XCTestCase {
             (try? ChannelId(cid: raw)).map { f.repo.readiness(for: $0) == .ready } ?? false
         } }
         XCTAssertEqual(f.api.discovered, Dictionary(uniqueKeysWithValues: (old + [scope]).map { ($0, 1) }))
+    }
+
+    // MARK: - ios-011: Realtime & Offline Spam Ratchet Protection Regressions
+
+    /// Reproduces `ios-011` (online realtime spam with a dropped/delayed WS frame):
+    /// When Web spams 20 consecutive messages (`msg_seq = 1...20`) and a single WS frame
+    /// (`msg_seq = 2`, OpenMLS generation 1) is lost on ephemeral delivery while `msg_seq = 3...20`
+    /// arrive over WS, decrypting `3...20` immediately advances the sender ratchet >10 generations
+    /// (`out_of_order_tolerance = 10`) and permanently destroys `#2`'s key (`error=crypto`).
+    /// Detecting the `msg_seq` gap must defer WS decryption and let ordered `scope_sync` decrypt
+    /// all 20 messages cleanly with zero repair issues.
+    func testRealtimeSpamWithMsgSeqGapDefersAndSyncsWithoutDestroyingRatchetKey() throws {
+        let cid = "team:project:ios011-ws-gap"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let base = try XCTUnwrap(formatter.date(from: "2026-12-04T08:01:00.000Z"))
+
+        var events: [[String: Any]] = []
+        var ids: [String] = []
+        for index in 1...20 {
+            let msgId = String(format: "00000000-0000-4000-8000-%012d", 100 + index)
+            let at = formatter.string(from: base.addingTimeInterval(Double(index) * 0.1))
+            let event = try peer.message(msgId, at: at, text: "spam-\(index)", msgSeq: UInt64(index))
+            events.append(event)
+            ids.append(msgId)
+        }
+        f.api.events[cid] = events
+
+        // First message arrives cleanly on realtime WS and anchors `msg_seq = 1`.
+        try injectSocket(events[0], into: f)
+        awaitState(f) { self.hasPlaintext(f, id: ids[0], text: "spam-1") }
+        XCTAssertTrue(hasPlaintext(f, id: ids[0], text: "spam-1"))
+
+        // Drop #2 (`msg_seq = 2`) on WS while #3...#20 (> out_of_order_tolerance=10) spam in!
+        for idx in 2..<20 {
+            try injectSocket(events[idx], into: f)
+        }
+
+        // Wait for gap-triggered (or fallback) sync + decrypt of all 20 messages.
+        awaitState(f) {
+            (0..<20).allSatisfy { idx in
+                var text: String?
+                let context = f.db.backgroundReadOnlyContext
+                context.performAndWait {
+                    text = MessageDecryptDTO.load(messageId: ids[idx], context: context)?.text
+                }
+                return text == "spam-\(idx + 1)"
+            }
+        }
+        // Trigger an explicit follow-up sync as in LogBugIOS011 to prove #2 never fails with crypto error.
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        f.repo.performE2eChannelSync(cid: id)
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == ids[19]
+        }
+
+        for idx in 0..<20 {
+            var text: String?
+            f.db.backgroundReadOnlyContext.performAndWait {
+                text = MessageDecryptDTO.load(messageId: ids[idx], context: f.db.backgroundReadOnlyContext)?.text
+            }
+            XCTAssertEqual(text, "spam-\(idx + 1)", "Message #\(idx + 1) must decrypt cleanly without ratchet eviction")
+        }
+        let repairs = repairIssues(in: f, scopeCid: cid)
+        XCTAssertTrue(repairs.isEmpty, "Expected 0 repair issues, got \(repairs.map { "\($0.category):\($0.details ?? "")" })")
+    }
+
+    /// Reproduces `ios-011` (offline/reconnect sync racing live WS spam):
+    /// Peer sends 15 messages while iOS is offline (`#1...#15`). On reconnect, `scope_sync` HTTP is
+    /// in flight while live WS delivers `#16` (NOT included in the `/sync` snapshot). Without a
+    /// sync-in-flight gate on `receiveStoredRealtimeApplication`, `#16` consumes the sender ratchet
+    /// first, permanently destroying `#1...#5` (`out_of_order_tolerance = 10`, `error=crypto`).
+    func testRealtimeSpamDuringInFlightReconnectSyncDoesNotDestroyMissedRatchetKeys() throws {
+        let cid = "team:project:ios011-sync-race"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let base = try XCTUnwrap(formatter.date(from: "2026-12-04T08:01:00.000Z"))
+
+        var events: [[String: Any]] = []
+        var ids: [String] = []
+        for index in 1...16 {
+            let msgId = String(format: "00000000-0000-4000-8000-%012d", 200 + index)
+            let at = formatter.string(from: base.addingTimeInterval(Double(index) * 0.1))
+            let event = try peer.message(msgId, at: at, text: "offline-spam-\(index)", msgSeq: UInt64(index))
+            events.append(event)
+            ids.append(msgId)
+        }
+        // Server `/sync` snapshot holds missed offline messages #1...#15; #16 arrives live on WS!
+        f.api.events[cid] = Array(events.prefix(15))
+        f.api.holdSyncScope = cid
+        f.repo.performE2eChannelSync(cid: id)
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.syncReply != nil }
+
+        // While `/sync` HTTP is in flight, live WS delivers #16 (15 generations ahead of #1!).
+        try injectSocket(events[15], into: f)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+        // Now release `/sync` HTTP response (#1...#15).
+        f.api.lock.lock()
+        let reply = f.api.syncReply
+        f.api.syncReply = nil
+        f.api.holdSyncScope = nil
+        f.api.lock.unlock()
+        reply?()
+
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == ids[14]
+                && self.hasPlaintext(f, id: ids[15], text: "offline-spam-16")
+        }
+
+        for idx in 0..<16 {
+            var text: String?
+            f.db.backgroundReadOnlyContext.performAndWait {
+                text = MessageDecryptDTO.load(messageId: ids[idx], context: f.db.backgroundReadOnlyContext)?.text
+            }
+            XCTAssertEqual(text, "offline-spam-\(idx + 1)", "Message #\(idx + 1) must decrypt cleanly")
+        }
+        let repairs = repairIssues(in: f, scopeCid: cid)
+        XCTAssertTrue(repairs.isEmpty, "Expected 0 repair issues, got \(repairs.map { "\($0.category):\($0.details ?? "")" })")
+    }
+
+    /// Guards against gap-detection stalls/loops when the server itself has a permanent `msg_seq`
+    /// hole (`1 -> 3` with no `2` on `/sync`, and `#3` only present via WS). After one `scope_sync`
+    /// completes, `#3` must decrypt via `reDecryptPendingMessages`, advance the anchor to `3`, and
+    /// let `#4` (`msg_seq = 4`) decrypt immediately on WS without requesting another sync.
+    func testRealtimePermanentMsgSeqHoleRecoversViaSyncWithoutStalling() throws {
+        let cid = "team:project:ios011-perm-hole"
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+        let id1 = "00000000-0000-4000-8000-000000000301"
+        let id3 = "00000000-0000-4000-8000-000000000303"
+        let id4 = "00000000-0000-4000-8000-000000000304"
+        let ev1 = try peer.message(id1, at: "2026-12-04T08:01:01.000Z", text: "hole-1", msgSeq: 1)
+        let ev3 = try peer.message(id3, at: "2026-12-04T08:01:03.000Z", text: "hole-3", msgSeq: 3)
+        let ev4 = try peer.message(id4, at: "2026-12-04T08:01:04.000Z", text: "hole-4", msgSeq: 4)
+
+        // Server `/sync` only has `#1` (no `#2`, and `#3` hasn't landed in `/sync` yet).
+        f.api.events[cid] = [ev1]
+
+        try injectSocket(ev1, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: id1, text: "hole-1") }
+        XCTAssertTrue(hasPlaintext(f, id: id1, text: "hole-1"))
+
+        // `#3` triggers a single gap sync; once sync finishes, `#3` must decrypt via pending re-decrypt.
+        try injectSocket(ev3, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: id3, text: "hole-3") }
+        XCTAssertTrue(hasPlaintext(f, id: id3, text: "hole-3"))
+        let syncsAfterHole = f.api.synced.count
+        XCTAssertEqual(syncsAfterHole, 1, "Permanent msg_seq hole must reconcile in exactly one sync without looping")
+
+        // `#4` is contiguous with `#3` (`msg_seq = 4`), so it decrypts directly on WS with 0 extra syncs.
+        try injectSocket(ev4, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: id4, text: "hole-4") }
+        XCTAssertTrue(hasPlaintext(f, id: id4, text: "hole-4"))
+        XCTAssertEqual(f.api.synced.count, syncsAfterHole)
+        XCTAssertTrue(repairIssues(in: f, scopeCid: cid).isEmpty)
+    }
+
+    /// Verifies `durableOwnPlaintext` bypasses stale `FetchCache` objectIDs and refreshes
+    /// `e2eReadContext`, avoiding false `TooDistantInThePast` (`error=crypto`) replays.
+    func testDurableOwnPlaintextBypassesStaleFetchCacheAndRefreshesReadContext() throws {
+        let cid = "team:project:ios011-stale-cache"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+        let msgId = "00000000-0000-4000-8000-000000000401"
+        let ev1 = try peer.message(msgId, at: "2026-12-04T08:01:01.000Z", text: "cached-1", msgSeq: 1)
+        try injectSocket(ev1, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: msgId, text: "cached-1") }
+
+        var ciphertext: Data?
+        // Populate FetchCache with the initial MessageDTO objectID.
+        f.db.viewContext.performAndWait {
+            ciphertext = MessageDTO.load(id: msgId, context: f.db.viewContext)?.encryptedData
+        }
+        let rawCiphertext = try XCTUnwrap(ciphertext)
+
+        // Replace MessageDTO on a separate writer context without clearing FetchCache so
+        // `MessageDTO.load` hits a stale deleted objectID and returns nil.
+        let writer = f.db.newBackgroundContext()
+        try writer.performAndWait {
+            let request = NSFetchRequest<MessageDTO>(entityName: MessageDTO.entityName)
+            request.predicate = NSPredicate(format: "id == %@", msgId)
+            let old = try XCTUnwrap(try writer.fetch(request).first)
+            let decrypted = try XCTUnwrap(old.decryptedMessage)
+            let replacement = MessageDTO(context: writer)
+            replacement.id = old.id
+            replacement.cid = old.cid
+            replacement.text = old.text
+            replacement.channel = old.channel
+            replacement.user = old.user
+            replacement.createdAt = old.createdAt
+            replacement.updatedAt = old.updatedAt
+            replacement.type = old.type
+            replacement.encryptedData = old.encryptedData
+            replacement.mlsEpoch = old.mlsEpoch
+            replacement.mlsGroupGeneration = old.mlsGroupGeneration
+            replacement.latestReactions = []
+            replacement.ownReactions = []
+            replacement.reactionScores = [:]
+            replacement.reactionCounts = [:]
+            replacement.mentionedUserIds = []
+            replacement.isSilent = false
+            replacement.mentionedAll = false
+            replacement.decryptedMessage = decrypted
+            decrypted.message = replacement
+            old.decryptedMessage = nil
+            writer.delete(old)
+            try writer.save()
+        }
+
+        // Confirm MessageDTO.load (via FetchCache) misses, while durableOwnPlaintext succeeds!
+        var cachedLoad: MessageDTO?
+        f.db.viewContext.performAndWait {
+            cachedLoad = MessageDTO.load(id: msgId, context: f.db.viewContext)
+        }
+        XCTAssertNil(cachedLoad, "Precondition: stale FetchCache entry should cause MessageDTO.load to miss")
+        let recovered = f.repo.durableOwnPlaintext(messageId: msgId, ciphertext: rawCiphertext, cid: id)
+        XCTAssertEqual(recovered?.text, "cached-1")
+    }
+
+    /// Reproduces the live 500-message soak finding (`SOAK_R08_07`): when Bellboy delivers a slim
+    /// `notification.message_new` (`encryptedData == nil`, `type == "regular"`, `msg_seq == 2`)
+    /// without `mls_ciphertext`, it must NOT advance the realtime `msg_seq` anchor, and once
+    /// `scope_sync` decrypts `#2`, `persistProcessedApplicationMessage` must backfill
+    /// `MessageDTO.encryptedData` and link `MessageDTO.decryptedMessage` with 0 repair issues.
+    func testSlimNotificationWithoutCiphertextDoesNotMaskMsgSeqGapAndBackfillsEncryptedData() throws {
+        let cid = "team:project:ios011-slim-notif"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let base = try XCTUnwrap(formatter.date(from: "2026-12-04T08:01:00.000Z"))
+
+        var events: [[String: Any]] = []
+        var ids: [String] = []
+        for index in 1...20 {
+            let msgId = String(format: "00000000-0000-4000-8000-%012d", 500 + index)
+            let at = formatter.string(from: base.addingTimeInterval(Double(index) * 0.1))
+            let event = try peer.message(msgId, at: at, text: "slim-\(index)", msgSeq: UInt64(index))
+            events.append(event)
+            ids.append(msgId)
+        }
+        f.api.events[cid] = events
+
+        // #1 arrives normally on realtime WS and anchors `msg_seq = 1`.
+        try injectSocket(events[0], into: f)
+        awaitState(f) { self.hasPlaintext(f, id: ids[0], text: "slim-1") }
+
+        // #2 arrives ONLY as a slim projection without `mls_ciphertext` (`encryptedData == nil`).
+        var slimMsg = try XCTUnwrap(events[1]["data"] as? [String: Any])
+        slimMsg.removeValue(forKey: "mls_ciphertext")
+        slimMsg["text"] = ""
+        let slimEvent: [String: Any] = [
+            "type": "message.new",
+            "cid": cid,
+            "message": slimMsg,
+            "user": ["id": "fixture-peer", "project_id": "project"],
+            "created_at": events[1]["created_at"] ?? ""
+        ]
+        let slimReceived = try EventDecoder().decode(from: JSONSerialization.data(withJSONObject: slimEvent))
+        let processedSlim = expectation(description: "slim message persisted")
+        f.center.process(slimReceived) { processedSlim.fulfill() }
+        wait(for: [processedSlim], timeout: 5)
+
+        // #3...#20 spam in with full ciphertext — #3 must see `3 > 1 + 1` (NOT masked by slim #2!).
+        for idx in 2..<20 {
+            try injectSocket(events[idx], into: f)
+        }
+
+        awaitState(f) {
+            var ok = true
+            f.db.backgroundReadOnlyContext.performAndWait {
+                f.db.backgroundReadOnlyContext.refreshAllObjects()
+                for idx in 0..<20 {
+                    guard let row = MessageDTO.load(id: ids[idx], context: f.db.backgroundReadOnlyContext),
+                          row.encryptedData != nil,
+                          row.decryptedMessage?.text == "slim-\(idx + 1)" else {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            return ok
+        }
+
+        // Follow-up sync must hit `durableOwnPlaintext` for all 20 messages with 0 repair issues!
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        f.repo.performE2eChannelSync(cid: id)
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == ids[19]
+        }
+        var linkedText: String?
+        var hasCiphertext = false
+        f.db.backgroundReadOnlyContext.performAndWait {
+            f.db.backgroundReadOnlyContext.refreshAllObjects()
+            let row = MessageDTO.load(id: ids[1], context: f.db.backgroundReadOnlyContext)
+            linkedText = row?.decryptedMessage?.text
+            hasCiphertext = row?.encryptedData != nil
+        }
+        XCTAssertEqual(linkedText, "slim-2")
+        XCTAssertTrue(hasCiphertext, "persistProcessedApplicationMessage must backfill encryptedData on slim MessageDTO")
+        let repairs = repairIssues(in: f, scopeCid: cid)
+        XCTAssertTrue(repairs.isEmpty, "Expected 0 repair issues, got \(repairs)")
+    }
+
+    /// Slim `notification.message_new` rows can leave `MessageDTO.encryptedData == nil` even
+    /// while `MessageDecryptDTO` holds the authenticated plaintext and `ciphertextHash`.
+    /// When `durableOwnPlaintext` later checks that message with the authoritative ciphertext,
+    /// it must verify `SHA256(ciphertext) == decrypted.ciphertextHash`, return the plaintext,
+    /// backfill `MessageDTO.encryptedData`, and still reject mismatched ciphertexts.
+    func testDurableOwnPlaintextMatchesHashAndBackfillsNullEncryptedData() throws {
+        let cid = "team:project:fixture-null-enc-backfill"
+        let id = try ChannelId(cid: cid)
+        let f = try fixture(rows: [row(cid)], groups: [cid])
+        let channelPayload = try payload([row(cid)]).channels[0]
+
+        let msgId = UUID().uuidString.lowercased()
+        let ciphertext = Data("authoritative-mls-ciphertext".utf8)
+        let wrongCiphertext = Data("tampered-mls-ciphertext".utf8)
+        let expectedHash = Data(SHA256.hash(data: ciphertext))
+        let decryptedPayload = E2ePayload(text: "backfilled-slim-text", attachments: [], stickerUrl: nil)
+        let slimEvent: [String: Any] = [
+            "type": "message.new",
+            "cid": cid,
+            "message": [
+                "id": msgId,
+                "cid": cid,
+                "type": "regular",
+                "text": "",
+                "user": ["id": self.user, "project_id": "project"],
+                "created_at": "2026-12-04T08:01:00.000Z",
+                "updated_at": "2026-12-04T08:01:00.000Z"
+            ],
+            "user": ["id": self.user, "project_id": "project"],
+            "created_at": "2026-12-04T08:01:00.000Z"
+        ]
+
+        try f.db.writeAndWait { session in
+            _ = try session.saveChannel(payload: channelPayload, query: nil, cache: nil)
+            _ = try session.saveMessageDecrypt(
+                payload: decryptedPayload,
+                messageId: msgId,
+                ciphertextHash: expectedHash
+            )
+        }
+        let slimReceived = try EventDecoder().decode(from: JSONSerialization.data(withJSONObject: slimEvent))
+        let persisted = expectation(description: "slim message saved and linked to MessageDecryptDTO")
+        f.center.process(slimReceived) { persisted.fulfill() }
+        wait(for: [persisted], timeout: 5)
+
+        // Confirm MessageDTO has encryptedData == nil yet is linked to decryptedMessage.
+        var initialEnc: Data? = Data([1])
+        var initialText: String?
+        f.db.backgroundReadOnlyContext.performAndWait {
+            f.db.backgroundReadOnlyContext.refreshAllObjects()
+            let row = MessageDTO.load(id: msgId, context: f.db.backgroundReadOnlyContext)
+            initialEnc = row?.encryptedData
+            initialText = row?.decryptedMessage?.text
+        }
+        XCTAssertNil(initialEnc)
+        XCTAssertEqual(initialText, "backfilled-slim-text")
+
+        // Mismatched ciphertext must NOT match even when `encryptedData == nil`.
+        XCTAssertNil(f.repo.durableOwnPlaintext(messageId: msgId, ciphertext: wrongCiphertext, cid: id))
+
+        // Authoritative ciphertext matches `ciphertextHash`, returns plaintext, and backfills `encryptedData`.
+        let matched = f.repo.durableOwnPlaintext(messageId: msgId, ciphertext: ciphertext, cid: id)
+        XCTAssertEqual(matched?.text, "backfilled-slim-text")
+
+        var storedCiphertext: Data?
+        f.db.backgroundReadOnlyContext.performAndWait {
+            f.db.backgroundReadOnlyContext.refreshAllObjects()
+            storedCiphertext = MessageDTO.load(id: msgId, context: f.db.backgroundReadOnlyContext)?.encryptedData
+        }
+        XCTAssertEqual(storedCiphertext, ciphertext)
+    }
+
+    /// Reproduces `SOAK_R02_04` (`94fc4890`): if a `MessageDTO` is saved/re-saved while a
+    /// hash-verified `MessageDecryptDTO` already exists with `message == nil`, `saveMessage`
+    /// must automatically relink `existingDecrypt.message = dto` (and never relink a mismatched hash).
+    func testSaveMessageRelinksOrphanedHashVerifiedMessageDecryptDTO() throws {
+        let cid = "team:project:ios011-relink-decrypt"
+        let id = try ChannelId(cid: cid)
+        let f = try fixture(rows: [row(cid)], groups: [cid])
+        let channelPayload = try payload([row(cid)]).channels[0]
+
+        let msgId = UUID().uuidString.lowercased()
+        let ciphertext = Data("canonical-mls-bytes".utf8)
+        let wrongCiphertext = Data("other-mls-bytes".utf8)
+        let expectedHash = Data(SHA256.hash(data: ciphertext))
+        let decryptedPayload = E2ePayload(text: "relinked-plaintext", attachments: [], stickerUrl: nil)
+
+        try f.db.writeAndWait { session in
+            _ = try session.saveChannel(payload: channelPayload, query: nil, cache: nil)
+            let decrypt = try session.saveMessageDecrypt(
+                payload: decryptedPayload,
+                messageId: msgId,
+                ciphertextHash: expectedHash
+            )
+            decrypt.message = nil
+        }
+
+        // Mismatched ciphertext must NOT relink the orphaned MessageDecryptDTO.
+        let wrongEvent: [String: Any] = [
+            "type": "message.new",
+            "cid": cid,
+            "message": [
+                "id": msgId,
+                "cid": cid,
+                "type": "regular",
+                "text": "",
+                "mls_ciphertext": wrongCiphertext.base64EncodedString(),
+                "mls_epoch": 1,
+                "user": ["id": "fixture-peer", "project_id": "project"],
+                "created_at": "2026-12-04T08:01:00.000Z",
+                "updated_at": "2026-12-04T08:01:00.000Z"
+            ],
+            "user": ["id": "fixture-peer", "project_id": "project"],
+            "created_at": "2026-12-04T08:01:00.000Z"
+        ]
+        let wrongDecoded = try EventDecoder().decode(from: JSONSerialization.data(withJSONObject: wrongEvent))
+        let p1 = expectation(description: "wrong ciphertext saved")
+        f.center.process(wrongDecoded) { p1.fulfill() }
+        wait(for: [p1], timeout: 5)
+
+        var linkedAfterWrong: String?
+        f.db.backgroundReadOnlyContext.performAndWait {
+            f.db.backgroundReadOnlyContext.refreshAllObjects()
+            linkedAfterWrong = MessageDTO.load(id: msgId, context: f.db.backgroundReadOnlyContext)?.decryptedMessage?.text
+        }
+        XCTAssertNil(linkedAfterWrong)
+
+        // Matching canonical ciphertext MUST relink `MessageDecryptDTO` immediately.
+        let matchingEvent: [String: Any] = [
+            "type": "message.new",
+            "cid": cid,
+            "message": [
+                "id": msgId,
+                "cid": cid,
+                "type": "regular",
+                "text": "",
+                "mls_ciphertext": ciphertext.base64EncodedString(),
+                "mls_epoch": 1,
+                "user": ["id": "fixture-peer", "project_id": "project"],
+                "created_at": "2026-12-04T08:01:00.000Z",
+                "updated_at": "2026-12-04T08:01:00.000Z"
+            ],
+            "user": ["id": "fixture-peer", "project_id": "project"],
+            "created_at": "2026-12-04T08:01:00.000Z"
+        ]
+        let matchingDecoded = try EventDecoder().decode(from: JSONSerialization.data(withJSONObject: matchingEvent))
+        let p2 = expectation(description: "matching ciphertext saved")
+        f.center.process(matchingDecoded) { p2.fulfill() }
+        wait(for: [p2], timeout: 5)
+
+        var linkedAfterMatch: String?
+        f.db.backgroundReadOnlyContext.performAndWait {
+            f.db.backgroundReadOnlyContext.refreshAllObjects()
+            linkedAfterMatch = MessageDTO.load(id: msgId, context: f.db.backgroundReadOnlyContext)?.decryptedMessage?.text
+        }
+        XCTAssertEqual(linkedAfterMatch, "relinked-plaintext")
+        _ = id
+    }
+
+    /// Reproduces `SOAK_R07_45` on Physical iPhone `225`: when `MessageDTO` already exists with
+    /// `encryptedData == nil` (non-deleted stripped stub) at the instant `receiveStoredRealtimeApplication`
+    /// runs for `#2`, it hits `stored_message_mismatch` with `rowWasMissing == false`. It MUST
+    /// still halt the sender ratchet (`markRealtimeScopeDeferred(..., gap: true)`) and trigger
+    /// `performE2eChannelSync` so `#3..#20` (>10 `out_of_order_tolerance`) do NOT permanently evict `#2`'s key.
+    func testStoredMessageMismatchWithNilCiphertextHaltsRatchetAndRecoversAll20Messages() throws {
+        let cid = "team:project:ios011-stored-mismatch-ratchet"
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let base = try XCTUnwrap(formatter.date(from: "2026-12-04T08:01:00.000Z"))
+
+        var events: [[String: Any]] = []
+        var ids: [String] = []
+        for index in 1...20 {
+            let msgId = String(format: "00000000-0000-4000-8000-%012d", 900 + index)
+            let at = formatter.string(from: base.addingTimeInterval(Double(index) * 0.1))
+            let event = try peer.message(msgId, at: at, text: "mismatch-\(index)", msgSeq: UInt64(index))
+            events.append(event)
+            ids.append(msgId)
+        }
+        f.api.events[cid] = events
+
+        // #1 decrypts normally and anchors msg_seq = 1.
+        try injectSocket(events[0], into: f)
+        awaitState(f) { self.hasPlaintext(f, id: ids[0], text: "mismatch-1") }
+
+        // Pre-seed #2 as a non-deleted row with `encryptedData == nil` (as if NSE wrote a stripped stub),
+        // then fire #2's realtime decrypt directly (mismatching `row.encryptedData == nil` vs real bytes).
+        var strippedMsg = try XCTUnwrap(events[1]["data"] as? [String: Any])
+        let realCiphertextBase64 = try XCTUnwrap(strippedMsg["mls_ciphertext"] as? String)
+        let realCiphertext = try XCTUnwrap(Data(base64Encoded: realCiphertextBase64))
+        strippedMsg.removeValue(forKey: "mls_ciphertext")
+        strippedMsg["text"] = ""
+        let strippedEvent: [String: Any] = [
+            "type": "message.new",
+            "cid": cid,
+            "message": strippedMsg,
+            "user": ["id": "fixture-peer", "project_id": "project"],
+            "created_at": events[1]["created_at"] ?? ""
+        ]
+        let strippedDecoded = try EventDecoder().decode(from: JSONSerialization.data(withJSONObject: strippedEvent))
+        let pStub = expectation(description: "stripped stub saved")
+        f.center.process(strippedDecoded) { pStub.fulfill() }
+        wait(for: [pStub], timeout: 5)
+
+        // Dispatch a MessageNewEvent for #2 that carries the real ciphertext while the DB row still has nil,
+        // followed immediately by #3...#20 over WS (> out_of_order_tolerance = 10).
+        let msg2Payload = try JSONDecoder.default.decode(
+            MessagePayload.self,
+            from: JSONSerialization.data(withJSONObject: try XCTUnwrap(events[1]["data"]))
+        )
+        let id = try ChannelId(cid: cid)
+        let author = ChatUser(
+            id: "fixture-peer", projectId: "project", name: "Peer", imageURL: nil, phone: nil, email: nil,
+            isOnline: false, isBanned: false, isFlaggedByCurrentUser: false, userRole: UserRole(rawValue: "user"),
+            createdAt: nil, updatedAt: nil, deactivatedAt: nil, lastActiveAt: nil, teams: [], language: nil
+        )
+        let chatMsg2 = ChatMessage(
+            id: ids[1], cid: id, text: "", encryptedData: realCiphertext, mlsEpoch: 1, mlsGroupGeneration: 0,
+            oldTexts: nil, type: .regular, command: nil, createdAt: msg2Payload.createdAt, locallyCreatedAt: nil,
+            updatedAt: msg2Payload.updatedAt, deletedAt: nil, arguments: nil, parentMessageId: nil, replyCount: 0,
+            quotedMessageId: nil, quotedMessage: { nil }, forwardChannelId: nil, isBounced: false, isSilent: false,
+            isShadowed: false, reactionScores: [:], reactionCounts: [:], author: { author }, mentionedUsers: { [] },
+            mentionedAll: false, threadParticipants: { [] }, threadParticipantsCount: { 0 }, attachments: { [] },
+            latestReplies: { [] }, localState: nil, isFlaggedByCurrentUser: false, latestReactions: { [] },
+            currentUserReactions: { [] }, currentUserReactionsCount: { 0 }, isSentByCurrentUser: false,
+            translations: nil, originalLanguage: nil, moderationDetails: nil, decryptedMessage: nil,
+            readBy: { [] }, readByCount: { 0 }, underlyingContext: nil, textUpdatedAt: nil
+        )
+        let channelModel = try XCTUnwrap(f.db.backgroundReadOnlyContext.performAndWait {
+            try? ChannelDTO.load(cid: id, context: f.db.backgroundReadOnlyContext)?.asModel()
+        })
+        f.repo.eventsController(
+            EventsController(notificationCenter: f.center),
+            didReceiveEvent: MessageNewEvent(
+                user: author,
+                message: chatMsg2,
+                topicCids: [],
+                channel: channelModel,
+                createdAt: msg2Payload.createdAt,
+                watcherCount: nil,
+                unreadCount: nil,
+                canonicalMessageSequence: 2
+            )
+        )
+        for idx in 2..<20 {
+            try injectSocket(events[idx], into: f)
+        }
+
+        awaitState(f) {
+            var allOk = true
+            f.db.backgroundReadOnlyContext.performAndWait {
+                f.db.backgroundReadOnlyContext.refreshAllObjects()
+                for idx in 0..<20 {
+                    guard let row = MessageDTO.load(id: ids[idx], context: f.db.backgroundReadOnlyContext),
+                          row.encryptedData != nil,
+                          row.decryptedMessage?.text == "mismatch-\(idx + 1)" else {
+                        allOk = false
+                        break
+                    }
+                }
+            }
+            return allOk
+        }
+
+        let repairs = repairIssues(in: f, scopeCid: cid)
+        XCTAssertTrue(repairs.isEmpty, "Expected 0 repair issues, got \(repairs)")
+    }
+
+    /// Reproduces the NotificationServiceExtension cross-process SQLite race:
+    /// A stripped APNs `message.new` push (`mls_ciphertext` omitted, `mls_epoch: 1`, `last_event_seq: 99`)
+    /// for an E2EE channel MUST NEVER write to `MessageDTO` (neither inserting a ciphertext-less stub
+    /// nor clobbering an existing row's `encryptedData` / `standardEventSequence`), while still returning
+    /// `PushNotificationContent(type: .message, ...)` so iOS renders the notification cleanly.
+    func testRemoteNotificationHandlerSkipsDatabaseWriteForStrippedE2eePush() throws {
+        let cid = "team:project:ios011-nse-no-write"
+        let config = ErmisClientConfig(
+            apiKeyString: "test-api-key",
+            endpointEnviroment: .init(baseURL: URL(string: "https://nse-fixture.invalid")!),
+            isErmis: false
+        )
+        let client = ErmisClient(config: config, token: nil, notificationTokenProvider: nil)
+        let db = client.databaseContainer
+        let channelPayload = try payload([row(cid)]).channels[0]
+        let existingMsgId = UUID().uuidString.lowercased()
+        let existingCiphertext = Data("existing-authoritative-ciphertext".utf8)
+        let existingMsgPayload = try JSONDecoder.default.decode(
+            MessagePayload.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "id": existingMsgId,
+                "cid": cid,
+                "type": "regular",
+                "text": "",
+                "mls_ciphertext": existingCiphertext.base64EncodedString(),
+                "mls_epoch": 1,
+                "user": ["id": "peer-user", "project_id": "project", "name": "Peer User"],
+                "created_at": "2026-12-04T08:01:00.000Z",
+                "updated_at": "2026-12-04T08:01:00.000Z"
+            ])
+        )
+        let channelId = try ChannelId(cid: cid)
+        try db.writeAndWait { session in
+            let ch = try session.saveChannel(payload: channelPayload, query: nil, cache: nil)
+            _ = try session.saveMessage(payload: existingMsgPayload, channelDTO: ch, syncOwnReactions: false, cache: nil)
+        }
+
+        // 1. Brand-new stripped E2EE push (not yet in DB) -> must NOT insert a stub row.
+        let newPushMsgId = UUID().uuidString.lowercased()
+        let newPushJson = try String(
+            data: JSONSerialization.data(withJSONObject: [
+                "type": "message.new",
+                "cid": cid,
+                "last_event_seq": 99,
+                "message": [
+                    "id": newPushMsgId,
+                    "cid": cid,
+                    "type": "regular",
+                    "text": "",
+                    "mls_epoch": 1,
+                    "last_event_seq": 99,
+                    "user": ["id": "peer-user", "project_id": "project", "name": "Peer User"],
+                    "created_at": "2026-12-04T08:02:00.000Z",
+                    "updated_at": "2026-12-04T08:02:00.000Z"
+                ],
+                "user": ["id": "peer-user", "project_id": "project", "name": "Peer User"],
+                "created_at": "2026-12-04T08:02:00.000Z"
+            ]),
+            encoding: .utf8
+        )!
+        let content1 = UNMutableNotificationContent()
+        content1.userInfo = ["data": newPushJson]
+        let handler1 = RemoteNotificationHandler(client: client, eventDecoder: EventDecoder(), content: content1)
+        let exp1 = expectation(description: "NSE handled brand-new stripped E2EE push")
+        var result1: PushNotificationContent?
+        _ = handler1.handleNotification { res in
+            result1 = res
+            exp1.fulfill()
+        }
+        wait(for: [exp1], timeout: 5)
+        XCTAssertEqual(result1?.type, .message)
+        XCTAssertEqual(result1?.message?.id, newPushMsgId)
+        XCTAssertEqual(result1?.message?.author.name, "Peer User")
+        XCTAssertEqual(result1?.channel?.cid, channelId)
+
+        var insertedStub: MessageDTO?
+        db.backgroundReadOnlyContext.performAndWait {
+            db.backgroundReadOnlyContext.refreshAllObjects()
+            insertedStub = MessageDTO.load(id: newPushMsgId, context: db.backgroundReadOnlyContext)
+        }
+        XCTAssertNil(insertedStub, "NSE must NOT insert a stripped E2EE stub row into MessageDTO")
+
+        // 2. Stripped E2EE push matching an existing row -> must preserve encryptedData & nil standardEventSequence.
+        let dupPushJson = try String(
+            data: JSONSerialization.data(withJSONObject: [
+                "type": "message.new",
+                "cid": cid,
+                "last_event_seq": 100,
+                "message": [
+                    "id": existingMsgId,
+                    "cid": cid,
+                    "type": "regular",
+                    "text": "",
+                    "mls_epoch": 1,
+                    "last_event_seq": 100,
+                    "user": ["id": "peer-user", "project_id": "project", "name": "Peer User"],
+                    "created_at": "2026-12-04T08:01:00.000Z",
+                    "updated_at": "2026-12-04T08:01:00.000Z"
+                ],
+                "user": ["id": "peer-user", "project_id": "project", "name": "Peer User"],
+                "created_at": "2026-12-04T08:01:00.000Z"
+            ]),
+            encoding: .utf8
+        )!
+        let content2 = UNMutableNotificationContent()
+        content2.userInfo = ["data": dupPushJson]
+        let handler2 = RemoteNotificationHandler(client: client, eventDecoder: EventDecoder(), content: content2)
+        let exp2 = expectation(description: "NSE handled duplicate stripped E2EE push")
+        _ = handler2.handleNotification { _ in exp2.fulfill() }
+        wait(for: [exp2], timeout: 5)
+
+        var preservedCiphertext: Data?
+        var preservedStdSeq: String?
+        db.backgroundReadOnlyContext.performAndWait {
+            db.backgroundReadOnlyContext.refreshAllObjects()
+            let existing = MessageDTO.load(id: existingMsgId, context: db.backgroundReadOnlyContext)
+            preservedCiphertext = existing?.encryptedData
+            preservedStdSeq = existing?.standardEventSequence
+        }
+        XCTAssertEqual(preservedCiphertext, existingCiphertext)
+        XCTAssertNil(preservedStdSeq)
+    }
+
+    private func repairIssues(in f: Fixture, scopeCid: String) -> [(category: String, details: String?)] {
+        var rows: [(category: String, details: String?)] = []
+        f.db.backgroundReadOnlyContext.performAndWait {
+            let request = NSFetchRequest<E2eeRepairIssueDTO>(entityName: E2eeRepairIssueDTO.entityName)
+            request.predicate = NSPredicate(
+                format: "accountId == %@ AND scopeCid == %@ AND resolvedAt == nil",
+                self.user,
+                scopeCid
+            )
+            rows = ((try? f.db.backgroundReadOnlyContext.fetch(request)) ?? []).map {
+                ($0.category, $0.details)
+            }
+        }
+        return rows
     }
 }
