@@ -7463,6 +7463,13 @@ class E2eRepository: EventsControllerDelegate {
             var result = error
             if let error, Self.isMembershipEpochStale(error) {
                 do { try self.markMembershipEpochStale(cid: cid) } catch { result = error }
+            } else if let error, record.action == "add", Self.isMembershipAlreadyExistsOrInvited(error) {
+                try? self.abortRejectedMembershipMutation(cid: cid, expectedCommit: record.commit)
+                result = ClientError.AddMembersAlreadyInvitedOrExisting(
+                    pendingUserIds: record.targets,
+                    activeMemberUserIds: [],
+                    underlyingError: error
+                )
             }
             if result == nil {
                 do {
@@ -7510,6 +7517,29 @@ class E2eRepository: EventsControllerDelegate {
         let api = (error as? ErmisApiError) ?? ((error as? ClientError)?.underlyingError as? ErmisApiError)
         guard let api, [400, 409].contains(api.httpStatusCode) else { return false }
         return api.message.hasPrefix("epoch_stale:")
+    }
+
+    private static func isMembershipAlreadyExistsOrInvited(_ error: Error) -> Bool {
+        let api = (error as? ErmisApiError) ?? ((error as? ClientError)?.underlyingError as? ErmisApiError)
+        guard let api else { return false }
+        if api.type == .alreadyIsMember { return true }
+        guard [400, 409].contains(api.httpStatusCode) else { return false }
+        return api.message.contains("member_already_exists_or_invited")
+    }
+
+    private func abortRejectedMembershipMutation(cid: ChannelId, expectedCommit: Data) throws {
+        try performMlsMutation(cidString: cid.rawValue) {
+            let store = try self.mlsClient.membershipMutationStore()
+            guard let current = try store.load(cid: cid.rawValue),
+                  !current.acknowledged,
+                  current.commit == expectedCommit else { return }
+            if let group = try? self.mlsClient.loadGroup(with: cid.rawValue), group.hasPendingCommit() {
+                try self.mlsClient.clearPendingCommit(in: cid)
+            }
+            try store.remove(cid: cid.rawValue)
+            try? store.finishIntent(cid: cid.rawValue)
+            self.traceMembershipMutation(current, stage: "aborted_already_exists_or_invited")
+        }
     }
 
     func markMembershipEpochStale(cid: ChannelId) throws {
@@ -8868,6 +8898,26 @@ class E2eRepository: EventsControllerDelegate {
             guard original.phase == .sealed else { throw MlsSendIntentError.terminal }
             var next = original; next.phase = .dispatched; next.revision += 1
             return try self.mlsClient.outgoingIntentStore(original).save(next, replacing: original) {
+                try assertCurrent()
+            }
+        }
+    }
+
+    /// Reverts a first-attempt `.dispatched` intent back to `.sealed` ONLY when the transport
+    /// failed locally before leaving the device (`isInternetOfflineError`). Never called for
+    /// timeouts, dropped connections, 5xx responses, or reconcile attempts.
+    func revertOfflineUndispatchedIntent(_ dispatched: MlsSendIntent) throws {
+        try performMlsMutation(cidString: dispatched.cid) {
+            guard try self.mlsClient.sendIntentOwner() == dispatched.owner else { throw MlsSendIntentError.conflict }
+            let assertCurrent = try self.captureSendOwnerFence()
+            let store = try self.mlsClient.outgoingIntentStore(dispatched)
+            guard let current = try store.load(uuid: dispatched.uuid, owner: dispatched.owner),
+                  current == dispatched,
+                  current.phase == .dispatched else { return }
+            var reverted = current
+            reverted.phase = .sealed
+            reverted.revision += 1
+            _ = try store.save(reverted, replacing: current, allowOfflineRevert: true) {
                 try assertCurrent()
             }
         }

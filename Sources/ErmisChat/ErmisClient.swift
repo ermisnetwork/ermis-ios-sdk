@@ -455,6 +455,10 @@ public class ErmisClient {
             apiClient
         )
 
+        self.messageRepository.isNetworkAvailable = { [weak self] in
+            self?.internetConnection?.status != .unavailable
+        }
+
         authRepository.delegate = self
         apiClientEncoder.connectionProviderDelegate = self
         webSocketEncoder.connectionProviderDelegate = self
@@ -1067,7 +1071,8 @@ public class ErmisClient {
                 messageRepository: messageRepository,
                 eventsNotificationCenter: eventNotificationCenter,
                 database: databaseContainer,
-                apiClient: apiClient
+                apiClient: apiClient,
+                internetConnection: internetConnection
             ),
             NewUserQueryUpdater(database: databaseContainer, apiClient: apiClient),
             MessageEditor(messageRepository: messageRepository, e2eRepository: e2eRepository, database: databaseContainer, apiClient: apiClient),
@@ -1593,6 +1598,32 @@ extension ClientError {
                 When using expiring tokens you need to provide a way to refresh it by passing `tokenProvider` when \
                 calling `ErmisClient.connectUser()`.
             """
+        }
+    }
+
+    public final class AddMembersAlreadyInvitedOrExisting: ClientError {
+        public let pendingUserIds: [UserId]
+        public let activeMemberUserIds: [UserId]
+
+        public init(
+            pendingUserIds: [UserId],
+            activeMemberUserIds: [UserId],
+            underlyingError: Error? = nil
+        ) {
+            self.pendingUserIds = pendingUserIds
+            self.activeMemberUserIds = activeMemberUserIds
+            if let underlyingError {
+                super.init(with: underlyingError)
+            } else {
+                super.init("Selected users are already invited or members of this group.")
+            }
+        }
+
+        override public var localizedDescription: String {
+            if !pendingUserIds.isEmpty {
+                return "Selected users have already been invited to this group."
+            }
+            return "Selected users are already members of this group."
         }
     }
 }

@@ -40,18 +40,38 @@ class MessageSender: Worker {
 
     let messageRepository: MessageRepository
     let eventsNotificationCenter: EventNotificationCenter
+    private let internetConnection: InternetConnection?
+    private var connectionStatusObserver: EventObserver?
 
     init(
         messageRepository: MessageRepository,
         eventsNotificationCenter: EventNotificationCenter,
         database: DatabaseContainer,
-        apiClient: APIClient
+        apiClient: APIClient,
+        internetConnection: InternetConnection? = nil
     ) {
         self.messageRepository = messageRepository
         self.eventsNotificationCenter = eventsNotificationCenter
+        self.internetConnection = internetConnection
         super.init(database: database, apiClient: apiClient)
         // We need to initialize the observer synchronously
         _ = observer
+
+        connectionStatusObserver = EventObserver(
+            notificationCenter: eventsNotificationCenter,
+            transform: { $0 as? ConnectionStatusUpdated },
+            callback: { [weak self] event in
+                guard event.connectionStatus == .connected else { return }
+                self?.rescueOfflineSendingMessages()
+            }
+        )
+
+        internetConnection?.notificationCenter.addObserver(
+            self,
+            selector: #selector(internetConnectionAvailabilityDidChange(_:)),
+            name: .internetConnectionAvailabilityDidChange,
+            object: internetConnection
+        )
 
         // The rest can be done on a background queue
         sendingDispatchQueue.async { [weak self] in
@@ -69,6 +89,31 @@ class MessageSender: Worker {
                 }
             } catch {
                 log.error("Failed to start MessageSender worker. \(error)")
+            }
+        }
+    }
+
+    deinit {
+        internetConnection?.notificationCenter.removeObserver(
+            self,
+            name: .internetConnectionAvailabilityDidChange,
+            object: internetConnection
+        )
+    }
+
+    @objc private func internetConnectionAvailabilityDidChange(_ notification: Notification) {
+        guard notification.internetConnectionStatus?.isAvailable == true else { return }
+        rescueOfflineSendingMessages()
+    }
+
+    func rescueOfflineSendingMessages() {
+        sendingDispatchQueue.async { [weak self] in
+            guard let self else { return }
+            self.database.write { session in
+                let inFlightIds: Set<MessageId> = Set(
+                    self.sendingQueueByCid.values.flatMap { $0.inFlightMessageIds }
+                )
+                session.rescueMessagesStuckInSending(excludingMessageIds: inFlightIds)
             }
         }
     }
@@ -135,6 +180,10 @@ private class MessageSendingQueue {
     /// We use Set because the message Id is the main identifier. Thanks to this, it's possible to schedule message for sending
     /// multiple times without having to worry about that.
     @Atomic private(set) var requests: Set<SendRequest> = []
+
+    var inFlightMessageIds: Set<MessageId> {
+        Set(requests.map(\.messageId))
+    }
 
     /// Schedules sending of the message. All already scheduled messages with `createdLocallyAt` older than these ones will
     /// be sent first.

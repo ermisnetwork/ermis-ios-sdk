@@ -18,9 +18,11 @@ class MessageRepository {
     let database: DatabaseContainer
     let apiClient: APIClient
     let e2eRepository: E2eRepository
+    var isNetworkAvailable: () -> Bool = { true }
     private let reconcileLock = NSLock()
     private var reconciliationWakeInFlight = false
     private var reconciliationWakePending = false
+    private var activeSendMessageIds: Set<MessageId> = []
     // Send continuations may synchronously enter MLS, whose inbox reads also
     // need Core Data's writer. Run them outside the writer's completion callback.
     private let sendPersistenceCompletionQueue = DispatchQueue(
@@ -242,9 +244,19 @@ class MessageRepository {
                 )
 
                 var endpoint: Endpoint<MessagePayload.Boxed>
+                var wasReconcile = false
                 do {
                     if let prepared = outgoingIntent {
                         let reconcile = prepared.requiresReconcile
+                        wasReconcile = reconcile
+                        if !reconcile && !self.isNetworkAvailable() {
+                            // Keep offline sealed intent in `.sealed` (requiresReconcile == false)
+                            // and message in `.sending` so reconnect submits via POST /message
+                            // instead of trapping it on the read-only /message/reconcile endpoint.
+                            e2eeTrace?.info(stage: "offline_kept_in_sending_state")
+                            completion(.failure(.failedToSendMessage(URLError(.notConnectedToInternet))))
+                            return
+                        }
                         let dispatched = try self.e2eRepository.markOutgoingDispatch(prepared)
                         outgoingIntent = dispatched
                         guard let envelope = dispatched.wireEnvelope else { throw MlsSendIntentError.invalid }
@@ -262,6 +274,11 @@ class MessageRepository {
                             try self.e2eRepository.assertOutgoingOwner(dispatched)
                         }
                     } else {
+                        if !self.isNetworkAvailable() {
+                            log.info("[MESSAGE_SEND] state=offline_kept_in_sending_state", subsystems: .offlineSupport)
+                            completion(.failure(.failedToSendMessage(URLError(.notConnectedToInternet))))
+                            return
+                        }
                         endpoint = .sendMessage(cid: cid, messagePayload: requestBody)
                     }
                 } catch {
@@ -277,7 +294,13 @@ class MessageRepository {
                     ciphertextBytes: requestBody.encryptedData?.count,
                     reusedIntent: requestBody.hasDurableE2eeNetworkIntent
                 )
+                self.reconcileLock.lock()
+                self.activeSendMessageIds.insert(messageId.lowercased())
+                self.reconcileLock.unlock()
                 self.apiClient.request(endpoint: endpoint) {
+                    self.reconcileLock.lock()
+                    self.activeSendMessageIds.remove(messageId.lowercased())
+                    self.reconcileLock.unlock()
                     switch $0 {
                     case let .success(payload):
                         if let intent = outgoingIntent {
@@ -351,6 +374,10 @@ class MessageRepository {
                                 }
                             }
                         } else {
+                            if let dispatched = outgoingIntent, !wasReconcile, error.isInternetOfflineError {
+                                try? self.e2eRepository.revertOfflineUndispatchedIntent(dispatched)
+                                outgoingIntent = nil
+                            }
                             self.handleSendingMessageError(
                                 error,
                                 messageId: messageId,
@@ -412,6 +439,14 @@ class MessageRepository {
     private func reconcileNext(_ records: ArraySlice<MlsSendIntent>) {
         guard let record = records.first else { finishReconciliationWake(); return }
         let rest = records.dropFirst()
+        reconcileLock.lock()
+        let isActiveSend = activeSendMessageIds.contains(record.uuid.lowercased())
+            || record.editMessageId.map { activeSendMessageIds.contains($0.lowercased()) } == true
+        reconcileLock.unlock()
+        if isActiveSend {
+            reconcileNext(rest)
+            return
+        }
         do {
             guard record.requiresReconcile, let wire = record.wireEnvelope,
                   let root = try JSONSerialization.jsonObject(with: record.originalEnvelope) as? [String: Any],
@@ -551,9 +586,9 @@ class MessageRepository {
         if trace == nil {
             log.error("[MESSAGE_SEND] state=request_failed \(PrivacySafeLogMetadata.errorFields(error))")
         }
-        // In case no internet connection, we will mark it as sending.
-        // Other type of error, we will mark message as failed.
-        if (error as NSError).code == -1009 {
+        // In case no internet connection, we will keep it in sending state for reconnect retry.
+        // Other types of error will mark the message as failed.
+        if error.isInternetOfflineError {
             trace?.info(stage: "offline_kept_in_sending_state")
             completion(.failure(.failedToSendMessage(error)))
             return
