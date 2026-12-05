@@ -497,18 +497,31 @@ open class ChannelViewController: _ViewController,
     }
 
     public func setOngoingCallViewHidden(_ isHidden: Bool) {
-        guard shouldShowOngoingCallView,
-              let cid = ongoingCallView.userInfo?["cid"] as? ChannelId,
-              cid == channelController.channel?.cid else {
+        guard shouldShowOngoingCallView else {
             return
         }
 
+        if !isHidden {
+            let infoCidRaw = (ongoingCallView.userInfo?["cid"] as? ChannelId)?.rawValue
+                ?? (ongoingCallView.userInfo?["cid"] as? String)
+            let currentCidRaw = channelController.channel?.cid.rawValue ?? channelController.cid?.rawValue
+            guard let infoCidRaw, let currentCidRaw, infoCidRaw == currentCidRaw else {
+                return
+            }
+        }
+
         if ongoingCallView.superview == nil {
+            if isHidden {
+                return
+            }
             self.view.addSubview(ongoingCallView)
             ongoingCallView.pin(anchors: [.top, .leading, .trailing], to: view.safeAreaLayoutGuide)
         }
 
         ongoingCallView.isHidden = isHidden
+        if !isHidden {
+            view.bringSubviewToFront(ongoingCallView)
+        }
         messageListTopConstraint?.constant = isHidden ? 0 : 32
     }
 

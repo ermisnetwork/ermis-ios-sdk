@@ -1004,6 +1004,7 @@ struct E2eSyncApplicationData: Decodable {
     let mlsCiphertext: [UInt8]?
     let mlsEpoch: Int64?
     let groupGeneration: Int
+    let canonicalMessageSequence: UInt64?
     let contentType: String
     let createdAt: Date
     let forwardCid: String?
@@ -1020,6 +1021,7 @@ struct E2eSyncApplicationData: Decodable {
         case mlsCiphertext = "mls_ciphertext"
         case mlsEpoch = "mls_epoch"
         case groupGeneration = "group_generation"
+        case canonicalMessageSequence = "msg_seq"
         case contentType = "content_type"
         case createdAt = "created_at"
         case forwardCid = "forward_cid"
@@ -1038,6 +1040,7 @@ struct E2eSyncApplicationData: Decodable {
         mlsCiphertext = try container.decodeE2eeBytesIfPresent(forKey: .mlsCiphertext)
         mlsEpoch = try container.decodeIfPresent(Int64.self, forKey: .mlsEpoch)
         groupGeneration = try container.decodeIfPresent(Int.self, forKey: .groupGeneration) ?? 0
+        canonicalMessageSequence = try container.decodeIfPresent(UInt64.self, forKey: .canonicalMessageSequence)
         contentType = try container.decode(String.self, forKey: .contentType)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         forwardCid = try container.decodeIfPresent(String.self, forKey: .forwardCid)

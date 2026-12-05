@@ -164,22 +164,52 @@ public class RemoteNotificationHandler {
             return
         }
 
-        // If the main app is active and connected via WebSocket, it will receive and process this event
-        // through the WebSocket pipeline. No need to process event again, only get and show notification content.
-        if extensionLifecycle.isAppReceivingWebSocketEvents {
-            getContent(from: event, completion: completion)
+        let persistToDatabase = !shouldSkipDatabasePersistence(for: event)
+
+        // If the main app is active and connected via WebSocket, it will receive and process this
+        // event through the WebSocket pipeline. Similarly, E2EE push payloads have `mls_ciphertext`
+        // stripped by the server and must never be written from the NSE process into the shared
+        // Core Data store (which can clobber ciphertext or detach `decryptedMessage`).
+        if !persistToDatabase {
+            getContent(from: event, persistToDatabase: false, completion: completion)
             return
         }
 
         client.eventNotificationCenter.process(event) {
-            getContent(from: event, completion: completion)
+            getContent(from: event, persistToDatabase: true, completion: completion)
         }
 
-        func getContent(from event: Event, completion: @escaping (PushNotificationContent) -> Void) {
+        func getContent(
+            from event: Event,
+            persistToDatabase: Bool,
+            completion: @escaping (PushNotificationContent) -> Void
+        ) {
             switch event {
             case let event as MessageNewEventDTO:
+                let isE2ee = isE2eeMessageEvent(payload: event.message, cid: event.cid)
                 // Get user's name first
-                getUserInfo(userId: event.user.userId, projectId: event.cid.projectId) { user in
+                getUserInfo(
+                    userId: event.user.userId,
+                    projectId: event.cid.projectId,
+                    persistToDatabase: persistToDatabase
+                ) { user in
+                    if !persistToDatabase {
+                        let channel = self.getChannel(with: event.cid)
+                        let message = self.makeTransientMessage(
+                            from: event.message,
+                            cid: event.cid,
+                            resolvedAuthor: user,
+                            isE2ee: isE2ee
+                        )
+                        completion(PushNotificationContent(type: .message,
+                                                           cid: event.cid,
+                                                           message: message,
+                                                           channel: channel,
+                                                           user: user,
+                                                           event: event,
+                                                           content: self.content))
+                        return
+                    }
                     self.database.write { session in
                         let message = try? session.saveMessage(payload: event.message,
                                                              for: event.cid,
@@ -219,7 +249,11 @@ public class RemoteNotificationHandler {
                                  event: event,
                                  content: self.content))
             case let event as ReactionNewEventDTO:
-                getUserInfo(userId: event.user.userId, projectId: event.cid.projectId) { user in
+                getUserInfo(
+                    userId: event.user.userId,
+                    projectId: event.cid.projectId,
+                    persistToDatabase: persistToDatabase
+                ) { user in
                     guard let user else {
                         completion(PushNotificationContent(type: .unknown,
                                                            cid: event.cid,
@@ -264,7 +298,11 @@ public class RemoteNotificationHandler {
                                  event: event,
                                  content: content))
             case let event as NotificationInviteAcceptedEventDTO:
-                getUserInfo(userId: event.member.userId, projectId: event.cid.projectId) { [weak self] user in
+                getUserInfo(
+                    userId: event.member.userId,
+                    projectId: event.cid.projectId,
+                    persistToDatabase: persistToDatabase
+                ) { [weak self] user in
                     guard let self else {
                         return
                     }
@@ -284,8 +322,30 @@ public class RemoteNotificationHandler {
                                      content: content))
                 }
             case let event as MessageUpdatedEventDTO:
+                let isE2ee = isE2eeMessageEvent(payload: event.message, cid: event.cid)
                 // Get user'name first
-                getUserInfo(userId: event.user.userId, projectId: event.cid.projectId) { user in
+                getUserInfo(
+                    userId: event.user.userId,
+                    projectId: event.cid.projectId,
+                    persistToDatabase: persistToDatabase
+                ) { user in
+                    if !persistToDatabase {
+                        let channel = self.getChannel(with: event.cid)
+                        let message = self.makeTransientMessage(
+                            from: event.message,
+                            cid: event.cid,
+                            resolvedAuthor: user,
+                            isE2ee: isE2ee
+                        )
+                        completion(.init(type: .message,
+                                         cid: event.cid,
+                                         message: message,
+                                         channel: channel,
+                                         user: user,
+                                         event: event,
+                                         content: self.content))
+                        return
+                    }
                     self.database.write { session in
 
                         guard let message = try? session.saveMessage(payload: event.message,
@@ -299,6 +359,7 @@ public class RemoteNotificationHandler {
                         let channel = try? session.channel(cid: event.cid)?.asModel()
                         completion(.init(type: .message,
                                          cid: event.cid,
+                                         message: message,
                                          channel: channel,
                                          user: user,
                                          event: event,
@@ -320,28 +381,163 @@ public class RemoteNotificationHandler {
         }
     }
 
-    private func getChannel(with cid: ChannelId) -> Channel? {
-        let channel = try? ChannelDTO.load(cid: cid, context: database.backgroundReadOnlyContext)?.asModel()
-        return channel
+    private func shouldSkipDatabasePersistence(for event: Event) -> Bool {
+        if extensionLifecycle.isAppReceivingWebSocketEvents {
+            return true
+        }
+        switch event {
+        case let event as MessageNewEventDTO:
+            return isE2eeMessageEvent(payload: event.message, cid: event.cid)
+        case let event as MessageUpdatedEventDTO:
+            return isE2eeMessageEvent(payload: event.message, cid: event.cid)
+        default:
+            return false
+        }
     }
 
-    private func getUserInfo(userId: String, projectId: String, completion: @escaping (ChatUser?) -> Void) {
-        if let user = database.backgroundReadOnlyContext.user(id: userId, projectId: projectId) {
-            if !user.name.isEmptyOrNil {
-                completion(try? user.asModel())
-                return
+    private func isE2eeMessageEvent(payload: MessagePayload, cid: ChannelId) -> Bool {
+        if payload.mlsEpoch != nil || payload.encryptedData != nil || payload.groupGeneration > 0 || !payload.e2eeAttachmentIds.isEmpty {
+            return true
+        }
+        return database.backgroundReadOnlyContext.performAndWait {
+            ChannelDTO.load(cid: cid, context: self.database.backgroundReadOnlyContext)?.isE2eeEnabled ?? false
+        }
+    }
+
+    private func makeTransientUser(from payload: UserPayload, projectId: String) -> ChatUser {
+        ChatUser(
+            id: payload.id,
+            projectId: payload.projectId.isEmpty ? projectId : payload.projectId,
+            name: payload.name,
+            imageURL: payload.imageURL,
+            phone: payload.phone,
+            email: payload.email,
+            isOnline: payload.isOnline ?? false,
+            isBanned: payload.isBanned ?? false,
+            isFlaggedByCurrentUser: false,
+            userRole: payload.role ?? UserRole(rawValue: "user"),
+            createdAt: payload.createdAt,
+            updatedAt: payload.updatedAt,
+            deactivatedAt: payload.deactivatedAt,
+            lastActiveAt: payload.lastActiveAt,
+            teams: Set(payload.teams),
+            language: payload.language.map { TranslationLanguage(languageCode: $0) }
+        )
+    }
+
+    private func makeTransientMessage(
+        from payload: MessagePayload,
+        cid: ChannelId,
+        resolvedAuthor: ChatUser?,
+        isE2ee: Bool
+    ) -> ChatMessage {
+        let author = resolvedAuthor ?? makeTransientUser(from: payload.user, projectId: cid.projectId)
+        let mentionedUsers: Set<ChatUser> = isE2ee ? [] : database.backgroundReadOnlyContext.performAndWait {
+            let users = payload.mentionedUsers.compactMap { userId -> ChatUser? in
+                try? self.database.backgroundReadOnlyContext.user(id: userId, projectId: cid.projectId)?.asModel()
             }
+            return Set(users)
+        }
+        let attachments: [AnyMessageAttachment] = isE2ee ? [] : payload.attachments.enumerated().compactMap { index, attachment in
+            guard let data = try? JSONEncoder.default.encode(attachment.payload) else { return nil }
+            return AnyMessageAttachment(
+                id: AttachmentId(cid: cid, messageId: payload.id, index: index),
+                type: attachment.type,
+                payload: data,
+                thumbnailData: nil,
+                uploadingState: nil
+            )
+        }
+        var message = ChatMessage(
+            id: payload.id,
+            cid: payload.cid ?? cid,
+            text: isE2ee ? "" : payload.text,
+            encryptedData: payload.encryptedData.map { Data($0) },
+            mlsEpoch: payload.mlsEpoch,
+            mlsGroupGeneration: payload.groupGeneration,
+            oldTexts: nil,
+            type: payload.type,
+            command: payload.command,
+            createdAt: payload.createdAt,
+            locallyCreatedAt: nil,
+            updatedAt: payload.updatedAt,
+            deletedAt: payload.deletedAt,
+            arguments: payload.args,
+            parentMessageId: payload.parentId,
+            replyCount: payload.replyCount,
+            quotedMessageId: payload.quotedMessageId,
+            quotedMessage: { nil },
+            forwardChannelId: payload.forwardChannelId,
+            isBounced: false,
+            isSilent: payload.isSilent,
+            isShadowed: payload.isShadowed,
+            reactionScores: payload.reactionScores,
+            reactionCounts: payload.reactionCounts,
+            author: { author },
+            mentionedUsers: { mentionedUsers },
+            mentionedAll: isE2ee ? false : payload.mentionedAll,
+            threadParticipants: { [] },
+            threadParticipantsCount: { 0 },
+            attachments: { attachments },
+            latestReplies: { [] },
+            localState: nil,
+            isFlaggedByCurrentUser: false,
+            latestReactions: { [] },
+            currentUserReactions: { [] },
+            currentUserReactionsCount: { 0 },
+            isSentByCurrentUser: false,
+            translations: nil,
+            originalLanguage: nil,
+            moderationDetails: nil,
+            decryptedMessage: nil,
+            readBy: { [] },
+            readByCount: { 0 },
+            underlyingContext: nil,
+            textUpdatedAt: payload.messageTextUpdatedAt
+        )
+        if !isE2ee {
+            message.stickerUrl = payload.stickerUrl
+        }
+        return message
+    }
+
+    private func getChannel(with cid: ChannelId) -> Channel? {
+        database.backgroundReadOnlyContext.performAndWait {
+            try? ChannelDTO.load(cid: cid, context: self.database.backgroundReadOnlyContext)?.asModel()
+        }
+    }
+
+    private func getUserInfo(
+        userId: String,
+        projectId: String,
+        persistToDatabase: Bool = true,
+        completion: @escaping (ChatUser?) -> Void
+    ) {
+        let cachedUser: ChatUser? = database.backgroundReadOnlyContext.performAndWait {
+            guard let user = self.database.backgroundReadOnlyContext.user(id: userId, projectId: projectId),
+                  !user.name.isEmptyOrNil else {
+                return nil
+            }
+            return try? user.asModel()
+        }
+        if let cachedUser {
+            completion(cachedUser)
+            return
         }
         // Get user name if don't have in db
         client.apiClient.request(endpoint: .getUserInfo(id: userId, projectId: projectId)) { result in
             switch result {
             case .success(let user):
+                if !persistToDatabase {
+                    completion(self.makeTransientUser(from: user, projectId: projectId))
+                    return
+                }
                 self.database.write { session in
                     let userDto = try? session.saveUser(payload: user, projectId: projectId)
                     let user = try? userDto?.asModel()
                     completion(user)
                 }
-            case .failure(let failure):
+            case .failure:
                 completion(nil)
             }
         }

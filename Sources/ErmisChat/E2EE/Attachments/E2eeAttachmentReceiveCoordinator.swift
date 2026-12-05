@@ -263,6 +263,14 @@ final class E2eeAttachmentReceiveCoordinator {
                 attachmentId: AttachmentId(cid: cid, messageId: messageId, index: index)
             )
             if let cached = previewCache.value(for: preview.assetId) {
+                previewCache.registerAlias(
+                    attachmentId: manifest.attachmentId,
+                    previewAssetId: preview.assetId
+                )
+                previewCache.notifyPreviewAvailable(
+                    assetId: preview.assetId,
+                    attachmentId: manifest.attachmentId
+                )
                 persistRenderableAttachments(
                     [target],
                     previewGeneration: cached.generation,
@@ -365,7 +373,11 @@ final class E2eeAttachmentReceiveCoordinator {
                         cid: cid
                     )
                     try Task.checkCancellation()
-                    let previewGeneration = try self.previewCache.insert(data, for: preview.assetId)
+                    let previewGeneration = try self.previewCache.insert(
+                        data,
+                        for: preview.assetId,
+                        attachmentId: manifest.attachmentId
+                    )
                     let finished = self.flightRegistry.finishFlight(
                         assetId: preview.assetId,
                         flightId: flightId

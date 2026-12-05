@@ -34,6 +34,14 @@ extension MessageGalleryView {
             didSet { oldValue?.cancel() }
         }
 
+        private var e2eePreviewObserver: NSObjectProtocol? {
+            didSet {
+                if let oldValue {
+                    NotificationCenter.default.removeObserver(oldValue)
+                }
+            }
+        }
+
         // MARK: - Subviews
 
         public private(set) lazy var imageView: UIImageView = {
@@ -88,28 +96,40 @@ extension MessageGalleryView {
 
         override open func contentDidChanged() {
             super.contentDidChanged()
+            e2eePreviewObserver = nil
             let attachment = content
 
-            if let thumbData = attachment?.thumbnailData, let thumbImage = UIImage(data: thumbData) {
+            guard let attachment else {
+                imageView.currentImageLoadingTask?.cancel()
+                imageTask = nil
+                imageView.image = nil
+                loadingIndicator.isVisible = false
+                uploadingOverlay.content = nil
+                uploadingOverlay.isVisible = false
+                return
+            }
+
+            if let thumbData = attachment.thumbnailData, let thumbImage = UIImage(data: thumbData) {
                 imageView.currentImageLoadingTask?.cancel()
                 imageView.image = thumbImage
                 loadingIndicator.isVisible = false
-            } else {
-                guard attachment?.payload.imageURL.scheme != "ermis-e2ee-attachment" else {
-                    // This opaque URL identifies the encrypted original; it is not a network URL
-                    // and must never reach the standard image loader. The E2EE receive coordinator
-                    // will update this attachment after its authenticated preview is rehydrated.
-                    imageView.currentImageLoadingTask?.cancel()
+            } else if attachment.payload.imageURL.scheme?.lowercased() == "ermis-e2ee-attachment" {
+                let opaqueURL = attachment.payload.imageURL
+                imageView.currentImageLoadingTask?.cancel()
+                if let cachedData = E2eeAttachmentPreviewCache.shared.data(forOpaqueURL: opaqueURL),
+                   let cachedImage = UIImage(data: cachedData) {
+                    imageView.image = cachedImage
+                    loadingIndicator.isVisible = false
+                } else {
                     imageView.image = nil
                     loadingIndicator.isVisible = true
-                    uploadingOverlay.content = content?.uploadingState
-                    uploadingOverlay.isVisible = attachment?.uploadingState != nil
-                    return
+                    observeE2eePreviewHydration(for: opaqueURL)
                 }
+            } else {
                 loadingIndicator.isVisible = true
                 imageTask = sharedComponents.imageLoader.loadImage(
                     into: imageView,
-                    from: attachment?.payload,
+                    from: attachment.payload,
                     maxResolutionInPixels: components.imageAttachmentMaxPixels
                 ) { [weak self] _ in
                     self?.loadingIndicator.isVisible = false
@@ -118,7 +138,35 @@ extension MessageGalleryView {
             }
 
             uploadingOverlay.content = content?.uploadingState
-            uploadingOverlay.isVisible = attachment?.uploadingState != nil
+            uploadingOverlay.isVisible = attachment.uploadingState != nil
+        }
+
+        private func observeE2eePreviewHydration(for opaqueURL: URL) {
+            let expectedAttachmentId = E2eeAttachmentPreviewCache.opaqueAttachmentId(from: opaqueURL)
+            e2eePreviewObserver = NotificationCenter.default.addObserver(
+                forName: E2eeAttachmentPreviewCache.didInsertPreviewNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                let apply = { [weak self] in
+                    guard let self, self.content?.payload.imageURL == opaqueURL else { return }
+                    if let expectedAttachmentId,
+                       let notifiedAttachmentId = notification.userInfo?[E2eeAttachmentPreviewCache.attachmentIdUserInfoKey] as? String,
+                       notifiedAttachmentId != expectedAttachmentId {
+                        return
+                    }
+                    guard let cachedData = E2eeAttachmentPreviewCache.shared.data(forOpaqueURL: opaqueURL),
+                          let cachedImage = UIImage(data: cachedData) else { return }
+                    self.imageView.image = cachedImage
+                    self.loadingIndicator.isVisible = false
+                    self.e2eePreviewObserver = nil
+                }
+                if Thread.isMainThread {
+                    apply()
+                } else {
+                    DispatchQueue.main.async(execute: apply)
+                }
+            }
         }
 
         // MARK: - Actions
@@ -131,6 +179,7 @@ extension MessageGalleryView {
         // MARK: - Init & Deinit
 
         deinit {
+            e2eePreviewObserver = nil
             imageTask?.cancel()
             imageView.image = nil
         }

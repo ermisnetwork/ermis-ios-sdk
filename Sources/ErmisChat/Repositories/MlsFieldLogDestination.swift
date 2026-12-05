@@ -145,7 +145,7 @@ enum MlsFieldMarkerProjector {
 
 final class MlsFieldLogWriter {
     enum Failure: Error { case invalidDirectory, invalidMarker, invalidFile, invalidLimit }
-    static let maximumFileBytes = 256 * 1024
+    static let maximumFileBytes = 1024 * 1024
     private let directoryURL: URL
     private let maximumBytes: Int
     // LogConfig invalidation can briefly retain old and new destination instances.

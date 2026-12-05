@@ -1427,6 +1427,28 @@ public class ErmisClient {
         return try await self.callRepository.sendSignal(body: body)
     }
 
+    /// Queries Bellboy directly over HTTP (without requiring a WebSocket `connection_id` or
+    /// touching Core Data observers) to check the authoritative current state of a call's
+    /// signal message (`audioCallStart`/`videoCallStart` vs terminal ended/missed/rejected).
+    public func fetchSignalMessage(cid: ChannelId, callId: MessageId) async throws -> SignalMessage? {
+        let query = ChannelQuery(cid: cid, pageSize: 10)
+        return try await withCheckedThrowingContinuation { continuation in
+            apiClient.request(endpoint: .queryChannelWithoutConnectionId(query: query)) { result in
+                switch result {
+                case .success(let payload):
+                    if let message = payload.messages.first(where: { $0.id == callId }),
+                       message.type == .signal {
+                        continuation.resume(returning: SignalMessage(signalMessage: message.text))
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     public func handelPushKitPayload(_ payload: [AnyHashable: Any]) throws -> CallSignalEvent {
         guard let dataPayload = payload["data"] as? String,
               let data = try? dataPayload.data(using: .utf8),

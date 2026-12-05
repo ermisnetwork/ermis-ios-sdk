@@ -64,7 +64,11 @@ struct DefaultTimer: Timer {
         onFire: @escaping () -> Void
     ) -> TimerControl {
         let worker = DispatchWorkItem(block: onFire)
-        queue.asyncAfter(deadline: .now() + timeInterval, execute: worker)
+        if timeInterval <= 0 {
+            queue.async(execute: worker)
+        } else {
+            queue.asyncAfter(deadline: .now() + timeInterval, execute: worker)
+        }
         return worker
     }
 

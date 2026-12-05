@@ -1429,6 +1429,40 @@ final class E2eeDurableInboxStore {
         }
     }
 
+    /// Reopens protocol commits strictly newer than an installed Welcome that were
+    /// previously marked applied without mutating MLS state (`mlsStatePersisted == false`,
+    /// e.g. an out-of-order realtime commit skipped as `group_missing` before Welcome sync).
+    func reopenSkippedCommitsAfterWelcome(
+        accountId: String,
+        scopeCid: String,
+        welcomeCreatedAt: Date,
+        welcomeEventId: String
+    ) throws {
+        try database.writeAndWait { context in
+            guard let context = context as? NSManagedObjectContext else {
+                throw ClientError.Unexpected("Core Data writer context is unavailable.")
+            }
+            let request = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                NSPredicate(format: "accountId == %@ AND scopeCid == %@", accountId, scopeCid),
+                NSPredicate(format: "appliedAt != nil"),
+                NSPredicate(format: "mlsStatePersisted == NO"),
+                NSPredicate(format: "createdAt >= %@", welcomeCreatedAt as NSDate)
+            ])
+            for row in try context.fetch(request) {
+                let envelope = try JSONDecoder.default.decode(E2eSyncEventEnvelope.self, from: row.rawEnvelope)
+                let isStrictlyAfter = envelope.createdAt > welcomeCreatedAt
+                    || (envelope.createdAt == welcomeCreatedAt && envelope.eventId > welcomeEventId)
+                guard isStrictlyAfter else { continue }
+                if case .protocol(let data) = envelope.event,
+                   data.type == .commit || data.type == .externalCommit {
+                    row.appliedAt = nil
+                    row.failureCategory = nil
+                }
+            }
+        }
+    }
+
     /// Advances the apply cursor only after complete durable event proof.
     func markApplied(
         accountId: String,

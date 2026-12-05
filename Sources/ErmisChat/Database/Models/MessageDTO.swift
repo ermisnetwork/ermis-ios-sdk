@@ -3,6 +3,7 @@
 //
 
 import CoreData
+import CryptoKit
 import Foundation
 
 /// A reaction is represented by a String with the following format: "userId/messageId/reactionType"
@@ -783,6 +784,12 @@ extension NSManagedObjectContext: MessageDatabaseSession {
             dto.mlsEpoch = Int64(payload.mlsEpoch ?? 0)
             dto.mlsGroupGeneration = Int64(payload.groupGeneration)
         }
+        if dto.decryptedMessage == nil,
+           let ciphertext = dto.encryptedData,
+           let existingDecrypt = MessageDecryptDTO.load(messageId: payload.id, context: self),
+           existingDecrypt.ciphertextHash == Data(SHA256.hash(data: ciphertext)) {
+            existingDecrypt.message = dto
+        }
         dto.createdAt = payload.createdAt.bridgeDate
         dto.updatedAt = payload.updatedAt.bridgeDate
         // `preview(for:)` can run later in this same Core Data transaction. Waiting for
@@ -953,8 +960,16 @@ extension NSManagedObjectContext: MessageDatabaseSession {
         // MessageDecryptDTO together with its parent MessageDTO). If the new DTO has no
         // decryptedMessage yet but encrypted data is present, look up the orphaned
         // MessageDecryptDTO by message ID and re-attach it.
-        if dto.decryptedMessage == nil, dto.encryptedData != nil {
-            dto.decryptedMessage = MessageDecryptDTO.load(messageId: payload.id, context: self)
+        if dto.decryptedMessage == nil,
+           let existingDecrypt = MessageDecryptDTO.load(messageId: payload.id, context: self) {
+            if let encryptedData = dto.encryptedData {
+                if existingDecrypt.ciphertextHash == nil
+                    || existingDecrypt.ciphertextHash == Data(SHA256.hash(data: encryptedData)) {
+                    dto.decryptedMessage = existingDecrypt
+                }
+            } else if channelDTO.mlsEnabled, dto.type == MessageType.regular.rawValue {
+                dto.decryptedMessage = existingDecrypt
+            }
         }
 
         // Refetch channel preview if the current preview has changed.

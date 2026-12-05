@@ -4,6 +4,8 @@
 
 import Foundation
 @testable import ErmisChat
+@testable import ErmisChatUI
+import PhotosUI
 import UIKit
 import XCTest
 
@@ -266,6 +268,79 @@ final class E2eeAttachmentReceiveCoordinatorTests: XCTestCase {
         XCTAssertNotNil(E2eeAttachmentPreviewCache.shared.data(for: backgroundAssetId))
         NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         XCTAssertNil(E2eeAttachmentPreviewCache.shared.data(for: backgroundAssetId))
+    }
+
+    @MainActor
+    func testE2eeImagePreviewHydratesInPlaceWhenPreviewEntersCache() throws {
+        let manifestAttachmentId = UUID().uuidString
+        let originalAssetId = UUID().uuidString
+        let previewAssetId = UUID().uuidString
+        let opaqueURL = try XCTUnwrap(URL(string: "ermis-e2ee-attachment://asset/\(manifestAttachmentId)/\(originalAssetId)"))
+        let cid = try ChannelId(cid: "team:preview-project:ios-012")
+        let attachmentId = AttachmentId(cid: cid, messageId: UUID().uuidString, index: 0)
+        let payload = ImageAttachmentPayload(
+            title: "photo.jpg",
+            imageRemoteURL: opaqueURL,
+            file: AttachmentFile(type: .jpeg, size: 128, mimeType: "image/jpeg"),
+            thumbnailData: nil,
+            originalWidth: 64,
+            originalHeight: 64
+        )
+        let attachment = MessageImageAttachment(
+            id: attachmentId,
+            type: .image,
+            payload: payload,
+            thumbnailData: nil,
+            uploadingState: nil
+        )
+
+        let hostView = UIView(frame: CGRect(x: 0, y: 0, width: 120, height: 120))
+        let previewView = MessageGalleryView.ImagePreview()
+        hostView.addSubview(previewView)
+        previewView.content = attachment
+        previewView.contentDidChanged()
+        XCTAssertTrue(previewView.loadingIndicator.isVisible)
+        XCTAssertNil(previewView.imageView.image)
+
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24)).image { context in
+            UIColor.systemGreen.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
+        }
+        let jpeg = try XCTUnwrap(image.jpegData(compressionQuality: 0.7))
+
+        let hydrated = expectation(description: "image preview hydrates in-place from cache notification")
+        let token = NotificationCenter.default.addObserver(
+            forName: E2eeAttachmentPreviewCache.didInsertPreviewNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            if previewView.imageView.image != nil && !previewView.loadingIndicator.isVisible {
+                hydrated.fulfill()
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        try E2eeAttachmentPreviewCache.shared.insert(
+            jpeg,
+            for: previewAssetId,
+            attachmentId: manifestAttachmentId
+        )
+
+        wait(for: [hydrated], timeout: 3)
+        XCTAssertNotNil(previewView.imageView.image)
+        XCTAssertFalse(previewView.loadingIndicator.isVisible)
+        XCTAssertEqual(E2eeAttachmentPreviewCache.shared.data(forOpaqueURL: opaqueURL), jpeg)
+    }
+
+    @MainActor
+    func testComposerMakeMediaPickerVCReturnsFreshPHPickerInstanceEachPresentation() {
+        let composer = ComposerViewController()
+        let first = composer.makeMediaPickerVC()
+        let second = composer.makeMediaPickerVC()
+        XCTAssertTrue(first is PHPickerViewController)
+        XCTAssertTrue(second is PHPickerViewController)
+        XCTAssertFalse(first === second)
+        XCTAssertFalse(composer.mediaPickerVC === composer.mediaPickerVC)
     }
 
     func testPreviewWorkHasMaximumThreeConcurrentOperations() {

@@ -15,19 +15,24 @@ class Cached<T> {
     @Atomic var computeValue: (() -> T)!
 
     var wrappedValue: T {
+        if let existing = _cached {
+            return existing
+        }
+
+        log.assert(computeValue != nil, "You must set the `computeValue` closure before accessing the cached value.")
+
+        // Compute outside `__cached.mutate` so background threads (e.g. `ChannelController.syncQueue`)
+        // never hold `Cached`'s recursive lock while calling `viewContext.performAndWait`, avoiding
+        // an AB-BA deadlock with `mainContext` merge callbacks calling `Cached.reset()`.
+        let computed = computeValue()
         var returnValue: T!
-
-        // We need to make the changes inside the `mutate` block to ensure `Cached` is thread-safe.
         __cached.mutate { value in
-            if let value = value {
-                returnValue = value
-                return
+            if let existing = value {
+                returnValue = existing
+            } else {
+                value = computed
+                returnValue = computed
             }
-
-            log.assert(computeValue != nil, "You must set the `computeValue` closure before accessing the cached value.")
-
-            value = computeValue()
-            returnValue = value
         }
 
         return returnValue

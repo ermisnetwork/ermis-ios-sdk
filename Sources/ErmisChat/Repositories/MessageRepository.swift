@@ -760,6 +760,7 @@ extension MessageRepository: E2eeAttachmentMessageBinding {
                 message.localMessageState = Self.preparedE2eeAttachmentSendState(
                     from: message.localMessageState
                 )
+                Self.seedSenderPreviewCache(message: message, manifests: manifests)
                 let payload = try Self.completedE2eeAttachmentPayload(message: message, manifests: manifests)
                 try session.saveMessageDecrypt(
                     payload: payload,
@@ -773,6 +774,48 @@ extension MessageRepository: E2eeAttachmentMessageBinding {
                     continuation.resume(returning: ())
                 }
             })
+        }
+    }
+
+    static func seedSenderPreviewCache(
+        message: MessageDTO,
+        manifests: [E2eeAttachmentManifestV1],
+        previewCache: E2eeAttachmentPreviewCache = .shared
+    ) {
+        let localAttachments = message.attachments
+        for (index, manifest) in manifests.enumerated() {
+            guard let previewAssetId = manifest.assets.first(where: { $0.kind == .preview })?.assetId else {
+                continue
+            }
+            if previewCache.value(for: previewAssetId) != nil {
+                previewCache.registerAlias(
+                    attachmentId: manifest.attachmentId,
+                    previewAssetId: previewAssetId
+                )
+                continue
+            }
+            let localAttachment = localAttachments.first { $0.attachmentID?.index == index }
+            if let thumbnailData = localAttachment?.thumbnailData,
+               (try? previewCache.insert(
+                   thumbnailData,
+                   for: previewAssetId,
+                   attachmentId: manifest.attachmentId
+               )) != nil {
+                continue
+            }
+            if let localURL = localAttachment?.localURL,
+               FileManager.default.fileExists(atPath: localURL.path),
+               let generated = E2eeAttachmentPreparationCoordinator.makePreview(
+                   at: localURL,
+                   isVideo: localAttachment?.attachmentType == .video,
+                   duration: nil
+               ) {
+                _ = try? previewCache.insert(
+                    generated,
+                    for: previewAssetId,
+                    attachmentId: manifest.attachmentId
+                )
+            }
         }
     }
 
