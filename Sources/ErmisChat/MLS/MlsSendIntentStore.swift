@@ -238,7 +238,7 @@ final class MlsSendIntentStore {
     }
 
     @discardableResult
-    func save(_ next: MlsSendIntent, replacing expected: MlsSendIntent?, assertCurrent: () throws -> Void) throws -> MlsSendIntent {
+    func save(_ next: MlsSendIntent, replacing expected: MlsSendIntent?, allowOfflineRevert: Bool = false, assertCurrent: () throws -> Void) throws -> MlsSendIntent {
         try next.validate()
         lock.lock(); defer { lock.unlock() }
         try assertCurrent()
@@ -262,7 +262,11 @@ final class MlsSendIntentStore {
                     .canceledDispatched: [.accepted], .accepted: [], .canceled: []]
                 let finishingRetirement = previous.phase == next.phase && [.accepted, .canceled].contains(next.phase)
                     && !previous.nativeRetired && next.nativeRetired
-                guard allowed[previous.phase]?.contains(next.phase) == true || finishingRetirement else { throw MlsSendIntentError.terminal }
+                let offlineUndispatchedRevert = allowOfflineRevert
+                    && previous.phase == .dispatched && next.phase == .sealed
+                    && previous.ciphertext != nil && previous.ciphertext == next.ciphertext
+                    && previous.wireEnvelope != nil && previous.wireEnvelope == next.wireEnvelope
+                guard allowed[previous.phase]?.contains(next.phase) == true || finishingRetirement || offlineUndispatchedRevert else { throw MlsSendIntentError.terminal }
                 let recoveredCancellation = [.unsealed, .failedUnsealed].contains(previous.phase)
                     && next.phase == .canceled && previous.ciphertext == nil
                     && next.nativeSealed && next.ciphertext != nil && next.wireEnvelope != nil

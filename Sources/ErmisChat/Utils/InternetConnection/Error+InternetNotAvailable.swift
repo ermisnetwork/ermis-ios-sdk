@@ -8,6 +8,8 @@ import Foundation
 /// to be extended as needed.
 private let offlineErrors: [(domain: String, errorCode: Int)] = [
     (NSURLErrorDomain, NSURLErrorNotConnectedToInternet),
+    (NSURLErrorDomain, NSURLErrorDataNotAllowed),
+    (NSURLErrorDomain, NSURLErrorInternationalRoamingOff),
     (NSPOSIXErrorDomain, 50)
 ]
 

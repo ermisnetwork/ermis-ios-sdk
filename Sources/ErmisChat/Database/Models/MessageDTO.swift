@@ -1163,25 +1163,22 @@ extension NSManagedObjectContext: MessageDatabaseSession {
     }
 
     /// Changes the state to `.pendingSend` for all messages in `.sending` state. This method is expected to be used at the beginning of the session
-    /// to avoid those from being stuck there in limbo.
-    /// Messages can get stuck in `.sending` state if the network request to send them takes to much, and the app is backgrounded or killed.
-    func rescueMessagesStuckInSending() {
+    /// or after network reconnection to avoid those from being stuck there in limbo.
+    /// Messages can get stuck in `.sending` state if the network request fails offline, or the app is backgrounded or killed.
+    func rescueMessagesStuckInSending(excludingMessageIds: Set<MessageId> = []) {
         // Restart messages in sending state.
         let messages = MessageDTO.loadSendingMessages(context: self)
         messages.forEach {
+            if excludingMessageIds.contains($0.id) {
+                return
+            }
             if $0.localMessageState == .sendingAfterE2eeEpochStale {
                 $0.localMessageState = .pendingSendAfterE2eeEpochStale
                 return
             }
-            if $0.encryptedData != nil {
-                // E2EE sends persist their exact MLS ciphertext/epoch before POST. Retrying that
-                // same intent is idempotent by message ID and does not advance the sender ratchet.
-                $0.localMessageState = .pendingSend
-            } else {
-                // The standard path still has no durable exact network intent, so retain its
-                // existing conservative behavior until it is migrated separately.
-                delete(message: $0)
-            }
+            // Both E2EE and non-E2EE messages persist their exact message ID in Core Data;
+            // requeuing preserves offline-created messages (including DM) instead of deleting them.
+            $0.localMessageState = .pendingSend
         }
 
         // E2EE edits also persist their exact ciphertext/epoch before entering `.syncing`.

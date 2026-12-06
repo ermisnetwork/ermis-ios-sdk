@@ -53,14 +53,36 @@ class ChannelUpdater: Worker {
                     completion(.failure(ClientError.Unexpected("Incomplete channel membership roster")))
                     return
                 }
+                let overlappingMembers = members.filter { member in
+                    guard userIds.contains(member.userId) else { return false }
+                    guard let role = member.role else { return true }
+                    return role != .rejected && role != .skipped
+                }
+                if !overlappingMembers.isEmpty {
+                    let pendingIds = overlappingMembers
+                        .filter { $0.role == .pending }
+                        .map(\.userId)
+                        .sorted()
+                    let activeIds = overlappingMembers
+                        .filter { $0.role != .pending }
+                        .map(\.userId)
+                        .sorted()
+                    self.database.write({ session in
+                        _ = try session.saveChannel(payload: payload.channel, query: nil, cache: nil)
+                    }, completion: { _ in
+                        completion(.failure(
+                            ClientError.AddMembersAlreadyInvitedOrExisting(
+                                pendingUserIds: pendingIds,
+                                activeMemberUserIds: activeIds
+                            )
+                        ))
+                    })
+                    return
+                }
                 let active = Set(members.filter { member in
                     guard let role = member.role else { return true }
                     return role != .rejected && role != .skipped
                 }.map(\.userId))
-                guard active.isDisjoint(with: Set(userIds)) else {
-                    completion(.failure(ClientError.Unexpected("Add target is already an active member")))
-                    return
-                }
                 let queued = self.e2eRepository.getPendingRemoveMemberUserIds(channelCid: cid.rawValue)
                 // The roster also verifies inactive Add targets whose earlier Decline was
                 // missed. The native composite commit ignores targets with no old leaves.
@@ -413,19 +435,82 @@ class ChannelUpdater: Worker {
             return
         }
 
-        apiClient.request(
-            endpoint: .addMembers(
-                cid: cid,
-                userIds: userIds,
-                mlsBody: nil
-            )
-        ) { [weak self] result in
+        let finishNonMlsAdd: (Error?) -> Void = { [weak self] error in
             if let self {
                 self.nonMlsAddLock.lock()
                 self.nonMlsAddsInFlight.remove(cid.rawValue)
                 self.nonMlsAddLock.unlock()
             }
-            completion?(result.error)
+            completion?(error)
+        }
+
+        let performNonMlsAdd: () -> Void = { [weak self] in
+            guard let self else {
+                finishNonMlsAdd(ClientError.Unexpected("ChannelUpdater deallocated"))
+                return
+            }
+            self.apiClient.request(
+                endpoint: .addMembers(
+                    cid: cid,
+                    userIds: userIds,
+                    mlsBody: nil
+                )
+            ) { result in
+                if let apiError = (result.error as? ErmisApiError)
+                    ?? ((result.error as? ClientError)?.underlyingError as? ErmisApiError),
+                   apiError.type == .alreadyIsMember
+                    || apiError.message.contains("member_already_exists_or_invited") {
+                    finishNonMlsAdd(
+                        ClientError.AddMembersAlreadyInvitedOrExisting(
+                            pendingUserIds: userIds.sorted(),
+                            activeMemberUserIds: [],
+                            underlyingError: apiError
+                        )
+                    )
+                    return
+                }
+                finishNonMlsAdd(result.error)
+            }
+        }
+
+        let preflightQuery = ChannelQuery(cid: cid, pageSize: 0, membersLimit: 100)
+        apiClient.request(endpoint: .updateChannel(query: preflightQuery)) { [weak self] result in
+            guard let self else {
+                finishNonMlsAdd(ClientError.Unexpected("ChannelUpdater deallocated"))
+                return
+            }
+            if case .success(let payload) = result,
+               let members = payload.channel.members,
+               payload.channel.memberCount <= 100,
+               members.count >= payload.channel.memberCount {
+                let overlappingMembers = members.filter { member in
+                    guard userIds.contains(member.userId) else { return false }
+                    guard let role = member.role else { return true }
+                    return role != .rejected && role != .skipped
+                }
+                if !overlappingMembers.isEmpty {
+                    let pendingIds = overlappingMembers
+                        .filter { $0.role == .pending }
+                        .map(\.userId)
+                        .sorted()
+                    let activeIds = overlappingMembers
+                        .filter { $0.role != .pending }
+                        .map(\.userId)
+                        .sorted()
+                    self.database.write({ session in
+                        _ = try session.saveChannel(payload: payload.channel, query: nil, cache: nil)
+                    }, completion: { _ in
+                        finishNonMlsAdd(
+                            ClientError.AddMembersAlreadyInvitedOrExisting(
+                                pendingUserIds: pendingIds,
+                                activeMemberUserIds: activeIds
+                            )
+                        )
+                    })
+                    return
+                }
+            }
+            performNonMlsAdd()
         }
     }
 
