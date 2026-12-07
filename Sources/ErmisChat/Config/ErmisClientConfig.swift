@@ -144,6 +144,19 @@ public struct ErmisClientConfig {
             .appendingPathComponent("E2EEAttachments", isDirectory: true)
     }
 
+    /// Shared container directory used by the Share Extension to stage outgoing files so the
+    /// main app can render local previews, encrypt/upload E2EE attachments, and resend safely.
+    public var sharedAttachmentsFolderURL: URL? {
+        resolvedLocalStorageFolderURL?
+            .appendingPathComponent("SharedPendingAttachments", isDirectory: true)
+    }
+
+    /// Shared local attachment storage directory used by `AttachmentQueueUploader`.
+    var localAttachmentsStorageFolderURL: URL? {
+        resolvedLocalStorageFolderURL?
+            .appendingPathComponent("LocalAttachments", isDirectory: true)
+    }
+
     /// Authentication-aware storage scope. Do not share one on-disk cache between users.
     public var localStorageScope: ErmisLocalStorageScope = .automatic
 
@@ -210,6 +223,12 @@ public struct ErmisClientConfig {
     /// This flag is automatically set to `false` for app extensions
     /// **Warning**: There should be at max 1 active client at the same time, else it can lead to undefined behavior.
     public var isClientInActiveMode: Bool
+
+    /// Controls whether `ErmisClient` initializes the local OpenMLS database on startup.
+    /// Defaults to `true` (required for the main app and Notification Service Extension).
+    /// Share Extensions operating in passive handoff mode set this to `false` to avoid
+    /// cross-process OpenMLS SQLite lock contention while staging pending messages for the main app.
+    public var shouldInitializeMls: Bool = true
 
     /// If set to `true`, the `ErmisClient` will try to stay connected while app is backgrounded.
     /// If set to `false`, websocket disconnects immediately when app is backgrounded.

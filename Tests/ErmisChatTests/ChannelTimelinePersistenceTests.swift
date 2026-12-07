@@ -119,4 +119,57 @@ final class ChannelTimelinePersistenceTests: XCTestCase {
         }
         try assertTimeline(database, parentHour: 9, firstCid: otherCid)
     }
+
+    func testLatestPageWithRealtimeTailOverlapPrunesPreGapHistoryWhilePreservingContiguousAndOlderPagination() throws {
+        let database = try database()
+        defer { close(database) }
+
+        let cid = "team:project:timeline-gap"
+        let channelId = try ChannelId(cid: cid)
+        try database.writeAndWait { session in
+            try session.saveChannel(payload: channel(cid, hour: 3, messages: [
+                message("m1", hour: 1),
+                message("m2", hour: 2),
+                message("m3", hour: 3)
+            ]))
+            // Realtime tail message arrives after disconnect before the latest page is fetched.
+            try session.saveEvent(payload: event("message.new", cid: cid, message: message("m43", hour: 15)))
+            // Latest page overlaps on m43, leaving a gap between m3 and m41.
+            try session.saveChannel(payload: channel(cid, hour: 15, messages: [
+                message("m41", hour: 13),
+                message("m42", hour: 14),
+                message("m43", hour: 15)
+            ]))
+        }
+
+        try database.viewContext.performAndWait {
+            let dto = try XCTUnwrap(ChannelDTO.load(cid: channelId, context: database.viewContext))
+            let ids = dto.messages.sorted { $0.createdAt.bridgeDate < $1.createdAt.bridgeDate }.map(\.id)
+            XCTAssertEqual(ids, ["m41", "m42", "m43"])
+            XCTAssertEqual(dto.oldestMessageAt?.bridgeDate, date(13))
+        }
+
+        // Upward older-page pagination must keep both older and newer contiguous messages.
+        try database.writeAndWait { session in
+            try session.saveChannel(payload: channel(cid, hour: 15, messages: [
+                message("m39", hour: 11),
+                message("m40", hour: 12)
+            ]))
+        }
+
+        // Subsequent latest-page refresh overlaps on payloadOldest (m41) and must keep scrolled history.
+        try database.writeAndWait { session in
+            try session.saveChannel(payload: channel(cid, hour: 15, messages: [
+                message("m41", hour: 13),
+                message("m42", hour: 14),
+                message("m43", hour: 15)
+            ]))
+        }
+
+        try database.viewContext.performAndWait {
+            let dto = try XCTUnwrap(ChannelDTO.load(cid: channelId, context: database.viewContext))
+            let ids = dto.messages.sorted { $0.createdAt.bridgeDate < $1.createdAt.bridgeDate }.map(\.id)
+            XCTAssertEqual(ids, ["m39", "m40", "m41", "m42", "m43"])
+        }
+    }
 }

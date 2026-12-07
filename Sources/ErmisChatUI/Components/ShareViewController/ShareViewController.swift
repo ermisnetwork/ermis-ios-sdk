@@ -49,9 +49,22 @@ open class ShareViewController: _ViewController, UIProvider, ChannelListControll
     public var controller: ChannelListController?
     public var messageController: MessageController?
 
+    /// Directory inside the shared App Group container where incoming shared files are staged
+    /// so the host app can read, preview, encrypt, upload, and resend them cross-process.
+    public var sharedStagingDirectoryURL: URL?
+
+    /// URL scheme used to wake the host app after staging a pending message in passive mode.
+    public var openHostAppScheme: String? = "ermis"
+
     private let searchController = UISearchController()
 
+    private var hasStartedLoadingItems: Bool = false
+
     private var hasFinishedLoadingItems: Bool = false
+
+    private var failedItemCount: Int = 0
+
+    private var pendingSendCid: ChannelId?
 
     private var isSendingMessage: Bool = false
 
@@ -73,7 +86,14 @@ open class ShareViewController: _ViewController, UIProvider, ChannelListControll
         searchController.delegate = self
         searchController.searchResultsUpdater = self
         navigationItem.hidesSearchBarWhenScrolling = false
-        getShareContent()
+        if sharedStagingDirectoryURL != nil {
+            getShareContentIfNeeded()
+        }
+    }
+
+    open override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        getShareContentIfNeeded()
     }
 
     open override func setUpUI() {
@@ -94,8 +114,12 @@ open class ShareViewController: _ViewController, UIProvider, ChannelListControll
             rejectShareRequest()
             return
         }
-        
-        
+
+        if sharedStagingDirectoryURL == nil {
+            sharedStagingDirectoryURL = client.config.sharedAttachmentsFolderURL
+        }
+        getShareContentIfNeeded()
+
         maximumContentSize = client.config.maxAttachmentSize
         let channelListQuery: ChannelListQuery = .init(
             filter: .joinedChannels(memberId: currentUserId,
@@ -105,6 +129,7 @@ open class ShareViewController: _ViewController, UIProvider, ChannelListControll
             ]
         )
         controller = client.channelListController(query: channelListQuery)
+        controller?.delegate = self
         controller?.synchronize()
         reloadChannels()
     }
@@ -124,47 +149,90 @@ open class ShareViewController: _ViewController, UIProvider, ChannelListControll
 
     open func checkContentValid() {
         guard isContentValid() else {
-            rejectShareRequest()
+            DispatchQueue.main.async { [weak self] in
+                self?.presentShareErrorAlert(
+                    message: "Tệp chia sẻ vượt quá dung lượng cho phép.",
+                    cancelOnDismiss: true
+                )
+            }
             return
         }
     }
 
+    private func getShareContentIfNeeded() {
+        guard !hasStartedLoadingItems else { return }
+        guard let inputItems = extensionContext?.inputItems, !inputItems.isEmpty else { return }
+        hasStartedLoadingItems = true
+        getShareContent()
+    }
+
     func getShareContent() {
+        var allOperations: [Foundation.Operation] = []
+        let stagingDirectory = sharedStagingDirectoryURL
+
         for inputItem in extensionContext?.inputItems ?? [] {
             guard let extensionItem = inputItem as? NSExtensionItem else {
-                return
+                continue
             }
 
             let operations = (extensionItem.attachments ?? []).map { provider in
-                return AttachmentLoadOperation(provider: provider) { [weak self] result in
-                    guard let self else {
-                        return
-                    }
-                    switch result {
-                    case .success(let content):
-                        if let text = content.0 {
-                            self.content.text.append(text)
-                        } else if let attachment = content.1 {
-                            self.content.attachments.append(attachment)
+                return AttachmentLoadOperation(
+                    provider: provider,
+                    stagingDirectory: stagingDirectory
+                ) { [weak self] result in
+                    DispatchQueue.main.async {
+                        guard let self else {
+                            return
                         }
-                    case .failure(let failure):
-                        break
+                        switch result {
+                        case .success(let loaded):
+                            if let text = loaded.0, !text.isEmpty {
+                                if !self.content.text.isEmpty {
+                                    self.content.text.append("\n")
+                                }
+                                self.content.text.append(text)
+                            }
+                            if let attachment = loaded.1 {
+                                self.content.attachments.append(attachment)
+                            }
+                        case .failure:
+                            self.failedItemCount += 1
+                        }
                     }
                 }
             }
-
-            let completionOperation = BlockOperation(block: { [weak self] in
-                self?.hasFinishedLoadingItems = true
-                self?.checkContentValid()
-            })
-
-            for operation in operations {
-                completionOperation.addDependency(operation)
-            }
-
-            operationQueue.addOperations(operations, waitUntilFinished: false)
-            operationQueue.addOperation(completionOperation)
+            allOperations.append(contentsOf: operations)
         }
+
+        if allOperations.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                self?.hasFinishedLoadingItems = true
+                if let pendingCid = self?.pendingSendCid {
+                    self?.pendingSendCid = nil
+                    self?.performSend(to: pendingCid)
+                }
+            }
+            return
+        }
+
+        let completionOperation = BlockOperation { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.hasFinishedLoadingItems = true
+                self.checkContentValid()
+                if let pendingCid = self.pendingSendCid {
+                    self.pendingSendCid = nil
+                    self.performSend(to: pendingCid)
+                }
+            }
+        }
+
+        for operation in allOperations {
+            completionOperation.addDependency(operation)
+        }
+
+        operationQueue.addOperations(allOperations, waitUntilFinished: false)
+        operationQueue.addOperation(completionOperation)
     }
     // MARK: - Action
     /// Updates the list view with the most updated channels.
@@ -198,12 +266,19 @@ open class ShareViewController: _ViewController, UIProvider, ChannelListControll
     // MARK: - ChannelControllerDelegate
     public func channelController(_ channelController: ChannelController, didUpdateMessages changes: [ListChange<ChatMessage>]) {
         for change in changes {
-            if case .update(let item, let _) = change {
-                if messageId == item.id, item.localState == nil {
+            if case .update(let item, _) = change, messageId == item.id {
+                if item.localState == nil {
                     DispatchQueue.main.async {
                         self.extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
-                        return
                     }
+                    return
+                } else if item.localState == .sendingFailed {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.isSendingMessage = false
+                        self?.tableView.reloadData()
+                        self?.presentShareErrorAlert(message: "Không thể gửi tệp. Vui lòng thử lại trong ứng dụng.")
+                    }
+                    return
                 }
             }
         }
@@ -231,9 +306,7 @@ open class ShareViewController: _ViewController, UIProvider, ChannelListControll
             let channelName = formatters.channelName.format(channel: channel,
                                                             forCurrentUserId: controller?.client.currentUserId)
             cell.itemView.content = channel
-            if isSendingMessage {
-                cell.itemView.sendButton.isEnabled = false
-            }
+            cell.itemView.sendButton.isEnabled = !isSendingMessage
         }
 
         return cell
@@ -263,6 +336,79 @@ open class ShareViewController: _ViewController, UIProvider, ChannelListControll
 
         return channel
     }
+    private func resolveChannel(for cid: ChannelId) -> Channel? {
+        for channel in channels {
+            if channel.cid == cid {
+                return channel
+            }
+            if let topic = channel.topics?.first(where: { $0.cid == cid }) {
+                return topic
+            }
+        }
+        return nil
+    }
+
+    private func presentShareErrorAlert(message: String, cancelOnDismiss: Bool = false) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in
+            if cancelOnDismiss {
+                self?.rejectShareRequest()
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func handOffPendingShareToHostApp(cid: ChannelId, parentCid: ChannelId?) {
+        guard let scheme = openHostAppScheme, !scheme.isEmpty else {
+            extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
+            return
+        }
+
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = "share"
+        var queryItems = [URLQueryItem(name: "cid", value: cid.rawValue)]
+        if let parentCid {
+            queryItems.append(URLQueryItem(name: "parentCid", value: parentCid.rawValue))
+        }
+        components.queryItems = queryItems
+
+        guard let handoffURL = components.url else {
+            extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
+            return
+        }
+
+        openHostAppURL(handoffURL) { [weak self] opened in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if opened {
+                    self.extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
+                } else {
+                    let alert = UIAlertController(
+                        title: nil,
+                        message: "Đã lưu vào hàng đợi gửi. Hãy mở ứng dụng để hoàn tất gửi.",
+                        preferredStyle: .alert
+                    )
+                    alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in
+                        self?.extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
+                    })
+                    self.present(alert, animated: true)
+                }
+            }
+        }
+    }
+
+    private func openHostAppURL(_ url: URL, completion: @escaping (Bool) -> Void) {
+        var responder: UIResponder? = self
+        while let current = responder {
+            if let application = current as? UIApplication {
+                application.open(url, options: [:], completionHandler: completion)
+                return
+            }
+            responder = current.next
+        }
+        completion(false)
+    }
 }
 // MARK: - UISearchControllerDelegate
 extension ShareViewController: UISearchControllerDelegate, UISearchResultsUpdating {
@@ -279,32 +425,59 @@ extension ShareViewController: UISearchControllerDelegate, UISearchResultsUpdati
 // MARK: - ForwardinMessageItemViewDelegate
 extension ShareViewController: ShareItemViewDelegate {
     public func shareItemViewDidTapSendButton(_ view: ShareItemView, cid: ChannelId?) {
+        guard let cid else { return }
         guard hasFinishedLoadingItems else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: {
-                self.shareItemViewDidTapSendButton(view, cid: cid)
-            })
+            pendingSendCid = cid
             return
         }
+        performSend(to: cid)
+    }
+
+    private func performSend(to cid: ChannelId) {
         guard !isSendingMessage else {
             return
         }
-        isSendingMessage = true
-
-        guard let cid, let client = controller?.client else {
+        guard isContentValid() else {
+            presentShareErrorAlert(message: "Tệp chia sẻ vượt quá dung lượng cho phép.")
             return
         }
-        channelController = client.channelController(for: cid)
+        let hasText = !content.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !content.attachments.isEmpty || hasText else {
+            presentShareErrorAlert(message: "Không thể đọc nội dung tệp chia sẻ. Vui lòng thử lại.")
+            return
+        }
+        guard let client = controller?.client else {
+            presentShareErrorAlert(message: "Phiên đăng nhập chưa sẵn sàng. Vui lòng mở ứng dụng và thử lại.")
+            return
+        }
+
+        isSendingMessage = true
+        tableView.reloadData()
+
+        let selectedChannel = resolveChannel(for: cid)
+        let parentCid = selectedChannel?.parentCid
+        channelController = client.channelController(for: cid, parentId: parentCid)
         channelController?.delegate = self
-        channelController?.synchronize()
+        if client.config.isClientInActiveMode {
+            channelController?.synchronize()
+        }
+
         channelController?.createNewMessage(text: content.text, attachments: content.attachments) { [weak self] result in
-            guard let self else {
-                return
-            }
-            switch result {
-            case .success(let messageId):
-                self.messageId = messageId
-            case .failure(let error):
-                self.rejectShareRequest(with: error)
+            DispatchQueue.main.async {
+                guard let self else {
+                    return
+                }
+                switch result {
+                case .success(let messageId):
+                    self.messageId = messageId
+                    if !client.config.isClientInActiveMode {
+                        self.handOffPendingShareToHostApp(cid: cid, parentCid: parentCid)
+                    }
+                case .failure:
+                    self.isSendingMessage = false
+                    self.tableView.reloadData()
+                    self.presentShareErrorAlert(message: "Không thể lưu tin nhắn chia sẻ. Vui lòng thử lại.")
+                }
             }
         }
     }
@@ -350,8 +523,10 @@ public extension ClientError {
 
 class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
     private let provider: NSItemProvider
-    private let typeIdentifier: String
+    private let stagingDirectory: URL?
     private let completion: (Result<(String?, AnyAttachmentPayload?), Error>) -> Void
+    private let stateLock = NSLock()
+    private var didComplete = false
 
     // KVO state
     private var _executing = false
@@ -374,25 +549,30 @@ class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
         }
     }
 
-    init(provider: NSItemProvider, completion: @escaping (Result<(String?, AnyAttachmentPayload?), Error>) -> Void) {
+    init(
+        provider: NSItemProvider,
+        stagingDirectory: URL? = nil,
+        completion: @escaping (Result<(String?, AnyAttachmentPayload?), Error>) -> Void
+    ) {
         self.provider = provider
+        self.stagingDirectory = stagingDirectory
         self.completion = completion
-
-        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-            self.typeIdentifier = UTType.image.identifier
-        } else if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
-            self.typeIdentifier = UTType.movie.identifier
-        } else if provider.hasItemConformingToTypeIdentifier(UTType.text.identifier) {
-            self.typeIdentifier = UTType.text.identifier
-        } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            self.typeIdentifier = UTType.url.identifier
-        } else {
-            self.typeIdentifier = UTType.content.identifier
-        }
         super.init()
     }
 
     override var isAsynchronous: Bool { true }
+
+    private func completeOnce(_ outcome: Result<(String?, AnyAttachmentPayload?), Error>) {
+        stateLock.lock()
+        guard !didComplete else {
+            stateLock.unlock()
+            return
+        }
+        didComplete = true
+        stateLock.unlock()
+        completion(outcome)
+        finish()
+    }
 
     override func start() {
         if isCancelled {
@@ -402,161 +582,208 @@ class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
 
         isExecuting = true
 
-        var result: (text: String?, attachment: AnyAttachmentPayload?) = (nil, nil)
-        var completion: (Error?) -> Void = { [weak self] error in
-            if let error = error {
-                self?.completion(.failure(error))
-            } else {
-                self?.completion(.success(result))
-            }
-            self?.finish()
+        // 1. Image share (Photos / screenshots / image files)
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            loadImageItem()
+            return
         }
-        // Load image content if available
-        if typeIdentifier == UTType.image.identifier {
-            provider.loadItem(forTypeIdentifier: UTType.image.identifier) { [weak self] item, error in
-                guard let self, let item else {
-                    completion(error)
+
+        // 2. Movie / video share (Photos / video files)
+        if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+            loadMovieItem()
+            return
+        }
+
+        // 3. Explicit file URL share (Apple Files app: PDF, MKV, ZIP, TXT, DOCX, etc.)
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            loadFileURLItem()
+            return
+        }
+
+        // 4. Web URL share (Safari / other apps). If the URL happens to be a file URL, stage it as a file.
+        if provider.canLoadObject(ofClass: URL.self) {
+            _ = provider.loadObject(ofClass: URL.self) { [weak self] url, error in
+                guard let self else { return }
+                guard let url else {
+                    self.completeOnce(.failure(error ?? ClientError.AttachmentURLNotFound()))
                     return
                 }
+                if url.isFileURL {
+                    do {
+                        let stagedURL = try self.stageFileToSharedContainer(from: url, fallbackExtension: "bin")
+                        let attachment = try self.getAttachment(from: stagedURL, type: .file, info: [:])
+                        self.completeOnce(.success((nil, attachment)))
+                    } catch {
+                        self.completeOnce(.failure(error))
+                    }
+                } else {
+                    self.completeOnce(.success((url.absoluteString, nil)))
+                }
+            }
+            return
+        }
+
+        // 5. Plain text share (Notes / Safari selection)
+        if provider.canLoadObject(ofClass: String.self) {
+            _ = provider.loadObject(ofClass: String.self) { [weak self] text, error in
+                guard let self else { return }
+                if let error {
+                    self.completeOnce(.failure(error))
+                } else {
+                    self.completeOnce(.success((text, nil)))
+                }
+            }
+            return
+        }
+
+        // 6. Generic file/data fallback (e.g. MKV or custom UTIs exposed via UTType.data / UTType.item)
+        if let fallbackType = provider.registeredTypeIdentifiers.first(where: {
+            provider.hasItemConformingToTypeIdentifier($0)
+        }) {
+            loadGenericFileRepresentation(typeIdentifier: fallbackType)
+            return
+        }
+
+        completeOnce(.failure(ClientError("Unsupported type")))
+    }
+
+    private func loadImageItem() {
+        // Stream-copy via loadFileRepresentation to avoid loading multi-megabyte photos into Share Extension RAM.
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] url, _ in
+            guard let self else { return }
+            if let url {
+                do {
+                    let stagedURL = try self.stageFileToSharedContainer(from: url, fallbackExtension: "jpeg")
+                    let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
+                    self.completeOnce(.success((nil, attachment)))
+                    return
+                } catch {
+                    // Fall through to loadItem fallback below
+                }
+            }
+
+            self.provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { [weak self] item, error in
+                guard let self else { return }
                 do {
                     if let url = item as? URL {
-                        let data = try Data(contentsOf: url)
-                        let tempURL = try data.copyToTemporaryLocalFileUrl(url.lastPathComponent)
-                        let attachment = try self.getAttachment(from: tempURL, type: .image, info: [:])
-                        result.attachment = attachment
+                        let stagedURL = try self.stageFileToSharedContainer(from: url, fallbackExtension: "jpeg")
+                        let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
+                        self.completeOnce(.success((nil, attachment)))
                     } else if let data = item as? Data {
-                        let tempURL = try data.copyToTemporaryLocalFileUrl(UUID().uuidString.lowercased() + ".jpeg")
-                        let attachment = try self.getAttachment(from: tempURL, type: .image, info: [:])
-                        result.attachment = attachment
-                    } else if let image = item as? UIImage {
-                        let tempURL = try image.temporaryLocalFileUrl()
-                        let attachment = try self.getAttachment(from: tempURL, type: .image, info: [:])
-                        result.attachment = attachment
+                        let name = self.sanitizedSuggestedName(fallbackExtension: "jpeg")
+                        let stagedURL = try self.stageDataToSharedContainer(data, fileName: name)
+                        let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
+                        self.completeOnce(.success((nil, attachment)))
+                    } else if let image = item as? UIImage, let jpegData = image.jpegData(compressionQuality: 0.9) {
+                        let name = self.sanitizedSuggestedName(fallbackExtension: "jpeg")
+                        let stagedURL = try self.stageDataToSharedContainer(jpegData, fileName: name)
+                        let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
+                        self.completeOnce(.success((nil, attachment)))
                     } else {
-                        completion(error)
+                        self.completeOnce(.failure(error ?? ClientError.AttachmentURLNotFound()))
                     }
-                } catch let error {
-                    completion(error)
-                    return
-                }
-
-                completion(error)
-            }
-            return
-        }
-        // Load video content if available
-        if typeIdentifier == UTType.movie.identifier {
-            provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { [weak self] url, error in
-                guard let self else {
-                    completion(error)
-                    return
-                }
-                guard let url else {
-                    completion(ClientError.AttachmentURLNotFound())
-                    return
-                }
-                do {
-                    let tempURL = try url.copyToTemporaryLocalFileUrl()
-                    let type = AttachmentFileType(ext: url.pathExtension)
-                    let attachment = try self.getAttachment(from: tempURL, type: type.isVideo ? .video: .file, info: [:])
-                    result.attachment = attachment
                 } catch {
-                    completion(ClientError.AttachmentURLNotFound())
+                    self.completeOnce(.failure(error))
                 }
-                completion(error)
             }
-            return
-
-//            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { [weak self] item, error in
-//                guard let self else {
-//                    completion(error)
-//                    return
-//                }
-//                if let url = item as? URL {
-//                    do {
-//                        let attachment = try self.getAttachment(from: url, type: .video, info: [:])
-//                        result.attachment = attachment
-//                    } catch let error {
-//                        completion(error)
-//                        return
-//                    }
-//                }
-//                completion(error)
-//            }
         }
-        // Load file content if available
-        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { [weak self] item, error in
-                guard let self = self else {
-                    completion(error)
+    }
+
+    private func loadMovieItem() {
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { [weak self] url, error in
+            guard let self else { return }
+            guard let url else {
+                self.completeOnce(.failure(error ?? ClientError.AttachmentURLNotFound()))
+                return
+            }
+            do {
+                let stagedURL = try self.stageFileToSharedContainer(from: url, fallbackExtension: "mp4")
+                let fileType = AttachmentFileType(ext: stagedURL.pathExtension)
+                let attachment = try self.getAttachment(from: stagedURL, type: fileType.isVideo ? .video : .file, info: [:])
+                self.completeOnce(.success((nil, attachment)))
+            } catch {
+                self.completeOnce(.failure(error))
+            }
+        }
+    }
+
+    private func loadFileURLItem() {
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { [weak self] item, error in
+            guard let self else { return }
+            if let fileURL = item as? URL {
+                do {
+                    // Stage immediately with security-scoped access into the shared App Group container.
+                    // A file-URL share carries document intent (.file) so download-only behavior is preserved.
+                    let stagedURL = try self.stageFileToSharedContainer(from: fileURL, fallbackExtension: "bin")
+                    let attachment = try self.getAttachment(from: stagedURL, type: .file, info: [:])
+                    self.completeOnce(.success((nil, attachment)))
                     return
+                } catch {
+                    // Fall back to loadFileRepresentation below if direct URL copy fails.
                 }
-                if let fileURL  = item as? URL {
-                    do {
-                        // A file-URL share carries document intent. UTType.movie above remains the
-                        // explicit media-share lane; this branch must stay download-only.
-                        let attachment = try self.getAttachment(from: fileURL, type: .file, info: [:])
-                        result.attachment = attachment
-                    } catch let error {
-                        completion(error)
-                        return
-                    }
-                }
-                completion(error)
             }
-            return
+            self.loadGenericFileRepresentation(typeIdentifier: UTType.item.identifier, fallbackError: error)
         }
-        // Load URL content if available
-        if provider.canLoadObject(ofClass: URL.self) {
-            provider.loadObject(ofClass: URL.self) { url, error in
-                result.text = url?.absoluteString
-                completion(error)
+    }
+
+    private func loadGenericFileRepresentation(typeIdentifier: String, fallbackError: Error? = nil) {
+        provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { [weak self] url, error in
+            guard let self else { return }
+            guard let url else {
+                self.completeOnce(.failure(error ?? fallbackError ?? ClientError.AttachmentURLNotFound()))
+                return
             }
-            return
+            do {
+                let stagedURL = try self.stageFileToSharedContainer(from: url, fallbackExtension: "bin")
+                let attachment = try self.getAttachment(from: stagedURL, type: .file, info: [:])
+                self.completeOnce(.success((nil, attachment)))
+            } catch {
+                self.completeOnce(.failure(error))
+            }
+        }
+    }
+
+    private func stageFileToSharedContainer(from sourceURL: URL, fallbackExtension: String) throws -> URL {
+        let didStartAccess = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccess {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
         }
 
-        // Load text content if available
-        if provider.canLoadObject(ofClass: String.self) {
-            provider.loadObject(ofClass: String.self) { text, error in
-                result.text = text
-                completion(error)
-            }
-            return
-        }
+        let baseDir = stagingDirectory ?? FileManager.default.temporaryDirectory
+        let itemDir = baseDir.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
 
-        completion(ClientError("Unsupported type"))
-//        provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { [weak self] (item, error) in
-//            guard let self = self else { return }
-//            defer { self.finish() }
-//
-//            if let error = error {
-//                self.completion(.failure(error))
-//                return
-//            }
-//
-//            var result: (text: String?, attachment: AnyAttachmentPayload?) = (nil, nil)
-//
-//            if let text = item as? String {
-//                result.text = text
-//            } else if typeIdentifier == UTType.url.identifier, let url = item as? URL {
-//                result.text = url.absoluteString
-//            } else if typeIdentifier == UTType.image.identifier,
-//                      let image = item as? PlatformImage,
-//                          let tempURL = try? image.temporaryLocalFileUrl(),
-//                          let attachment = try? getAttachment(from: tempURL, type: .image, info: [.originalImage: image]) {
-//                    result.attachment = attachment
-//            } else if let url = item as? URL,
-//                      let attachment = try? getAttachment(from: url,
-//                                                          type: AttachmentType(fileExtension: url.pathExtension),
-//                                                          info: [:]) {
-//                result.attachment = attachment
-//            } else {
-//                let noURL = NSError(domain: "AttachmentLoadOperation", code: -1, userInfo: [NSLocalizedDescriptionKey: "No file URL returned"])
-//                self.completion(.failure(noURL))
-//                return
-//            }
-//            self.completion(.success(result))
-//        }
+        let rawName = sourceURL.lastPathComponent.isEmpty
+            ? sanitizedSuggestedName(fallbackExtension: fallbackExtension)
+            : sourceURL.lastPathComponent
+        let destURL = itemDir.appendingPathComponent(rawName)
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            try FileManager.default.removeItem(at: destURL)
+        }
+        try FileManager.default.copyItem(at: sourceURL, to: destURL)
+        return destURL
+    }
+
+    private func stageDataToSharedContainer(_ data: Data, fileName: String) throws -> URL {
+        let baseDir = stagingDirectory ?? FileManager.default.temporaryDirectory
+        let itemDir = baseDir.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
+        let destURL = itemDir.appendingPathComponent(fileName)
+        try data.write(to: destURL, options: .atomic)
+        return destURL
+    }
+
+    private func sanitizedSuggestedName(fallbackExtension: String) -> String {
+        if let suggested = provider.suggestedName, !suggested.isEmpty {
+            let cleaned = suggested.replacingOccurrences(of: "/", with: "_")
+            if (cleaned as NSString).pathExtension.isEmpty {
+                return "\(cleaned).\(fallbackExtension)"
+            }
+            return cleaned
+        }
+        return "\(UUID().uuidString.lowercased()).\(fallbackExtension)"
     }
 
     /// Creates an attachment from the given URL

@@ -1236,11 +1236,10 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
     // MARK: - Internal
     
     func recoverWatchedChannel(completion: @escaping (Error?) -> Void) {
-        if cid != nil, isChannelAlreadyCreated {
-            startWatching(isInRecoveryMode: true, completion: completion)
-        } else {
-            synchronize(isInRecoveryMode: true, completion)
-        }
+        // Re-synchronize the channel payload into Core Data on reconnect instead of calling
+        // `startWatching` (which discards the returned messages and leaves a middle-message gap
+        // between pre-disconnect cache and post-reconnect live WS events).
+        synchronize(isInRecoveryMode: true, completion)
     }
     
     deinit {

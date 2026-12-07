@@ -65,7 +65,7 @@ class AttachmentQueueUploader: Worker {
     private let observer: ListDatabaseObserver<AttachmentDTO, AttachmentDTO>
     private let attachmentPostProcessor: UploadedAttachmentPostProcessor?
     private let attachmentUpdater = AnyAttachmentUpdater()
-    private let attachmentStorage = AttachmentStorage()
+    private let attachmentStorage: AttachmentStorage
     private let e2eePreparationCoordinator: E2eeAttachmentPreparationCoordinator?
     private let currentUserId: () -> UserId?
     private var e2eeTransferObserverId: UUID?
@@ -76,6 +76,7 @@ class AttachmentQueueUploader: Worker {
         database: DatabaseContainer,
         apiClient: APIClient,
         attachmentPostProcessor: UploadedAttachmentPostProcessor?,
+        attachmentStorageBaseURL: URL? = nil,
         e2eePreparationCoordinator: E2eeAttachmentPreparationCoordinator? = nil,
         currentUserId: @escaping () -> UserId? = { nil }
     ) {
@@ -86,6 +87,7 @@ class AttachmentQueueUploader: Worker {
         )
         
         self.attachmentPostProcessor = attachmentPostProcessor
+        self.attachmentStorage = AttachmentStorage(baseURL: attachmentStorageBaseURL)
         self.e2eePreparationCoordinator = e2eePreparationCoordinator
         self.currentUserId = currentUserId
 
@@ -93,6 +95,26 @@ class AttachmentQueueUploader: Worker {
 
         startObservingE2eeTransfers()
         startObserving()
+    }
+
+    /// Re-fetches pending attachments persisted from another process (e.g. Share Extension)
+    /// into the shared App Group Core Data store while the main app was already alive.
+    func refreshCrossProcessPendingUploads() {
+        database.backgroundReadOnlyContext.perform { [weak self] in
+            guard let self else { return }
+            self.database.backgroundReadOnlyContext.refreshAllObjects()
+            do {
+                try self.observer.startObserving()
+                let changes = self.observer.items.map {
+                    ListChange.insert($0, index: .init(item: 0, section: 0))
+                }
+                if !changes.isEmpty {
+                    self.handleChanges(changes: changes)
+                }
+            } catch {
+                log.error("[ATTACHMENT_UPLOAD] state=cross_process_refresh_failed \(PrivacySafeLogMetadata.errorFields(error))")
+            }
+        }
     }
 
     deinit {
@@ -1070,12 +1092,14 @@ final class AttachmentStorage {
 
     private let fileManager: FileManager
     private let baseURL: URL
+    private let legacyBaseURL: URL
 
     init(fileManager: FileManager = .default, baseURL: URL? = nil) {
         self.fileManager = fileManager
         let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
-        self.baseURL = baseURL ?? documentsURL.appendingPathComponent(Constants.path)
+        self.legacyBaseURL = documentsURL.appendingPathComponent(Constants.path)
+        self.baseURL = baseURL ?? self.legacyBaseURL
         do {
             try fileManager.createDirectory(at: self.baseURL, withIntermediateDirectories: true)
         } catch {
@@ -1154,6 +1178,12 @@ final class AttachmentStorage {
         let attachmentId = [id.cid.rawValue, id.messageId, String(id.index)].joined(separator: "-")
         let fileId = "\(attachmentId).\(fileExtension)"
         let sandboxedURL = baseURL.appendingPathComponent(fileId)
+        if !fileExists(at: sandboxedURL), baseURL != legacyBaseURL {
+            let legacyURL = legacyBaseURL.appendingPathComponent(fileId)
+            if fileExists(at: legacyURL) {
+                return legacyURL
+            }
+        }
         return sandboxedURL
     }
 

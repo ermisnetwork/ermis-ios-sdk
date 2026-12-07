@@ -460,9 +460,10 @@ class ChannelUpdater: Worker {
                     ?? ((result.error as? ClientError)?.underlyingError as? ErmisApiError),
                    apiError.type == .alreadyIsMember
                     || apiError.message.contains("member_already_exists_or_invited") {
+                    let attributedPending = userIds.count == 1 ? userIds.sorted() : []
                     finishNonMlsAdd(
                         ClientError.AddMembersAlreadyInvitedOrExisting(
-                            pendingUserIds: userIds.sorted(),
+                            pendingUserIds: attributedPending,
                             activeMemberUserIds: [],
                             underlyingError: apiError
                         )

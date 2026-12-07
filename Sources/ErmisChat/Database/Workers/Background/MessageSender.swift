@@ -118,6 +118,29 @@ class MessageSender: Worker {
         }
     }
 
+    /// Re-fetches pending outgoing messages persisted from another process (e.g. Share Extension)
+    /// into the shared App Group Core Data store while the main app was already alive.
+    func refreshCrossProcessPendingMessages() {
+        sendingDispatchQueue.async { [weak self] in
+            guard let self else { return }
+            self.database.backgroundReadOnlyContext.perform { [weak self] in
+                guard let self else { return }
+                self.database.backgroundReadOnlyContext.refreshAllObjects()
+                do {
+                    try self.observer.startObserving()
+                    let changes = self.observer.items.map {
+                        ListChange.insert($0, index: .init(item: 0, section: 0))
+                    }
+                    if !changes.isEmpty {
+                        self.handleChanges(changes: changes)
+                    }
+                } catch {
+                    log.error("Failed to refresh cross-process MessageSender queue. \(error)")
+                }
+            }
+        }
+    }
+
     func handleChanges(changes: [ListChange<MessageDTO>]) {
         // Convert changes to a dictionary of requests by their cid
         var newRequests: [ChannelId: [MessageSendingQueue.SendRequest]] = [:]

@@ -473,7 +473,7 @@ public class ErmisClient {
         )
         e2eeAttachmentTransferCoordinator?.start()
 
-        if let userId = currentUserId {
+        if config.shouldInitializeMls, let userId = currentUserId {
             do {
                 try mlsClient.setup(with: userId)
                 authenticationRepository.configureDeviceIdStore(mlsClient.deviceIdStore)
@@ -543,11 +543,13 @@ public class ErmisClient {
         self.setProjecId(token.projectId)
         // First-connection delegates and queued token waiters can start work immediately.
         // Bind the native installation first so HTTP/WS use its canonical device ID.
-        do {
-            try mlsClient.setup(with: token.userId)
-            authenticationRepository.configureDeviceIdStore(mlsClient.deviceIdStore)
-        } catch {
-            log.error("Failed to initialize MLS: \(error)")
+        if config.shouldInitializeMls {
+            do {
+                try mlsClient.setup(with: token.userId)
+                authenticationRepository.configureDeviceIdStore(mlsClient.deviceIdStore)
+            } catch {
+                log.error("Failed to initialize MLS: \(error)")
+            }
         }
         authenticationRepository.update(token: token, userInfo: userInfo)
     }
@@ -1080,6 +1082,7 @@ public class ErmisClient {
                 database: databaseContainer,
                 apiClient: apiClient,
                 attachmentPostProcessor: config.uploadedAttachmentPostProcessor,
+                attachmentStorageBaseURL: config.localAttachmentsStorageFolderURL,
                 e2eePreparationCoordinator: e2eeAttachmentTransferCoordinator.map {
                     E2eeAttachmentPreparationCoordinator(
                         transferCoordinator: $0,
@@ -1089,6 +1092,22 @@ public class ErmisClient {
                 currentUserId: { [weak self] in self?.currentUserId }
             )
         ]
+    }
+
+    /// Refreshes cross-process Core Data observers so pending messages and attachments staged
+    /// by the Share Extension into the shared App Group container start uploading immediately.
+    public func resumePendingSharedUploads() {
+        guard config.isClientInActiveMode else { return }
+        databaseContainer.viewContext.perform { [weak self] in
+            self?.databaseContainer.viewContext.refreshAllObjects()
+        }
+        for worker in backgroundWorkers {
+            if let uploader = worker as? AttachmentQueueUploader {
+                uploader.refreshCrossProcessPendingUploads()
+            } else if let sender = worker as? MessageSender {
+                sender.refreshCrossProcessPendingMessages()
+            }
+        }
     }
 
     func trackChannelController(_ channelController: ChannelController) {

@@ -252,4 +252,52 @@ final class AddMembersAlreadyInvitedRegressionTests: XCTestCase {
         XCTAssertNil(try f.mlsClient.membershipMutationStore().load(cid: f.cid.rawValue))
         XCTAssertTrue(reloaded.isOperational())
     }
+
+    func testRacingBellboyGenericErrorWithMixedBatchDoesNotMisclassifyAllTargetsAsPending() throws {
+        let f = try makeFixture(mlsEnabled: true)
+        defer { f.cleanup() }
+
+        let provider = try XCTUnwrap(f.mlsClient.provider)
+        let identity = try XCTUnwrap(f.mlsClient.identity)
+        let group = try Group.createWithCid(provider: provider, founder: identity, cid: f.cid.rawValue)
+        try group.saveState(provider: provider)
+
+        let peerProviderC = Provider()
+        let keyPackageC = try Identity(provider: peerProviderC, userId: "user-c").keyPackage(provider: peerProviderC)
+        let peerProviderD = Provider()
+        let keyPackageD = try Identity(provider: peerProviderD, userId: "user-d").keyPackage(provider: peerProviderD)
+
+        let epochBefore = try f.mlsClient.loadGroup(with: f.cid.rawValue).epoch()
+        try f.e2e.prepareMembershipAdd(
+            cid: f.cid,
+            targets: ["user-c", "user-d"],
+            ghosts: [],
+            keyPackages: [keyPackageC, keyPackageD]
+        )
+
+        f.e2e.membershipMutationSender = { _, settle in
+            settle(ErmisApiError(
+                type: .inputNotCorrect,
+                statusCode: 400,
+                message: "member_already_exists_or_invited: target members already exist or have a pending invite in this channel"
+            ))
+        }
+
+        let done = expectation(description: "mixed batch server rejection avoids misattribution")
+        var capturedError: Error?
+        try f.e2e.resumeMembershipMutation(cid: f.cid) { error in
+            capturedError = error
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+
+        let typed = try XCTUnwrap(capturedError as? ClientError.AddMembersAlreadyInvitedOrExisting)
+        XCTAssertEqual(typed.pendingUserIds, [])
+        XCTAssertEqual(typed.activeMemberUserIds, [])
+
+        let reloaded = try f.mlsClient.loadGroup(with: f.cid.rawValue)
+        XCTAssertFalse(reloaded.hasPendingCommit())
+        XCTAssertEqual(reloaded.epoch(), epochBefore)
+        XCTAssertNil(try f.mlsClient.membershipMutationStore().load(cid: f.cid.rawValue))
+    }
 }
