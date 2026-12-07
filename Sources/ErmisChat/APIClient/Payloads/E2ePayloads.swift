@@ -615,6 +615,126 @@ public struct ScopeSyncCursorPayload: Codable, Equatable {
         case createdAt = "created_at"
         case eventId = "event_id"
     }
+
+    /// Compares cursors by exact RFC3339 instant (nanosecond precision) and then
+    /// case-insensitive `event_id`. Fails closed (`false`) if either timestamp cannot
+    /// be parsed, avoiding ASCII ordering bugs such as `'.' < 'Z'` when comparing
+    /// `.001Z` against whole-second `Z` timestamps.
+    public func isStrictlyAfter(_ other: ScopeSyncCursorPayload) -> Bool {
+        guard let lhs = Self.parseRFC3339Timestamp(createdAt),
+              let rhs = Self.parseRFC3339Timestamp(other.createdAt) else {
+            return false
+        }
+        if lhs.seconds != rhs.seconds {
+            return lhs.seconds > rhs.seconds
+        }
+        if lhs.nanoseconds != rhs.nanoseconds {
+            return lhs.nanoseconds > rhs.nanoseconds
+        }
+        return eventId.lowercased() > other.eventId.lowercased()
+    }
+
+    private static func parseRFC3339Timestamp(_ raw: String) -> (seconds: Int64, nanoseconds: Int32)? {
+        let bytes = Array(raw.utf8)
+        // Minimum RFC3339 timestamp: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes)
+        guard bytes.count >= 20 else { return nil }
+
+        func digit(_ index: Int) -> Int64? {
+            guard index < bytes.count else { return nil }
+            let byte = bytes[index]
+            guard byte >= 48 && byte <= 57 else { return nil }
+            return Int64(byte - 48)
+        }
+
+        func parseDigits(start: Int, count: Int) -> Int64? {
+            var value: Int64 = 0
+            for offset in 0..<count {
+                guard let d = digit(start + offset) else { return nil }
+                value = value * 10 + d
+            }
+            return value
+        }
+
+        guard bytes[4] == 45, bytes[7] == 45, // '-'
+              (bytes[10] == 84 || bytes[10] == 116 || bytes[10] == 32), // 'T', 't', or ' '
+              bytes[13] == 58, bytes[16] == 58, // ':'
+              let year = parseDigits(start: 0, count: 4),
+              let month = parseDigits(start: 5, count: 2),
+              let day = parseDigits(start: 8, count: 2),
+              let hour = parseDigits(start: 11, count: 2),
+              let minute = parseDigits(start: 14, count: 2),
+              let second = parseDigits(start: 17, count: 2) else {
+            return nil
+        }
+
+        guard month >= 1 && month <= 12,
+              hour >= 0 && hour <= 23,
+              minute >= 0 && minute <= 59,
+              second >= 0 && second <= 60 else {
+            return nil
+        }
+
+        let isLeapYear = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        let maxDay: Int64
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+        case 4, 6, 9, 11: maxDay = 30
+        case 2: maxDay = isLeapYear ? 29 : 28
+        default: return nil
+        }
+        guard day >= 1 && day <= maxDay else { return nil }
+
+        var cursor = 19
+        var nanoseconds: Int32 = 0
+        if cursor < bytes.count && bytes[cursor] == 46 { // '.'
+            cursor += 1
+            let fracStart = cursor
+            var scale: Int32 = 100_000_000
+            while cursor < bytes.count, let d = digit(cursor) {
+                if scale > 0 {
+                    nanoseconds += Int32(d) * scale
+                    scale /= 10
+                }
+                cursor += 1
+            }
+            guard cursor > fracStart else { return nil }
+        }
+
+        guard cursor < bytes.count else { return nil }
+        let tzOffsetSeconds: Int64
+        let tzByte = bytes[cursor]
+        if tzByte == 90 || tzByte == 122 { // 'Z' or 'z'
+            cursor += 1
+            tzOffsetSeconds = 0
+        } else if tzByte == 43 || tzByte == 45 { // '+' or '-'
+            let sign: Int64 = tzByte == 43 ? 1 : -1
+            guard cursor + 6 == bytes.count,
+                  bytes[cursor + 3] == 58,
+                  let tzHour = parseDigits(start: cursor + 1, count: 2),
+                  let tzMinute = parseDigits(start: cursor + 4, count: 2),
+                  tzHour <= 23, tzMinute <= 59 else {
+                return nil
+            }
+            cursor += 6
+            tzOffsetSeconds = sign * (tzHour * 3600 + tzMinute * 60)
+        } else {
+            return nil
+        }
+        guard cursor == bytes.count else { return nil }
+
+        let days = daysFromCivil(year: year, month: month, day: day)
+        let utcSeconds = days * 86_400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds
+        return (utcSeconds, nanoseconds)
+    }
+
+    private static func daysFromCivil(year: Int64, month: Int64, day: Int64) -> Int64 {
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
+    }
 }
 
 /// Top-level response for POST /v1/e2ee/scope_sync.
@@ -720,11 +840,16 @@ struct E2eSyncChannelPayload: Decodable {
     /// Composite cursor to resend on the next sync for this scope. Echo it back verbatim.
     /// Present when the scope returned events; may be absent for an empty scope result.
     let nextCursor: ScopeSyncCursorPayload?
+    /// Explicit server attestation that an empty `has_more` page came from bounded filtered
+    /// scanning and did not encounter an unmaterialized fresh payload, so `nextCursor` is safe
+    /// to persist and advance. Older servers omit this field (decoded as `false`, fail-closed).
+    let filteredCursorSafe: Bool
 
     enum CodingKeys: String, CodingKey {
         case events
         case hasMore = "has_more"
         case nextCursor = "next_cursor"
+        case filteredCursorSafe = "filtered_cursor_safe"
     }
 
     init(from decoder: Decoder) throws {
@@ -732,6 +857,7 @@ struct E2eSyncChannelPayload: Decodable {
         events = try container.decodeIfPresent([E2eSyncEventEnvelope].self, forKey: .events) ?? []
         hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
         nextCursor = try container.decodeIfPresent(ScopeSyncCursorPayload.self, forKey: .nextCursor)
+        filteredCursorSafe = try container.decodeIfPresent(Bool.self, forKey: .filteredCursorSafe) ?? false
     }
 }
 

@@ -878,6 +878,10 @@ class E2eRepository: EventsControllerDelegate {
     /// MLS group scopes waiting for a successful `scope_sync` to reconcile a detected realtime
     /// `msg_seq` gap or missing-row race before resuming direct WS decryption. Guarded by `syncLock`.
     private var realtimeGapScopes: Set<String> = []
+    /// Bounded retry counter for `realtimeGapScopes` when a gap-recovery `scope_sync` fails
+    /// transiently (e.g. HTTP 503 or socket reconnect) so live decryption recovers in-session
+    /// without requiring a cold app restart. Guarded by `syncLock`.
+    private var realtimeGapRetryAttempts: [String: Int] = [:]
     /// Canonical `msg_seq` remembered for deferred WS messages so post-sync `reDecryptPendingMessages`
     /// can advance the contiguous anchor after decrypting without re-triggering gap detection.
     /// Guarded by `syncLock`.
@@ -1490,6 +1494,10 @@ class E2eRepository: EventsControllerDelegate {
                     subsystems: .mls
                 )
                 self.blockDurableScope(groupCid.rawValue, eventId: mlsEvent.protocolEnvelope?.eventId, error: error)
+                if mlsProtocol.type == .commit || mlsProtocol.type == .externalCommit {
+                    self.markRealtimeScopeDeferred(groupCid.rawValue, gap: true)
+                    self.performE2eChannelSync(cid: groupCid)
+                }
 
             }
         }
@@ -1540,6 +1548,9 @@ class E2eRepository: EventsControllerDelegate {
             try durableInboxStore.markRecoveredCommitApplied(accountId: account, scopeCid: scope.rawValue,
                 eventId: envelope.eventId)
         }
+        syncLock.lock()
+        deferredRealtimeScopes.remove(scope.rawValue)
+        syncLock.unlock()
         reDecryptPendingMessages(in: scope)
     }
 
@@ -1976,11 +1987,13 @@ class E2eRepository: EventsControllerDelegate {
             realtimeContiguousMsgSeqByCid.removeValue(forKey: rawCid)
             deferredRealtimeScopes.remove(rawCid)
             realtimeGapScopes.remove(rawCid)
+            realtimeGapRetryAttempts.removeValue(forKey: rawCid)
             clearRealtimeMsgSeqAnchorsLocked(forScope: rawCid)
         }
         if let scope {
             deferredRealtimeScopes.remove(scope)
             realtimeGapScopes.remove(scope)
+            realtimeGapRetryAttempts.removeValue(forKey: scope)
             clearRealtimeMsgSeqAnchorsLocked(forScope: scope)
         }
         syncLock.unlock()
@@ -2004,6 +2017,9 @@ class E2eRepository: EventsControllerDelegate {
         let shouldDrain = deferredRealtimeScopes.remove(scopeCid) != nil
         syncLock.unlock()
         guard shouldDrain, let scope = try? ChannelId(cid: scopeCid) else { return }
+        syncLock.lock()
+        deferredRealtimeScopes.remove(scope.rawValue)
+        syncLock.unlock()
         reDecryptPendingMessages(in: scope)
     }
 
@@ -2096,10 +2112,14 @@ class E2eRepository: EventsControllerDelegate {
             return
         }
         guard generation >= 0, UInt64(generation) == (mlsClient.loadGenerationMarker(cid: scope.rawValue)?.generation ?? 0) else {
+            rememberDeferredRealtimeMsgSeq(canonicalMessageSequence, messageId: messageId)
+            markRealtimeScopeDeferred(scope.rawValue)
             deferred(.generationMismatch)
             return
         }
         guard epoch >= 0, let group = try? mlsClient.loadGroup(with: scope.rawValue), UInt64(epoch) <= group.epoch() else {
+            rememberDeferredRealtimeMsgSeq(canonicalMessageSequence, messageId: messageId)
+            markRealtimeScopeDeferred(scope.rawValue)
             deferred(.groupEpochUnavailable)
             return
         }
@@ -3258,7 +3278,8 @@ class E2eRepository: EventsControllerDelegate {
                         self.scheduleDurableDrain(cid: cid, cidString: cid.rawValue, resetProtocolBlock: true)
                         let barrier = BlockOperation { completion() }
                         self.enqueueGroupOperation(barrier, cidString: cid.rawValue)
-                    } else if page.hasMore, let next = page.nextCursor, next != cursor {
+                    } else if page.hasMore, let next = page.nextCursor, next.isStrictlyAfter(cursor),
+                              (!page.events.isEmpty || page.filteredCursorSafe) {
                         self.replayRetainedCommits(cid: cid, generation: generation, targetEpoch: targetEpoch,
                             cursor: next, pagesRemaining: pagesRemaining - 1, completion: completion)
                     } else {
@@ -4744,13 +4765,25 @@ class E2eRepository: EventsControllerDelegate {
                         log.info("mls_scope_trace stage=protocol_received cid=\(cidString) event_id=\(event.eventId) created_at=\(event.createdAtRaw)", subsystems: .mls)
                     }
                 }
+                let allowFilteredNextCursor: Bool = {
+                    guard channelPayload.events.isEmpty,
+                          channelPayload.hasMore,
+                          channelPayload.filteredCursorSafe,
+                          let nextCursor = channelPayload.nextCursor else { return false }
+                    if let original = cursors[cidString] {
+                        return nextCursor.isStrictlyAfter(original)
+                    }
+                    return true
+                }()
                 let persisted = try self.durableInboxStore.persistPage(
                     accountId: accountId,
                     scopeCid: cidString,
                     events: channelPayload.events,
                     hasMore: channelPayload.hasMore,
-                    nextCursor: channelPayload.nextCursor
+                    nextCursor: channelPayload.nextCursor,
+                    allowFilteredNextCursor: allowFilteredNextCursor
                 )
+                nextRetries.removeValue(forKey: cidString)
                 self.emitDurableInboxTelemetry(persisted.backlog)
                 if let fetchCursor = persisted.fetchCursor {
                     nextCursors[cidString] = fetchCursor
@@ -4786,7 +4819,6 @@ class E2eRepository: EventsControllerDelegate {
                     MlsIncomingTrace.record(.scopePageFailed, uuid: diagnosticId, ciphertext: nil, error: error)
                 }
                 if case .invalidPagination = error as? E2eeDurableInboxError,
-                   channelPayload.nextCursor != nil,
                    let original = cursors[cidString],
                    (materializationRetries[cidString] ?? 0) < 3 {
                     retryCursors[cidString] = original
@@ -5123,11 +5155,21 @@ class E2eRepository: EventsControllerDelegate {
         pendingSyncCompletions.removeAll()
         for scopeCid in delivered {
             realtimeGapScopes.remove(scopeCid)
+            realtimeGapRetryAttempts.removeValue(forKey: scopeCid)
             clearRealtimeMsgSeqAnchorsLocked(forScope: scopeCid)
         }
         let candidateDeferredScopes = deferredRealtimeScopes.filter { scopeCid in
             guard !pending.contains(scopeCid), !realtimeGapScopes.contains(scopeCid) else { return false }
             return delivered.contains(scopeCid) || !completedCids.contains(scopeCid)
+        }
+        var gapRetriesToSchedule: [(String, TimeInterval)] = []
+        for scopeCid in completedCids where realtimeGapScopes.contains(scopeCid) && !pending.contains(scopeCid) {
+            let attempts = realtimeGapRetryAttempts[scopeCid] ?? 0
+            if attempts < 3 {
+                realtimeGapRetryAttempts[scopeCid] = attempts + 1
+                let delay = TimeInterval(2 << attempts)
+                gapRetriesToSchedule.append((scopeCid, delay))
+            }
         }
         syncLock.unlock()
 
@@ -5164,6 +5206,17 @@ class E2eRepository: EventsControllerDelegate {
 
         for scopeCid in candidateDeferredScopes {
             drainDeferredRealtimeScopeIfReady(scopeCid)
+        }
+        for (scopeCid, delay) in gapRetriesToSchedule {
+            guard let cid = try? ChannelId(cid: scopeCid) else { continue }
+            syncThrottleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.syncLock.lock()
+                let stillGapped = self.realtimeGapScopes.contains(scopeCid)
+                self.syncLock.unlock()
+                guard stillGapped else { return }
+                self.performE2eChannelSync(cid: cid)
+            }
         }
 
         guard !pending.isEmpty else { return }
@@ -7465,8 +7518,13 @@ class E2eRepository: EventsControllerDelegate {
                 do { try self.markMembershipEpochStale(cid: cid) } catch { result = error }
             } else if let error, record.action == "add", Self.isMembershipAlreadyExistsOrInvited(error) {
                 try? self.abortRejectedMembershipMutation(cid: cid, expectedCommit: record.commit)
+                // Only attribute the generic server error to a specific user when the batch had a
+                // single target. For multi-user batches the backend error does not identify which
+                // target conflicted, so leave `pendingUserIds` empty rather than misclassifying
+                // un-invited targets.
+                let attributedPending = record.targets.count == 1 ? record.targets : []
                 result = ClientError.AddMembersAlreadyInvitedOrExisting(
-                    pendingUserIds: record.targets,
+                    pendingUserIds: attributedPending,
                     activeMemberUserIds: [],
                     underlyingError: error
                 )
@@ -9310,7 +9368,7 @@ class E2eRepository: EventsControllerDelegate {
         syncLock.lock(); unverifiedLiveSyncScopes.removeAll(); successfulSyncScopes.removeAll(); pendingSyncReadinessScopes.removeAll()
         liveSyncCoverage.removeAll(); scopeSyncDemand.removeAll(); successfulSyncDemand.removeAll(); activeSyncMembershipDates.removeAll()
         realtimeContiguousMsgSeqByCid.removeAll(); realtimeObservedCidsByScope.removeAll()
-        deferredRealtimeScopes.removeAll(); realtimeGapScopes.removeAll(); deferredRealtimeMsgSeqByMessageId.removeAll()
+        deferredRealtimeScopes.removeAll(); realtimeGapScopes.removeAll(); realtimeGapRetryAttempts.removeAll(); deferredRealtimeMsgSeqByMessageId.removeAll()
         syncLock.unlock()
         bootstrapQueue.reset()
         syncThrottleQueue.async { [weak self] in

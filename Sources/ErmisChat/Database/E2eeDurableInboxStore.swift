@@ -82,14 +82,18 @@ final class E2eeDurableInboxStore {
         scopeCid: String,
         events: [E2eSyncEventEnvelope],
         hasMore: Bool,
-        nextCursor: ScopeSyncCursorPayload?
+        nextCursor: ScopeSyncCursorPayload?,
+        allowFilteredNextCursor: Bool = false
     ) throws -> PersistPageResult {
         guard !hasMore || nextCursor != nil else {
             throw E2eeDurableInboxError.invalidPagination(scopeCid: scopeCid)
         }
         // An index pointer can become visible before its event payload. Advancing through
-        // an empty/incomplete page would permanently skip that application ciphertext.
-        if let nextCursor, !events.contains(where: {
+        // an empty/incomplete page would permanently skip that application ciphertext unless
+        // the server explicitly attested that bounded filtered scanning produced an empty
+        // `has_more` page whose cursor is safe to persist (`allowFilteredNextCursor == true`).
+        let canUseFilteredNextCursor = allowFilteredNextCursor && events.isEmpty && hasMore
+        if !canUseFilteredNextCursor, let nextCursor, !events.contains(where: {
             $0.eventId.lowercased() == nextCursor.eventId.lowercased() && $0.createdAtRaw == nextCursor.createdAt
         }) {
             throw E2eeDurableInboxError.invalidPagination(scopeCid: scopeCid)

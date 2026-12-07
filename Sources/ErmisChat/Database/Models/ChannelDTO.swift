@@ -463,6 +463,27 @@ extension NSManagedObjectContext {
         dto.reads.subtracting(reads).forEach { delete($0) }
         dto.reads = reads
 
+        // Guard against middle-message gaps when a channel list or watched-channel refresh
+        // brings a newer multi-message page while stale older messages remain cached before
+        // the incoming window (even if one or more newer realtime messages overlap the page).
+        // Detaching the stale pre-gap window lets upward pagination backfill the missing
+        // middle contiguously from the server without dropping older-page pagination results.
+        if dto.saveMessage, payload.messages.count > 1,
+           let payloadOldest = payload.messages.min(by: { $0.createdAt < $1.createdAt }) {
+            let existingRemote = dto.messages.filter { !$0.isLocalOnly }
+            if !existingRemote.isEmpty {
+                let existingIds = Set(existingRemote.map(\.id))
+                let payloadIds = Set(payload.messages.map(\.id))
+                let existingBefore = existingRemote.filter {
+                    !payloadIds.contains($0.id) && $0.createdAt.bridgeDate < payloadOldest.createdAt
+                }
+                if !existingBefore.isEmpty, !existingIds.contains(payloadOldest.id) {
+                    dto.messages = dto.messages.subtracting(existingBefore)
+                    dto.oldestMessageAt = payloadOldest.createdAt.bridgeDate
+                }
+            }
+        }
+
         var savedMessagesById: [MessageId: MessageDTO] = [:]
         try payload.messages.forEach {
             let message = try saveMessage(payload: $0, channelDTO: dto, syncOwnReactions: true, cache: cache)

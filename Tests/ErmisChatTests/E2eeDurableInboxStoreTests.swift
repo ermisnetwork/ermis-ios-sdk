@@ -717,6 +717,38 @@ final class E2eeDurableInboxStoreTests: XCTestCase {
         }
     }
 
+    func testFilteredEmptyPageAllowsAdvancingNextCursorWhenExplicitlyPermitted() throws {
+        let store = E2eeDurableInboxStore(database: try makeDatabase())
+        let advanced = ScopeSyncCursorPayload(
+            createdAt: "2026-08-06T10:05:00.000000Z",
+            eventId: "33333333-3333-4333-8333-333333333333"
+        )
+
+        // Default strict contract still rejects an unreferenced nextCursor when events is empty.
+        XCTAssertThrowsError(
+            try store.persistPage(
+                accountId: accountId,
+                scopeCid: scopeCid,
+                events: [],
+                hasMore: true,
+                nextCursor: advanced
+            )
+        ) {
+            XCTAssertEqual($0 as? E2eeDurableInboxError, .invalidPagination(scopeCid: scopeCid))
+        }
+
+        // Filtered-page advancement is permitted once materialization retries are exhausted.
+        _ = try store.persistPage(
+            accountId: accountId,
+            scopeCid: scopeCid,
+            events: [],
+            hasMore: true,
+            nextCursor: advanced,
+            allowFilteredNextCursor: true
+        )
+        XCTAssertEqual(try store.fetchCursor(accountId: accountId, scopeCid: scopeCid), advanced)
+    }
+
     func testBacklogWarningSnapshotAtSoftThreshold() throws {
         let store = E2eeDurableInboxStore(
             database: try makeDatabase(),
@@ -1775,6 +1807,82 @@ final class E2eeDurableInboxStoreTests: XCTestCase {
         XCTAssertThrowsError(try store.markApplied(accountId: accountId, scopeCid: scopeCid, envelope: changed, preJoinEncryptedUpdateGeneration: 0))
         XCTAssertEqual(try store.applyCursor(accountId: accountId, scopeCid: scopeCid)?.eventId, first.eventId)
         try store.markApplied(accountId: accountId, scopeCid: scopeCid, envelope: edit, preJoinEncryptedUpdateGeneration: 0)
+    }
+
+    func testScopeSyncCursorPayloadOrdersFractionalSecondsByInstant() {
+        let wholeSecond = ScopeSyncCursorPayload(
+            createdAt: "2026-12-07T00:00:00Z",
+            eventId: "ffffffff-ffff-4fff-8fff-ffffffffffff"
+        )
+        let oneMilliLater = ScopeSyncCursorPayload(
+            createdAt: "2026-12-07T00:00:00.001Z",
+            eventId: "00000000-0000-4000-8000-000000000000"
+        )
+        XCTAssertTrue(oneMilliLater.isStrictlyAfter(wholeSecond))
+        XCTAssertFalse(wholeSecond.isStrictlyAfter(oneMilliLater))
+
+        let nano1 = ScopeSyncCursorPayload(createdAt: "2026-12-07T00:00:00.000000001Z", eventId: "z")
+        let nano2 = ScopeSyncCursorPayload(createdAt: "2026-12-07T00:00:00.000000002Z", eventId: "a")
+        XCTAssertTrue(nano2.isStrictlyAfter(nano1))
+        XCTAssertFalse(nano1.isStrictlyAfter(nano2))
+
+        let utcZero = ScopeSyncCursorPayload(createdAt: "2026-12-07T00:00:00Z", eventId: "aaaa")
+        let offsetSameInstantHigherId = ScopeSyncCursorPayload(createdAt: "2026-12-07T07:00:00.000+07:00", eventId: "bbbb")
+        XCTAssertTrue(offsetSameInstantHigherId.isStrictlyAfter(utcZero))
+        XCTAssertFalse(utcZero.isStrictlyAfter(offsetSameInstantHigherId))
+
+        let malformed = ScopeSyncCursorPayload(createdAt: "not-a-timestamp", eventId: "ffff")
+        XCTAssertFalse(malformed.isStrictlyAfter(wholeSecond))
+        XCTAssertFalse(wholeSecond.isStrictlyAfter(malformed))
+    }
+
+    func testAllowFilteredNextCursorOnlyAppliesToEmptyHasMorePagesAndDecodesFlag() throws {
+        let legacyJSON = """
+        {"events":[],"has_more":true,"next_cursor":{"created_at":"2026-12-07T00:00:00.001Z","event_id":"11111111-1111-4111-8111-111111111111"}}
+        """
+        let legacyPayload = try JSONDecoder.default.decode(E2eSyncChannelPayload.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(legacyPayload.filteredCursorSafe)
+
+        let attestedJSON = """
+        {"events":[],"has_more":true,"next_cursor":{"created_at":"2026-12-07T00:00:00.001Z","event_id":"11111111-1111-4111-8111-111111111111"},"filtered_cursor_safe":true}
+        """
+        let attestedPayload = try JSONDecoder.default.decode(E2eSyncChannelPayload.self, from: Data(attestedJSON.utf8))
+        XCTAssertTrue(attestedPayload.filteredCursorSafe)
+
+        let database = try makeDatabase()
+        let store = E2eeDurableInboxStore(database: database)
+        let first = try envelope(eventId: "11111111-1111-4111-8111-111111111111", createdAt: "2026-12-07T00:00:00Z")
+        let unseen = ScopeSyncCursorPayload(createdAt: "2026-12-07T00:00:00.001Z", eventId: "22222222-2222-4222-8222-222222222222")
+
+        // Non-empty page must NEVER bypass cursor membership even if allowFilteredNextCursor is true.
+        XCTAssertThrowsError(try store.persistPage(
+            accountId: accountId,
+            scopeCid: scopeCid,
+            events: [first],
+            hasMore: true,
+            nextCursor: unseen,
+            allowFilteredNextCursor: true
+        ))
+        // Terminal empty page (hasMore == false) must also fail closed.
+        XCTAssertThrowsError(try store.persistPage(
+            accountId: accountId,
+            scopeCid: scopeCid,
+            events: [],
+            hasMore: false,
+            nextCursor: unseen,
+            allowFilteredNextCursor: true
+        ))
+        // Empty hasMore == true page with explicit attestation advances fetchCursor.
+        let persisted = try store.persistPage(
+            accountId: accountId,
+            scopeCid: scopeCid,
+            events: [],
+            hasMore: true,
+            nextCursor: unseen,
+            allowFilteredNextCursor: true
+        )
+        XCTAssertEqual(persisted.fetchCursor, unseen)
+        XCTAssertEqual(try store.fetchCursor(accountId: accountId, scopeCid: scopeCid), unseen)
     }
 
 }
