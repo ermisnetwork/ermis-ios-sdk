@@ -1546,7 +1546,8 @@ final class E2eeDurableInboxStore {
         envelope: E2eSyncEventEnvelope,
         preservingFailure: Bool = false,
         installedWelcomeDeviceId: String? = nil,
-        preJoinEncryptedUpdateGeneration: Int? = nil
+        preJoinEncryptedUpdateGeneration: Int? = nil,
+        allowUnrecoverableCryptoFailure: Bool = false
     ) throws {
         try database.writeAndWait { context in
             guard let context = context as? NSManagedObjectContext else {
@@ -1594,7 +1595,9 @@ final class E2eeDurableInboxStore {
                 event.applicationDisposition = E2eeApplicationDisposition.preJoinHistorical.rawValue
             } else if case .messageUpdated(let update) = envelope.event,
                       let bytes = update.message.encryptedData {
-                try Self.validateCaptionUpdateProof(update, bytes: bytes, scopeCid: scopeCid, context: context)
+                if !(preservingFailure && allowUnrecoverableCryptoFailure) {
+                    try Self.validateCaptionUpdateProof(update, bytes: bytes, scopeCid: scopeCid, context: context)
+                }
             }
 
             event.appliedAt = Date().bridgeDate

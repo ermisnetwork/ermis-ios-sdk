@@ -3863,6 +3863,557 @@ final class FirstLoginReadinessTests: XCTestCase {
         XCTAssertNil(preservedStdSeq)
     }
 
+    /// Reproduces `BUG-IOS-REALTIME-SKIP-BEFORE-SYNC-01` (cold launch during inventory bootstrap):
+    /// `ConnectionStatusUpdated(.connected)` fires while `sessionProgress.isInventoryBootstrapDeferred`
+    /// is true, so `performE2eSync` defers into `bootstrapQueue` (`isSyncing == false`). Live WS
+    /// messages `#16...#20` arrive BEFORE `scope_sync` starts. The post-connect sync barrier MUST
+    /// defer `#16...#20` without advancing OpenMLS's sender ratchet; once inventory finishes and
+    /// `scope_sync` replays `#1...#15`, all 20 messages MUST decrypt with 0 repair issues.
+    func testColdStartLiveWsBeforeDeferredFullSyncDoesNotAdvanceRatchetPastOfflineBacklog() throws {
+        let cid = "team:project:ios-bug5-cold-start-defer"
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let rootPayload = try payload([row(cid)])
+        let channel = rootPayload.channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let base = try XCTUnwrap(formatter.date(from: "2026-12-04T08:01:00.000Z"))
+        var events: [[String: Any]] = []
+        var ids: [String] = []
+        for index in 1...20 {
+            let msgId = String(format: "00000000-0000-4000-8000-%012d", 1100 + index)
+            let at = formatter.string(from: base.addingTimeInterval(Double(index) * 0.1))
+            let event = try peer.message(msgId, at: at, text: "cold-start-\(index)", msgSeq: UInt64(index))
+            events.append(event)
+            ids.append(msgId)
+        }
+        // Server `/sync` snapshot holds missed offline backlog #1...#15; #16...#20 arrive live on WS.
+        f.api.events[cid] = Array(events.prefix(15))
+
+        // Begin cold-start inventory bootstrap BEFORE WS connects so `performE2eSync` is deferred.
+        let ticket = try XCTUnwrap(f.repo.beginSessionInventory())
+        let connDone = expectation(description: "connected processed")
+        f.center.process(ConnectionStatusUpdated(webSocketConnectionState: .connected(connectionId: "conn-cold-1"))) {
+            connDone.fulfill()
+        }
+        wait(for: [connDone], timeout: 5)
+
+        // Live WS delivers #16...#20 (>10 out_of_order_tolerance ahead of #1) BEFORE sync even starts!
+        for idx in 15..<20 {
+            try injectSocket(events[idx], into: f)
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        XCTAssertFalse(
+            hasPlaintext(f, id: ids[15], text: "cold-start-16"),
+            "Live WS #16 must remain deferred until post-connect scope_sync completes"
+        )
+
+        // Finish inventory -> triggers deferred full sync -> durable inbox applies #1...#15 -> #16...#20 drain.
+        f.repo.completeSessionInventory(ticket, roots: rootPayload, userId: user, projectId: "project", retry: {})
+
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == ids[14]
+                && self.hasPlaintext(f, id: ids[19], text: "cold-start-20")
+        }
+
+        for idx in 0..<20 {
+            var text: String?
+            f.db.backgroundReadOnlyContext.performAndWait {
+                text = MessageDecryptDTO.load(messageId: ids[idx], context: f.db.backgroundReadOnlyContext)?.text
+            }
+            XCTAssertEqual(text, "cold-start-\(idx + 1)", "Message #\(idx + 1) must decrypt cleanly")
+        }
+        let repairs = repairIssues(in: f, scopeCid: cid)
+        XCTAssertTrue(repairs.isEmpty, "Expected 0 repair issues, got \(repairs.map { "\($0.category):\($0.details ?? "")" })")
+    }
+
+    /// Reproduces `BUG-IOS-REALTIME-SKIP-BEFORE-SYNC-01` across disconnect/reconnect with two topics
+    /// sharing one parent MLS group: before disconnect, topic B receives `msg_seq = 1`. While offline,
+    /// peer sends 15 messages to topic A (advancing the shared MLS ratchet by 15 generations). Upon
+    /// reconnect, live WS delivers topic B `msg_seq = 2` (contiguous with topic B's pre-disconnect
+    /// `msg_seq = 1`!) before post-connect `scope_sync` finishes. The connection-epoch barrier MUST
+    /// defer topic B `msg_seq = 2` so all 15 topic A messages survive and decrypt cleanly.
+    func testReconnectCrossTopicLiveWsDoesNotSkipSharedGroupRatchetBeforeSync() throws {
+        let parentCid = "team:project:ios-bug5-parent"
+        let topicACid = "topic:project:ios-bug5-topic-a"
+        let topicBCid = "topic:project:ios-bug5-topic-b"
+        let peer = try Peer(parentCid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+
+        let parentRow = row(parentCid)
+        let topicARow: [String: Any] = [
+            "channel": [
+                "cid": topicACid, "id": "ios-bug5-topic-a", "type": "topic", "project_id": "project",
+                "parent_cid": parentCid, "e2ee_group_id": parentCid, "mls_enabled": true, "mls_epoch": 1,
+                "created_at": joinTime, "updated_at": joinTime
+            ],
+            "membership": ["user": ["id": user, "project_id": "project"], "channel_role": "member", "created_at": joinTime],
+            "members": [["user": ["id": user, "project_id": "project"], "channel_role": "member", "created_at": joinTime]]
+        ]
+        let topicBRow: [String: Any] = [
+            "channel": [
+                "cid": topicBCid, "id": "ios-bug5-topic-b", "type": "topic", "project_id": "project",
+                "parent_cid": parentCid, "e2ee_group_id": parentCid, "mls_enabled": true, "mls_epoch": 1,
+                "created_at": joinTime, "updated_at": joinTime
+            ],
+            "membership": ["user": ["id": user, "project_id": "project"], "channel_role": "member", "created_at": joinTime],
+            "members": [["user": ["id": user, "project_id": "project"], "channel_role": "member", "created_at": joinTime]]
+        ]
+
+        let f = try fixture(rows: [parentRow], topics: [topicARow, topicBRow], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: parentCid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channelsPayload = try payload([parentRow, topicARow, topicBRow])
+        try f.db.writeAndWait { session in
+            for ch in channelsPayload.channels {
+                let dto = try session.saveChannel(payload: ch, query: nil, cache: nil)
+                dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+                dto.mlsFirstDecryptableEpoch = 1
+            }
+        }
+
+        func makeTopicMessage(_ id: String, targetCid: String, at: String, text: String, msgSeq: UInt64) throws -> [String: Any] {
+            var ev = try peer.message(id, at: at, text: text, msgSeq: msgSeq)
+            var data = try XCTUnwrap(ev["data"] as? [String: Any])
+            data["cid"] = targetCid
+            data["e2ee_group_id"] = parentCid
+            ev["data"] = data
+            return ev
+        }
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let base = try XCTUnwrap(formatter.date(from: "2026-12-04T08:02:00.000Z"))
+
+        // Initial connect & empty sync so conn-1 is synced.
+        f.api.events[parentCid] = []
+        let conn1 = expectation(description: "conn-1")
+        f.center.process(ConnectionStatusUpdated(webSocketConnectionState: .connected(connectionId: "conn-1"))) { conn1.fulfill() }
+        wait(for: [conn1], timeout: 5)
+        awaitState(f) { f.api.synced.contains(where: { $0.contains(parentCid) }) }
+
+        // Topic B receives msg_seq = 1 live while connected (anchors topic B seq = 1).
+        let b1Id = "00000000-0000-4000-8000-000000001201"
+        let b1Ev = try makeTopicMessage(b1Id, targetCid: topicBCid, at: formatter.string(from: base), text: "topicB-1", msgSeq: 1)
+        try injectSocket(b1Ev, into: f)
+        awaitState(f) { self.hasPlaintext(f, id: b1Id, text: "topicB-1") }
+
+        // Disconnect!
+        let disc = expectation(description: "disconnected")
+        f.center.process(ConnectionStatusUpdated(webSocketConnectionState: .disconnected(source: .serverInitiated(error: nil)))) { disc.fulfill() }
+        wait(for: [disc], timeout: 5)
+
+        // While offline, peer sends 15 messages to topic A (advancing shared ratchet by 15!)
+        // and then topic B msg_seq = 2 (contiguous with topic B's old seq = 1!).
+        var topicAEvents: [[String: Any]] = []
+        var topicAIds: [String] = []
+        for idx in 1...15 {
+            let msgId = String(format: "00000000-0000-4000-8000-%012d", 1300 + idx)
+            let at = formatter.string(from: base.addingTimeInterval(Double(idx) * 0.1))
+            topicAEvents.append(try makeTopicMessage(msgId, targetCid: topicACid, at: at, text: "topicA-\(idx)", msgSeq: UInt64(idx)))
+            topicAIds.append(msgId)
+        }
+        let b2Id = "00000000-0000-4000-8000-000000001202"
+        let b2Ev = try makeTopicMessage(b2Id, targetCid: topicBCid, at: formatter.string(from: base.addingTimeInterval(5.0)), text: "topicB-2", msgSeq: 2)
+
+        f.api.events[parentCid] = topicAEvents
+        f.api.holdSyncScope = parentCid
+
+        // Reconnect! `performE2eSync` is throttled (2s window) and/or held; live WS delivers topicB-2 IMMEDIATELY!
+        let conn2 = expectation(description: "conn-2")
+        f.center.process(ConnectionStatusUpdated(webSocketConnectionState: .connected(connectionId: "conn-2"))) { conn2.fulfill() }
+        wait(for: [conn2], timeout: 5)
+
+        try injectSocket(b2Ev, into: f)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        XCTAssertFalse(
+            hasPlaintext(f, id: b2Id, text: "topicB-2"),
+            "Cross-topic live WS msg_seq=2 after reconnect MUST defer until post-connect scope_sync completes"
+        )
+
+        // Wait for throttled reconnect sync to reach the held HTTP call, then release it.
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.syncReply != nil }
+        f.api.lock.lock()
+        let reply = f.api.syncReply
+        f.api.syncReply = nil
+        f.api.holdSyncScope = nil
+        f.api.lock.unlock()
+        reply?()
+
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: parentCid)?.eventId) == topicAIds[14]
+                && self.hasPlaintext(f, id: b2Id, text: "topicB-2")
+        }
+
+        for idx in 0..<15 {
+            var text: String?
+            f.db.backgroundReadOnlyContext.performAndWait {
+                text = MessageDecryptDTO.load(messageId: topicAIds[idx], context: f.db.backgroundReadOnlyContext)?.text
+            }
+            XCTAssertEqual(text, "topicA-\(idx + 1)", "Topic A message #\(idx + 1) must survive reconnect")
+        }
+        XCTAssertTrue(hasPlaintext(f, id: b2Id, text: "topicB-2"))
+        let repairs = repairIssues(in: f, scopeCid: parentCid)
+        XCTAssertTrue(repairs.isEmpty, "Expected 0 repair issues, got \(repairs.map { "\($0.category):\($0.details ?? "")" })")
+    }
+
+    /// Reproduces `BUG-IOS-BATCH-DRAIN-STALE-CIPHERTEXT-BLOCKS-SCOPE-01`:
+    /// When `POST /channels/.../query` has already persisted `MessageDTO` with a newer edited
+    /// ciphertext before `scope_sync` replays the original pre-edit `application` event followed by
+    /// the `message_updated` event, `drainApplicationBatchIfPossible` MUST catch
+    /// `E2eCachedAttachmentsError.staleCiphertext`, advance the OpenMLS ratchet + durable inbox
+    /// cursor past the pre-edit event without blocking the scope, and let `message_updated` save
+    /// the final edited plaintext cleanly.
+    func testScopeSyncBatchDrainHandlesPreSeededNewerEditedCiphertextWithoutBlockingScope() throws {
+        let cid = "team:project:ios-bug8-stale-edit-drain"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+
+        let editMsgId = "00000000-0000-4000-8000-000000001401"
+        let followUpId = "00000000-0000-4000-8000-000000001402"
+        let updateEventId = "00000000-0000-4000-8000-000000001499"
+
+        let origApp = try peer.message(editMsgId, at: "2026-12-04T08:01:01.000Z", text: "edit-original", msgSeq: 1)
+        let editedCipher = try peer.group.createMessage(
+            provider: peer.provider,
+            sender: peer.identity,
+            plaintext: try JSONEncoder().encode(E2ePayload(text: "edit-final", attachments: [], stickerUrl: nil))
+        )
+        try peer.group.saveState(provider: peer.provider)
+        let followUpApp = try peer.message(followUpId, at: "2026-12-04T08:01:03.000Z", text: "after-edit-msg", msgSeq: 2)
+
+        let updateEvent: [String: Any] = [
+            "event_id": updateEventId,
+            "created_at": "2026-12-04T08:01:02.000Z",
+            "type": "message_updated",
+            "cid": cid,
+            "parent_cid": cid,
+            "data": [
+                "event_seq": 2,
+                "created_at": "2026-12-04T08:01:02.000Z",
+                "user": ["id": "fixture-peer", "project_id": "project"],
+                "message": [
+                    "id": editMsgId,
+                    "cid": cid,
+                    "type": "regular",
+                    "content_type": "mls",
+                    "text": "",
+                    "created_at": "2026-12-04T08:01:01.000Z",
+                    "updated_at": "2026-12-04T08:01:02.000Z",
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "mls_ciphertext": editedCipher.base64EncodedString(),
+                    "mls_epoch": peer.group.epoch(),
+                    "group_generation": 0,
+                    "e2ee_group_id": cid,
+                    "msg_seq": 1
+                ]
+            ]
+        ]
+
+        // Pre-seed MessageDTO with the NEWER edited ciphertext (simulating REST `POST /query`).
+        let editedWsEvent: [String: Any] = [
+            "type": "message.new",
+            "cid": cid,
+            "message": [
+                "id": editMsgId,
+                "cid": cid,
+                "type": "regular",
+                "text": "",
+                "mls_ciphertext": editedCipher.base64EncodedString(),
+                "mls_epoch": peer.group.epoch(),
+                "user": ["id": "fixture-peer", "project_id": "project"],
+                "created_at": "2026-12-04T08:01:01.000Z",
+                "updated_at": "2026-12-04T08:01:02.000Z"
+            ],
+            "user": ["id": "fixture-peer", "project_id": "project"],
+            "created_at": "2026-12-04T08:01:01.000Z"
+        ]
+        // Persist pre-seeded edited MessageDTO directly (without triggering realtime decrypt).
+        try f.db.writeAndWait { session in
+            let row = try session.saveMessage(
+                payload: try JSONDecoder.ermis.decode(
+                    MessagePayload.self,
+                    from: JSONSerialization.data(withJSONObject: editedWsEvent["message"]!)
+                ),
+                for: id,
+                syncOwnReactions: false,
+                cache: nil
+            )
+            row.encryptedData = editedCipher
+        }
+
+        // Now scope_sync delivers [origApp, updateEvent, followUpApp].
+        f.api.events[cid] = [origApp, updateEvent, followUpApp]
+        f.repo.performE2eChannelSync(cid: id)
+
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        func hasDecryptText(_ messageId: String, expected: String) -> Bool {
+            var actual: String?
+            f.db.backgroundReadOnlyContext.performAndWait {
+                actual = MessageDecryptDTO.load(messageId: messageId, context: f.db.backgroundReadOnlyContext)?.text
+            }
+            return actual == expected
+        }
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == followUpId
+                && self.hasPlaintext(f, id: editMsgId, text: "edit-final")
+                && hasDecryptText(followUpId, expected: "after-edit-msg")
+        }
+
+        XCTAssertTrue(hasPlaintext(f, id: editMsgId, text: "edit-final"))
+        XCTAssertTrue(hasDecryptText(followUpId, expected: "after-edit-msg"))
+        let repairs = repairIssues(in: f, scopeCid: cid)
+        XCTAssertTrue(repairs.isEmpty, "Expected 0 repair issues, got \(repairs.map { "\($0.category):\($0.details ?? "")" })")
+    }
+
+    /// BUG-IOS-INPLACE-EDITED-APP-BURNS-RATCHET-KEY-01 (BUG #9A):
+    /// Bellboy `/v1/e2ee/scope_sync` returns the mutated-in-place `messages`-table row for an
+    /// `application` event (`updated_at > created_at`, carrying the NEWER edited ciphertext)
+    /// BEFORE the subsequent `message_updated` event carrying the IDENTICAL edited ciphertext.
+    /// If local `MessageDTO` still holds the OLDER pre-edit ciphertext (from live WS `message.new`),
+    /// `drainApplicationBatchIfPossible` MUST promote `MessageDTO.encryptedData` & `updatedAt`
+    /// before calling `saveMessageDecrypt` so the edited plaintext is cached under the edited
+    /// ciphertext hash — otherwise `saveMessageDecrypt` throws `staleCiphertext`, discards the
+    /// plaintext after OpenMLS consumed its one-time ratchet key, and the subsequent
+    /// `message_updated` hits `SecretReuseError` + `captionUpdateProofMissing`, permanently
+    /// bricking the channel.
+    func testScopeSyncBatchDrainPromotesNewerInPlaceEditedApplicationRowAndCachesPlaintextForMessageUpdated() throws {
+        let cid = "team:project:ios-bug9a-inplace-edit"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+
+        let editMsgId = "00000000-0000-4000-8000-000000001501"
+        let followUpId = "00000000-0000-4000-8000-000000001502"
+        let updateEventId = "00000000-0000-4000-8000-000000001599"
+
+        let origCipher = try peer.group.createMessage(
+            provider: peer.provider,
+            sender: peer.identity,
+            plaintext: try JSONEncoder().encode(E2ePayload(text: "pre-edit-v1", attachments: [], stickerUrl: nil))
+        )
+        let editedCipher = try peer.group.createMessage(
+            provider: peer.provider,
+            sender: peer.identity,
+            plaintext: try JSONEncoder().encode(E2ePayload(text: "edited-v2-inplace", attachments: [], stickerUrl: nil))
+        )
+        try peer.group.saveState(provider: peer.provider)
+        let followUpApp = try peer.message(followUpId, at: "2026-12-04T08:02:03.000Z", text: "after-inplace-edit", msgSeq: 2)
+
+        // Pre-seed local MessageDTO with OLDER pre-edit ciphertext (simulating live WS `message.new` at t1).
+        let oldMsgJson: [String: Any] = [
+            "id": editMsgId,
+            "cid": cid,
+            "type": "regular",
+            "text": "",
+            "mls_ciphertext": origCipher.base64EncodedString(),
+            "mls_epoch": peer.group.epoch(),
+            "user": ["id": "fixture-peer", "project_id": "project"],
+            "created_at": "2026-12-04T08:02:01.000Z",
+            "updated_at": "2026-12-04T08:02:01.000Z"
+        ]
+        try f.db.writeAndWait { session in
+            let row = try session.saveMessage(
+                payload: try JSONDecoder.ermis.decode(
+                    MessagePayload.self,
+                    from: JSONSerialization.data(withJSONObject: oldMsgJson)
+                ),
+                for: id,
+                syncOwnReactions: false,
+                cache: nil
+            )
+            row.encryptedData = origCipher
+        }
+
+        // Bellboy mutated-in-place `application` event (created_at=t1, updated_at=t2 > t1, EDITED ciphertext).
+        let inPlaceEditedApp: [String: Any] = [
+            "event_id": editMsgId,
+            "created_at": "2026-12-04T08:02:01.000Z",
+            "type": "application",
+            "cid": cid,
+            "parent_cid": cid,
+            "data": [
+                "id": editMsgId,
+                "cid": cid,
+                "type": "regular",
+                "content_type": "mls",
+                "text": "",
+                "created_at": "2026-12-04T08:02:01.000Z",
+                "updated_at": "2026-12-04T08:02:02.000Z",
+                "user": ["id": "fixture-peer", "project_id": "project"],
+                "mls_ciphertext": editedCipher.base64EncodedString(),
+                "mls_epoch": peer.group.epoch(),
+                "group_generation": 0,
+                "e2ee_group_id": cid,
+                "msg_seq": 1
+            ]
+        ]
+        // Subsequent `message_updated` carrying the EXACT SAME edited ciphertext!
+        let updateEvent: [String: Any] = [
+            "event_id": updateEventId,
+            "created_at": "2026-12-04T08:02:02.000Z",
+            "type": "message_updated",
+            "cid": cid,
+            "parent_cid": cid,
+            "data": [
+                "event_seq": 2,
+                "created_at": "2026-12-04T08:02:02.000Z",
+                "user": ["id": "fixture-peer", "project_id": "project"],
+                "message": [
+                    "id": editMsgId,
+                    "cid": cid,
+                    "type": "regular",
+                    "content_type": "mls",
+                    "text": "",
+                    "created_at": "2026-12-04T08:02:01.000Z",
+                    "updated_at": "2026-12-04T08:02:02.000Z",
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "mls_ciphertext": editedCipher.base64EncodedString(),
+                    "mls_epoch": peer.group.epoch(),
+                    "group_generation": 0,
+                    "e2ee_group_id": cid,
+                    "msg_seq": 1
+                ]
+            ]
+        ]
+
+        f.api.events[cid] = [inPlaceEditedApp, updateEvent, followUpApp]
+        f.repo.performE2eChannelSync(cid: id)
+
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        func hasDecryptText(_ messageId: String, expected: String) -> Bool {
+            var actual: String?
+            f.db.backgroundReadOnlyContext.performAndWait {
+                actual = MessageDecryptDTO.load(messageId: messageId, context: f.db.backgroundReadOnlyContext)?.text
+            }
+            return actual == expected
+        }
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == followUpId
+                && self.hasPlaintext(f, id: editMsgId, text: "edited-v2-inplace")
+                && hasDecryptText(followUpId, expected: "after-inplace-edit")
+        }
+
+        XCTAssertTrue(hasPlaintext(f, id: editMsgId, text: "edited-v2-inplace"))
+        XCTAssertTrue(hasDecryptText(followUpId, expected: "after-inplace-edit"))
+        let repairs = repairIssues(in: f, scopeCid: cid)
+        XCTAssertTrue(repairs.isEmpty, "Expected 0 repair issues, got \(repairs.map { "\($0.category):\($0.details ?? "")" })")
+    }
+
+    /// BUG-IOS-UNRECOVERABLE-MESSAGE-UPDATED-BLOCKS-SCOPE-01 (BUG #9B):
+    /// If a single encrypted `message_updated` suffers a terminal MLS crypto failure
+    /// (e.g. corrupted ciphertext or already-consumed ratchet key), `E2eRepository` must
+    /// record a repair issue and advance the durable inbox cursor past that one event so
+    /// subsequent messages and commits drain cleanly instead of permanently bricking the scope.
+    func testScopeSyncUnrecoverableCryptoFailureOnMessageUpdatedAdvancesCursorWithoutBlockingScope() throws {
+        let cid = "team:project:ios-bug9b-unrecoverable-edit"
+        let id = try ChannelId(cid: cid)
+        let peer = try Peer(cid)
+        let joinTime = "2026-12-04T08:00:00.000Z"
+        let f = try fixture(rows: [row(cid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: joinTime)
+            _ = try client.joinWithWelcome(cid: cid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let channel = try payload([row(cid)]).channels[0]
+        try f.db.writeAndWait { session in
+            let dto = try session.saveChannel(payload: channel, query: nil, cache: nil)
+            dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-12-04T08:00:00Z")?.bridgeDate
+            dto.mlsFirstDecryptableEpoch = 1
+        }
+
+        let badMsgId = "00000000-0000-4000-8000-000000001601"
+        let badUpdateId = "00000000-0000-4000-8000-000000001699"
+        let followUpId = "00000000-0000-4000-8000-000000001602"
+        let followUpApp = try peer.message(followUpId, at: "2026-12-04T08:03:03.000Z", text: "after-corrupt-edit", msgSeq: 2)
+
+        let corruptUpdate: [String: Any] = [
+            "event_id": badUpdateId,
+            "created_at": "2026-12-04T08:03:02.000Z",
+            "type": "message_updated",
+            "cid": cid,
+            "parent_cid": cid,
+            "data": [
+                "event_seq": 2,
+                "created_at": "2026-12-04T08:03:02.000Z",
+                "user": ["id": "fixture-peer", "project_id": "project"],
+                "message": [
+                    "id": badMsgId,
+                    "cid": cid,
+                    "type": "regular",
+                    "content_type": "mls",
+                    "text": "",
+                    "created_at": "2026-12-04T08:03:01.000Z",
+                    "updated_at": "2026-12-04T08:03:02.000Z",
+                    "user": ["id": "fixture-peer", "project_id": "project"],
+                    "mls_ciphertext": Data([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]).base64EncodedString(),
+                    "mls_epoch": peer.group.epoch(),
+                    "group_generation": 0,
+                    "e2ee_group_id": cid,
+                    "msg_seq": 1
+                ]
+            ]
+        ]
+
+        f.api.events[cid] = [corruptUpdate, followUpApp]
+        f.repo.performE2eChannelSync(cid: id)
+
+        let inbox = E2eeDurableInboxStore(database: f.db)
+        func hasDecryptText(_ messageId: String, expected: String) -> Bool {
+            var actual: String?
+            f.db.backgroundReadOnlyContext.performAndWait {
+                actual = MessageDecryptDTO.load(messageId: messageId, context: f.db.backgroundReadOnlyContext)?.text
+            }
+            return actual == expected
+        }
+        awaitState(f) {
+            (try? inbox.applyCursor(accountId: self.user, scopeCid: cid)?.eventId) == followUpId
+                && hasDecryptText(followUpId, expected: "after-corrupt-edit")
+        }
+
+        XCTAssertTrue(hasDecryptText(followUpId, expected: "after-corrupt-edit"))
+        let repairs = repairIssues(in: f, scopeCid: cid)
+        XCTAssertEqual(repairs.count, 1, "Expected exactly 1 repair issue recorded for the corrupt edit")
+    }
+
     private func repairIssues(in f: Fixture, scopeCid: String) -> [(category: String, details: String?)] {
         var rows: [(category: String, details: String?)] = []
         f.db.backgroundReadOnlyContext.performAndWait {

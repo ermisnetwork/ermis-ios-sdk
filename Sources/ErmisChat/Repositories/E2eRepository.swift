@@ -360,6 +360,11 @@ final class E2eeBootstrapQueue {
         return true
     }
 
+    func hasPendingWorkOrFullSync(for cidRaw: String, inventoryLoading: Bool) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return inventoryLoading || fullSyncRequested || admitted[cidRaw] != nil
+    }
+
     /// Called only after dequeue has drained join preparation, before claiming transport.
     func takeFullSyncRequest() -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -852,10 +857,20 @@ class E2eRepository: EventsControllerDelegate {
     private var liveSyncCoverage: [String: LiveSyncCoverage] = [:]
     private var scopeSyncDemand: [String: ScopeSyncDemand] = [:]
     private var successfulSyncDemand: [String: UUID] = [:]
+    private var successfulSyncConnectionEpochs: [String: UInt64] = [:]
     private var activeSyncMembershipDates: [String: Date] = [:]
     private var successfulSyncScopes: Set<String> = []
     private var pendingSyncReadinessScopes: Set<String> = []
     private var activeSyncCompletions: [() -> Void] = []
+    private var pendingFullSyncAfterCurrent = false
+    private var fullSyncQueuedOnThrottle = false
+    /// Monotonic connection lifecycle epoch incremented on every `ConnectionStatusUpdated`
+    /// transition. While `> 0`, live WS decryption for a scope is gated until a `scope_sync`
+    /// started in the current connection epoch completes for that scope. Guarded by `syncLock`.
+    private var connectionSyncEpoch: UInt64 = 0
+    /// Highest `connectionSyncEpoch` for which each scope has completed durable `scope_sync`.
+    /// Guarded by `syncLock`.
+    private var postConnectSyncedEpochByScope: [String: UInt64] = [:]
     private let retainedReplayLock = NSLock()
     private var retainedReplayBlockedCids: Set<String> = []
     private var pendingInitialSyncCursorBatches: [[String: ScopeSyncCursorPayload]] = []
@@ -1075,6 +1090,9 @@ class E2eRepository: EventsControllerDelegate {
             }
             return enabled
         }) == true { return }
+        if let connection = event as? ConnectionStatusUpdated {
+            markConnectionLifecycleTransition()
+        }
         if E2eeFullSyncTriggerPolicy.shouldRunFullSync(for: event) {
             performE2eSync(trigger: "connection_established")
             if let connection = event as? ConnectionStatusUpdated,
@@ -1907,6 +1925,40 @@ class E2eRepository: EventsControllerDelegate {
         enqueueGroupOperation(op, cidString: scopeRaw)
     }
 
+    private func markConnectionLifecycleTransition() {
+        syncLock.lock()
+        connectionSyncEpoch &+= 1
+        postConnectSyncedEpochByScope.removeAll()
+        realtimeContiguousMsgSeqByCid.removeAll()
+        realtimeObservedCidsByScope.removeAll()
+        syncLock.unlock()
+    }
+
+    private func isRealtimeAwaitingPostConnectSync(_ scopeCid: String) -> Bool {
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        guard connectionSyncEpoch > 0 else { return false }
+        return (postConnectSyncedEpochByScope[scopeCid] ?? 0) < connectionSyncEpoch
+    }
+
+    private func shouldTriggerPostConnectScopedSync(scopeCid: String) -> Bool {
+        let bootstrapCoversScope = bootstrapQueue.hasPendingWorkOrFullSync(
+            for: scopeCid,
+            inventoryLoading: sessionProgress.isInventoryBootstrapDeferred
+        )
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        if bootstrapCoversScope
+            || fullSyncQueuedOnThrottle
+            || pendingFullSyncAfterCurrent
+            || realtimeGapScopes.contains(scopeCid)
+            || pendingChannelSyncCids.contains(scopeCid)
+            || (isSyncing && (activeSyncCids.isEmpty || activeSyncCids.contains(scopeCid))) {
+            return false
+        }
+        return true
+    }
+
     private func isRealtimeScopeSyncingOrPending(_ scopeCid: String) -> Bool {
         syncLock.lock()
         defer { syncLock.unlock() }
@@ -2002,7 +2054,10 @@ class E2eRepository: EventsControllerDelegate {
     private func drainDeferredRealtimeScopeIfReady(_ scopeCid: String) {
         syncLock.lock()
         let hasDeferred = deferredRealtimeScopes.contains(scopeCid)
-        let blockedBySync = realtimeGapScopes.contains(scopeCid)
+        let awaitingPostConnectSync = connectionSyncEpoch > 0
+            && (postConnectSyncedEpochByScope[scopeCid] ?? 0) < connectionSyncEpoch
+        let blockedBySync = awaitingPostConnectSync
+            || realtimeGapScopes.contains(scopeCid)
             || pendingChannelSyncCids.contains(scopeCid)
             || (isSyncing && (activeSyncCids.isEmpty || activeSyncCids.contains(scopeCid)))
         syncLock.unlock()
@@ -2052,9 +2107,20 @@ class E2eRepository: EventsControllerDelegate {
             deferred(.scopeUnavailable)
             return
         }
-        // Never allow live WebSocket application messages to overtake an in-flight scope sync,
-        // unapplied durable inbox events, or a detected `msg_seq` gap: advancing OpenMLS's sender
-        // ratchet >10 generations (`out_of_order_tolerance`) permanently evicts older message keys.
+        // Never allow live WebSocket application messages to overtake a cold-start/reconnect
+        // catch-up, an in-flight scope sync, unapplied durable inbox events, or a detected
+        // `msg_seq` gap: advancing OpenMLS's sender ratchet >10 generations
+        // (`out_of_order_tolerance`) permanently evicts older message keys.
+        if isRealtimeAwaitingPostConnectSync(scope.rawValue) {
+            rememberDeferredRealtimeMsgSeq(canonicalMessageSequence, messageId: messageId)
+            let needsScopedSync = shouldTriggerPostConnectScopedSync(scopeCid: scope.rawValue)
+            markRealtimeScopeDeferred(scope.rawValue, gap: needsScopedSync)
+            deferred(.scopeUnavailable)
+            if needsScopedSync {
+                performE2eChannelSync(cid: scope)
+            }
+            return
+        }
         if isRealtimeScopeSyncingOrPending(scope.rawValue) {
             rememberDeferredRealtimeMsgSeq(canonicalMessageSequence, messageId: messageId)
             markRealtimeScopeDeferred(scope.rawValue)
@@ -2255,7 +2321,8 @@ class E2eRepository: EventsControllerDelegate {
         cid: ChannelId,
         group: Group,
         receiveSource: E2eeAttachmentReceiveSource,
-        expectedEnvelope: E2eeReceivedMessageEnvelope? = nil
+        expectedEnvelope: E2eeReceivedMessageEnvelope? = nil,
+        incomingUpdatedAt: Date? = nil
     ) throws -> E2ePayload {
         let authenticatedPayload = try validatedPayload(
             processed.payload,
@@ -2265,35 +2332,61 @@ class E2eRepository: EventsControllerDelegate {
             expectedEnvelope: expectedEnvelope
         )
         let ciphertextHash = Data(SHA256.hash(data: encryptedData))
+        var supersededByNewerCiphertext = false
         try database.writeAndWait { session in
-            let savedDecrypt = try session.saveMessageDecrypt(
-                payload: authenticatedPayload,
-                messageId: messageId,
-                ciphertextHash: ciphertextHash
-            )
-            if let message = session.message(id: messageId) {
-                if message.encryptedData == nil {
-                    message.encryptedData = encryptedData
+            if receiveSource == .scopeSync,
+               let incomingUpdatedAt,
+               let message = session.message(id: messageId),
+               message.deletedAt == nil, !message.isHardDeleted, message.type != "deleted",
+               let existingCipher = message.encryptedData,
+               existingCipher != encryptedData,
+               incomingUpdatedAt > message.updatedAt.bridgeDate {
+                // Bellboy `/v1/e2ee/scope_sync` returns the mutated-in-place `messages`-table row
+                // carrying the newer edited ciphertext (`updated_at > message.updatedAt`). Promote
+                // `MessageDTO.encryptedData` before `saveMessageDecrypt` so we cache the decrypted
+                // edited plaintext instead of discarding it after OpenMLS consumed its ratchet key.
+                message.encryptedData = encryptedData
+                message.updatedAt = incomingUpdatedAt.bridgeDate
+            }
+            do {
+                let savedDecrypt = try session.saveMessageDecrypt(
+                    payload: authenticatedPayload,
+                    messageId: messageId,
+                    ciphertextHash: ciphertextHash
+                )
+                if let message = session.message(id: messageId) {
+                    if message.encryptedData == nil {
+                        message.encryptedData = encryptedData
+                    }
+                    if message.decryptedMessage == nil {
+                        message.decryptedMessage = savedDecrypt
+                    }
+                    message.text = authenticatedPayload.text
+                    message.forwardCid = authenticatedPayload.authenticatedMetadata?.forwardCid
                 }
-                if message.decryptedMessage == nil {
-                    message.decryptedMessage = savedDecrypt
-                }
-                message.text = authenticatedPayload.text
-                message.forwardCid = authenticatedPayload.authenticatedMetadata?.forwardCid
+            } catch E2eCachedAttachmentsError.staleCiphertext where receiveSource == .scopeSync {
+                // MessageDTO already holds a newer edited ciphertext (e.g. from REST query) or was
+                // deleted. Preserve the newer MessageDTO while still committing the OpenMLS ratchet
+                // advance so the subsequent `message_updated` / `message_deleted` event can apply.
+                supersededByNewerCiphertext = true
             }
         }
         log.info("[MLS] application_checkpoint stage=decoded_committed result=stored", subsystems: .mls)
-        MlsIncomingTrace.record(.decodedCacheSaved, uuid: messageId, ciphertext: encryptedData)
-        let diagnosticHash = ciphertextHash.map { String(format: "%02x", $0) }.joined()
-        log.info("mls_application_readback uuid=\(messageId.lowercased()) cipher_sha256=\(diagnosticHash) result=committed", subsystems: .mls)
+        if !supersededByNewerCiphertext {
+            MlsIncomingTrace.record(.decodedCacheSaved, uuid: messageId, ciphertext: encryptedData)
+            let diagnosticHash = ciphertextHash.map { String(format: "%02x", $0) }.joined()
+            log.info("mls_application_readback uuid=\(messageId.lowercased()) cipher_sha256=\(diagnosticHash) result=committed", subsystems: .mls)
+        }
         try mlsClient.saveState(of: group)
         log.info("[MLS] application_checkpoint stage=provider_saved result=stored", subsystems: .mls)
-        e2eeAttachmentReceiveCoordinator.hydratePreviews(
-            payload: authenticatedPayload,
-            messageId: messageId,
-            cid: cid,
-            source: receiveSource
-        )
+        if !supersededByNewerCiphertext {
+            e2eeAttachmentReceiveCoordinator.hydratePreviews(
+                payload: authenticatedPayload,
+                messageId: messageId,
+                cid: cid,
+                source: receiveSource
+            )
+        }
         return authenticatedPayload
     }
 
@@ -2514,6 +2607,9 @@ class E2eRepository: EventsControllerDelegate {
         }
         reconcilePendingGroupInfoRepairs()
         let owner = sessionProgress.owner
+        syncLock.lock()
+        fullSyncQueuedOnThrottle = true
+        syncLock.unlock()
         syncThrottleQueue.async { [weak self] in
             guard let self, self.sessionProgress.owns(owner) else { return }
             let now = Date()
@@ -2526,7 +2622,7 @@ class E2eRepository: EventsControllerDelegate {
                         guard let self, self.sessionProgress.owns(owner) else { return }
                         self.pendingSyncWorkItem = nil
                         self.lastSyncTriggeredAt = Date()
-                        self.performE2eSyncNow(trigger: trigger)
+                        self.performE2eSyncNow(trigger: trigger, clearThrottleQueueFlag: true)
                     }
                     self.pendingSyncWorkItem = item
                     self.syncThrottleQueue.asyncAfter(
@@ -2537,21 +2633,30 @@ class E2eRepository: EventsControllerDelegate {
                 }
             }
             self.lastSyncTriggeredAt = now
-            self.performE2eSyncNow(trigger: trigger)
+            self.performE2eSyncNow(trigger: trigger, clearThrottleQueueFlag: true)
         }
     }
 
     /// Fetches all missed E2EE events for every MLS-enabled channel since the last known cursor,
     /// applying protocol messages and decrypting application messages in order.
-    private func performE2eSyncNow(trigger: String, completion: (() -> Void)? = nil) {
+    private func performE2eSyncNow(
+        trigger: String,
+        completion: (() -> Void)? = nil,
+        clearThrottleQueueFlag: Bool = false
+    ) {
         syncLock.lock()
+        if clearThrottleQueueFlag {
+            fullSyncQueuedOnThrottle = false
+        }
         guard !isSyncing else {
+            pendingFullSyncAfterCurrent = true
             if let completion { pendingSyncCompletions.append(completion) }
             syncLock.unlock()
             log.debug("[E2eSync] mode=full state=coalesced trigger=\(trigger)", subsystems: .mls)
             return
         }
         isSyncing = true
+        pendingFullSyncAfterCurrent = false
         syncProgressTicket = sessionProgress.begin("preparing")
         syncIncludesStandard = true
         standardSyncFinishing = false
@@ -2595,6 +2700,7 @@ class E2eRepository: EventsControllerDelegate {
         self.activeSyncMembershipDates = membershipDates
         self.unverifiedLiveSyncScopes.formUnion(cursors.keys)
         self.successfulSyncScopes.removeAll()
+        self.successfulSyncConnectionEpochs.removeAll()
         self.pendingSyncReadinessScopes.removeAll()
         self.syncLock.unlock()
         log.debug(
@@ -4608,6 +4714,7 @@ class E2eRepository: EventsControllerDelegate {
         activeSyncCids = cidStrings
         unverifiedLiveSyncScopes.formUnion(cidStrings)
         successfulSyncScopes.removeAll()
+        successfulSyncConnectionEpochs.removeAll()
         pendingSyncReadinessScopes.removeAll()
         if let completion { activeSyncCompletions = [completion] }
         syncLock.unlock()
@@ -4682,6 +4789,7 @@ class E2eRepository: EventsControllerDelegate {
         let owner = sessionProgress.owner
         syncLock.lock()
         let requestedDemands = Dictionary(uniqueKeysWithValues: cursors.keys.map { ($0, scopeSyncDemand[$0]?.id ?? owner) })
+        let requestedConnectionEpoch = connectionSyncEpoch
         syncLock.unlock()
         for (cid, cursor) in cursors {
             log.info("mls_scope_trace stage=requested cid=\(cid) event_id=\(cursor.eventId) created_at=\(cursor.createdAt)", subsystems: .mls)
@@ -4710,7 +4818,7 @@ class E2eRepository: EventsControllerDelegate {
                     switch result {
                     case .failure(let error):
                         self.syncLock.lock()
-                        self.successfulSyncScopes.removeAll(); self.pendingSyncReadinessScopes.removeAll()
+                        self.successfulSyncScopes.removeAll(); self.successfulSyncConnectionEpochs.removeAll(); self.pendingSyncReadinessScopes.removeAll()
                         self.syncLock.unlock()
                         log.error(
                             "[E2eSync] state=removed_cleanup_blocked " + PrivacySafeLogMetadata.errorFields(error),
@@ -4725,7 +4833,8 @@ class E2eRepository: EventsControllerDelegate {
                             self.syncPage(cursors: waiting, materializationRetries: materializationRetries)
                         } else {
                             self.applyScopeSyncPage(payload, accountId: accountId, owner: owner,
-                                requestedDemands: requestedDemands, cursors: cursors, materializationRetries: materializationRetries)
+                                requestedDemands: requestedDemands, requestedConnectionEpoch: requestedConnectionEpoch,
+                                cursors: cursors, materializationRetries: materializationRetries)
                         }
                     }
                 }
@@ -4734,7 +4843,8 @@ class E2eRepository: EventsControllerDelegate {
     }
 
     private func applyScopeSyncPage(_ payload: E2eSyncPayload, accountId: String, owner: UUID,
-                                    requestedDemands: [String: UUID], cursors: [String: ScopeSyncCursorPayload],
+                                    requestedDemands: [String: UUID], requestedConnectionEpoch: UInt64,
+                                    cursors: [String: ScopeSyncCursorPayload],
                                     materializationRetries: [String: Int]) {
         var nextCursors: [String: ScopeSyncCursorPayload] = [:]
         var failedScopes: Set<String> = []
@@ -4804,6 +4914,10 @@ class E2eRepository: EventsControllerDelegate {
                         self.pendingSyncReadinessScopes.insert(cidString)
                     }
                     self.successfulSyncDemand[cidString] = requestedDemands[cidString]
+                    self.successfulSyncConnectionEpochs[cidString] = max(
+                        self.successfulSyncConnectionEpochs[cidString] ?? 0,
+                        requestedConnectionEpoch
+                    )
                     self.syncLock.unlock()
                 }
             } catch {
@@ -5129,15 +5243,19 @@ class E2eRepository: EventsControllerDelegate {
         syncLock.lock()
         let completedCids = activeSyncCids
         let delivered = successfulSyncScopes, deliveredDemands = successfulSyncDemand
+        let deliveredConnectionEpochs = successfulSyncConnectionEpochs
         let memberships = activeSyncMembershipDates
         activeSyncMembershipDates.removeAll()
         successfulSyncDemand.removeAll()
+        successfulSyncConnectionEpochs.removeAll()
         unverifiedLiveSyncScopes.subtract(successfulSyncScopes)
         successfulSyncScopes.removeAll()
         pendingSyncReadinessScopes.removeAll()
         let progressTicket = syncProgressTicket
         syncProgressTicket = nil
         isSyncing = false
+        let runPendingFullSync = pendingFullSyncAfterCurrent
+        pendingFullSyncAfterCurrent = false
         syncIncludesStandard = false
         standardSyncFinishing = false
         activeSyncCids.removeAll()
@@ -5154,12 +5272,30 @@ class E2eRepository: EventsControllerDelegate {
         let pendingCompletions = pendingSyncCompletions
         pendingSyncCompletions.removeAll()
         for scopeCid in delivered {
+            if let syncedEpoch = deliveredConnectionEpochs[scopeCid], syncedEpoch > 0 {
+                postConnectSyncedEpochByScope[scopeCid] = max(
+                    postConnectSyncedEpochByScope[scopeCid] ?? 0,
+                    syncedEpoch
+                )
+            }
             realtimeGapScopes.remove(scopeCid)
             realtimeGapRetryAttempts.removeValue(forKey: scopeCid)
             clearRealtimeMsgSeqAnchorsLocked(forScope: scopeCid)
         }
+        if !runPendingFullSync && !fullSyncQueuedOnThrottle {
+            for scopeCid in completedCids where deferredRealtimeScopes.contains(scopeCid)
+                && !delivered.contains(scopeCid)
+                && !pending.contains(scopeCid)
+                && connectionSyncEpoch > 0
+                && (postConnectSyncedEpochByScope[scopeCid] ?? 0) < connectionSyncEpoch {
+                realtimeGapScopes.insert(scopeCid)
+            }
+        }
         let candidateDeferredScopes = deferredRealtimeScopes.filter { scopeCid in
-            guard !pending.contains(scopeCid), !realtimeGapScopes.contains(scopeCid) else { return false }
+            guard !pending.contains(scopeCid), !realtimeGapScopes.contains(scopeCid), !runPendingFullSync else { return false }
+            if connectionSyncEpoch > 0 && (postConnectSyncedEpochByScope[scopeCid] ?? 0) < connectionSyncEpoch {
+                return false
+            }
             return delivered.contains(scopeCid) || !completedCids.contains(scopeCid)
         }
         var gapRetriesToSchedule: [(String, TimeInterval)] = []
@@ -5219,6 +5355,21 @@ class E2eRepository: EventsControllerDelegate {
             }
         }
 
+        if runPendingFullSync {
+            let invitationPending = pending.filter {
+                (try? ChannelId(cid: $0)).map { bootstrapQueue.needsInvitationSync($0) } == true
+            }
+            if !invitationPending.isEmpty {
+                syncLock.lock()
+                pendingChannelSyncCids.formUnion(invitationPending)
+                syncLock.unlock()
+            }
+            log.debug("[E2eSync] Draining coalesced full sync", subsystems: .mls)
+            performE2eSyncNow(trigger: "coalesced_full_sync", completion: {
+                pendingCompletions.forEach { $0() }
+            })
+            return
+        }
         guard !pending.isEmpty else { return }
         log.debug("[E2eSync] Draining \(pending.count) queued channel sync(s)", subsystems: .mls)
         runSync(forCidStrings: pending, completion: {
@@ -5301,6 +5452,8 @@ class E2eRepository: EventsControllerDelegate {
     private func abortSync() {
         syncLock.lock()
         isSyncing = false
+        pendingFullSyncAfterCurrent = false
+        fullSyncQueuedOnThrottle = false
         activeSyncCids.removeAll()
         activeSyncCompletions.removeAll()
         pendingInitialSyncCursorBatches.removeAll()
@@ -5358,6 +5511,7 @@ class E2eRepository: EventsControllerDelegate {
             self.durableApplyLock.unlock()
             guard !blocked else { return }
             do {
+                _ = self.mlsClient.recoverPendingReceiveCheckpoint(cid: self.mlsGroupCid(for: cid).rawValue)
                 var attempts = 0
                 var observedPredecessors = Set<String>()
                 while attempts < 100 {
@@ -5641,24 +5795,49 @@ class E2eRepository: EventsControllerDelegate {
 
         do {
             // 1. Persist ALL decrypted plaintexts + mark plaintextPersisted=true in ONE Core Data transaction.
+            var supersededIds = Set<String>()
             if !decryptedItems.isEmpty {
                 let eventIds = decryptedItems.map(\.candidate.envelope.eventId)
                 try database.writeAndWait { session in
                     for item in decryptedItems {
-                        let savedDecrypt = try session.saveMessageDecrypt(
-                            payload: item.payload,
-                            messageId: item.candidate.data.id,
-                            ciphertextHash: item.ciphertextHash
-                        )
-                        if let message = session.message(id: item.candidate.data.id) {
-                            if message.encryptedData == nil {
-                                message.encryptedData = item.candidate.ciphertext
+                        if let incomingUpdatedAt = item.candidate.data.updatedAt,
+                           let message = session.message(id: item.candidate.data.id),
+                           message.deletedAt == nil, !message.isHardDeleted, message.type != "deleted",
+                           let existingCipher = message.encryptedData,
+                           existingCipher != item.candidate.ciphertext,
+                           incomingUpdatedAt > message.updatedAt.bridgeDate {
+                            // Bellboy `/v1/e2ee/scope_sync` returns the mutated-in-place `messages`-table
+                            // row carrying the newer edited ciphertext (`updated_at > message.updatedAt`).
+                            // Promote `MessageDTO.encryptedData` before `saveMessageDecrypt` so the
+                            // edited plaintext is cached under `item.ciphertextHash` (preventing a
+                            // `SecretReuseError` when the subsequent `message_updated` replays the
+                            // identical edited ciphertext).
+                            message.encryptedData = item.candidate.ciphertext
+                            message.updatedAt = incomingUpdatedAt.bridgeDate
+                        }
+                        do {
+                            let savedDecrypt = try session.saveMessageDecrypt(
+                                payload: item.payload,
+                                messageId: item.candidate.data.id,
+                                ciphertextHash: item.ciphertextHash
+                            )
+                            if let message = session.message(id: item.candidate.data.id) {
+                                if message.encryptedData == nil {
+                                    message.encryptedData = item.candidate.ciphertext
+                                }
+                                if message.decryptedMessage == nil {
+                                    message.decryptedMessage = savedDecrypt
+                                }
+                                message.text = item.payload.text
+                                message.forwardCid = item.payload.authenticatedMetadata?.forwardCid
                             }
-                            if message.decryptedMessage == nil {
-                                message.decryptedMessage = savedDecrypt
-                            }
-                            message.text = item.payload.text
-                            message.forwardCid = item.payload.authenticatedMetadata?.forwardCid
+                        } catch E2eCachedAttachmentsError.staleCiphertext {
+                            // MessageDTO already holds a newer edited ciphertext (e.g. from REST
+                            // query) or was deleted. Preserve the newer MessageDTO without
+                            // overwriting it, while still advancing the OpenMLS ratchet and durable
+                            // inbox cursor so the subsequent `message_updated` / `message_deleted`
+                            // event applies cleanly instead of blocking the entire scope.
+                            supersededIds.insert(item.candidate.data.id)
                         }
                     }
                     if let context = session as? NSManagedObjectContext {
@@ -5674,33 +5853,55 @@ class E2eRepository: EventsControllerDelegate {
                 }
             }
 
-            // 2. Save OpenMLS group ratchet state ONCE for the entire batch.
-            try mlsClient.saveState(of: group)
+            // 2. Capture pre-batch receive checkpoint, then save OpenMLS group ratchet state ONCE for the entire batch.
+            let checkpointCaptured = mlsClient.captureReceiveCheckpoint(cid: effectiveCid.rawValue, group: group)
+            var mlsStateSaved = false
+            do {
+                try mlsClient.saveState(of: group)
+                mlsStateSaved = true
 
-            // 3. Mark mlsStatePersisted + applied + advance applyCursor ONCE for the entire batch.
-            if !decryptedItems.isEmpty {
-                try durableInboxStore.markDecryptedApplicationsAndApplied(
-                    accountId: accountId,
-                    scopeCid: cidString,
-                    applications: decryptedItems.map(\.candidate.envelope)
-                )
+                // 3. Mark mlsStatePersisted + applied + advance applyCursor ONCE for the entire batch.
+                if !decryptedItems.isEmpty {
+                    try durableInboxStore.markDecryptedApplicationsAndApplied(
+                        accountId: accountId,
+                        scopeCid: cidString,
+                        applications: decryptedItems.map(\.candidate.envelope)
+                    )
+                }
+                if checkpointCaptured {
+                    mlsClient.commitReceiveCheckpoint(cid: effectiveCid.rawValue)
+                }
+            } catch {
+                if checkpointCaptured && mlsStateSaved {
+                    let rolledBack = mlsClient.rollbackReceiveCheckpointIfSafe(
+                        cid: effectiveCid.rawValue,
+                        group: group
+                    )
+                    log.warning(
+                        "[E2eSync] stage=receive_checkpoint_rollback scope=\(cidString) rolled_back=\(rolledBack)",
+                        subsystems: .mls
+                    )
+                }
+                throw error
             }
 
             // 4. Hydrate attachment previews & record contiguous msg_seq.
             let presentation = database.persistentStoreCoordinator.encryptedMessageStates
             for item in decryptedItems {
-                let key = EncryptedMessageStateStore.Key(
-                    cid: item.candidate.targetCid.rawValue,
-                    id: item.candidate.data.id,
-                    ciphertext: item.candidate.ciphertext
-                )
-                presentation.set(.encrypted, for: key)
-                e2eeAttachmentReceiveCoordinator.hydratePreviews(
-                    payload: item.payload,
-                    messageId: item.candidate.data.id,
-                    cid: item.candidate.targetCid,
-                    source: .scopeSync
-                )
+                if !supersededIds.contains(item.candidate.data.id) {
+                    let key = EncryptedMessageStateStore.Key(
+                        cid: item.candidate.targetCid.rawValue,
+                        id: item.candidate.data.id,
+                        ciphertext: item.candidate.ciphertext
+                    )
+                    presentation.set(.encrypted, for: key)
+                    e2eeAttachmentReceiveCoordinator.hydratePreviews(
+                        payload: item.payload,
+                        messageId: item.candidate.data.id,
+                        cid: item.candidate.targetCid,
+                        source: .scopeSync
+                    )
+                }
                 consumeDeferredRealtimeMsgSeq(messageId: item.candidate.data.id)
                 recordRealtimeContiguousMsgSeq(
                     item.candidate.data.canonicalMessageSequence,
@@ -5834,7 +6035,8 @@ class E2eRepository: EventsControllerDelegate {
                         accountId: accountId,
                         scopeCid: cidString,
                         envelope: event,
-                        preservingFailure: true
+                        preservingFailure: true,
+                        allowUnrecoverableCryptoFailure: isTerminalEncryptedUpdateCryptoFailure(event, error: error)
                     )
                     log.debug(
                         "[E2ESyncHealth] sync_health=repairing category=\(category)",
@@ -5866,6 +6068,24 @@ class E2eRepository: EventsControllerDelegate {
         if isKnownNonCryptoMetadata(event) { return true }
         if case .application(let application) = event.event { return !application.isSystemMessage }
         return false
+    }
+
+    private func isTerminalEncryptedUpdateCryptoFailure(
+        _ event: E2eSyncEventEnvelope,
+        error: Error
+    ) -> Bool {
+        guard case .messageUpdated(let update) = event.event,
+              update.message.encryptedData != nil else { return false }
+        switch error {
+        case MlsError.InvalidMessage,
+             MlsError.CryptoError,
+             MlsError.MessageAlreadyConsumed,
+             MlsError.DeserializationError,
+             MlsError.SerializationError:
+            return true
+        default:
+            return false
+        }
     }
 
     private func blockDurableScope(_ cidString: String, eventId: String?, error: Error) {
@@ -6224,7 +6444,8 @@ class E2eRepository: EventsControllerDelegate {
                     encryptedData: Data(mlsCiphertext),
                     cid: targetCid,
                     receiveSource: .scopeSync,
-                    expectedEnvelope: data.e2eeReceivedEnvelope
+                    expectedEnvelope: data.e2eeReceivedEnvelope,
+                    incomingUpdatedAt: data.updatedAt
                 )
                 consumeDeferredRealtimeMsgSeq(messageId: data.id)
                 recordRealtimeContiguousMsgSeq(data.canonicalMessageSequence, cid: targetCid, scope: effectiveCid)
@@ -6851,7 +7072,8 @@ class E2eRepository: EventsControllerDelegate {
         encryptedData: Data,
         cid: ChannelId,
         receiveSource: E2eeAttachmentReceiveSource,
-        expectedEnvelope: E2eeReceivedMessageEnvelope? = nil
+        expectedEnvelope: E2eeReceivedMessageEnvelope? = nil,
+        incomingUpdatedAt: Date? = nil
     ) throws -> E2ePayload {
         MlsIncomingTrace.record(.decryptStarted, uuid: messageId, ciphertext: encryptedData)
         let presentation = database.persistentStoreCoordinator.encryptedMessageStates
@@ -6860,6 +7082,7 @@ class E2eRepository: EventsControllerDelegate {
         do {
             let result = try decryptMessagePayloadBody(messageId: messageId, encryptedData: encryptedData,
                 cid: cid, receiveSource: receiveSource, expectedEnvelope: expectedEnvelope,
+                incomingUpdatedAt: incomingUpdatedAt,
                 beforeNative: { localEpoch, messageEpoch in
                     nativeAtExpectedEpoch = messageEpoch.map { $0 >= 0 && UInt64($0) == localEpoch } ?? false
                     if nativeAtExpectedEpoch { presentation.begin(key) }
@@ -6878,6 +7101,7 @@ class E2eRepository: EventsControllerDelegate {
         messageId: MessageId, encryptedData: Data, cid: ChannelId,
         receiveSource: E2eeAttachmentReceiveSource,
         expectedEnvelope: E2eeReceivedMessageEnvelope?,
+        incomingUpdatedAt: Date? = nil,
         beforeNative: (UInt64, Int64?) -> Void
     ) throws -> E2ePayload {
         // Re-check the DB cache — a prior operation may have populated it.
@@ -6912,7 +7136,8 @@ class E2eRepository: EventsControllerDelegate {
                     cid: cid,
                     group: group,
                     receiveSource: receiveSource,
-                    expectedEnvelope: expectedEnvelope
+                    expectedEnvelope: expectedEnvelope,
+                    incomingUpdatedAt: incomingUpdatedAt
                 )
                 return authenticatedPayload
             } catch {
@@ -6959,7 +7184,8 @@ class E2eRepository: EventsControllerDelegate {
             cid: cid,
             group: group,
             receiveSource: receiveSource,
-            expectedEnvelope: expectedEnvelope
+            expectedEnvelope: expectedEnvelope,
+            incomingUpdatedAt: incomingUpdatedAt
         )
         return authenticatedPayload
     }
@@ -9377,6 +9603,29 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
+    /// Retires a `.dispatched` / `.canceledDispatched` intent when the server explicitly proved
+    /// non-acceptance via a deterministic preflight rejection (e.g. HTTP 409 `stale_epoch` on
+    /// first-attempt `POST /message`, or HTTP 403/404/410), preventing permanent 256-slot
+    /// `ermis_send_intents_v1` capacity exhaustion.
+    func rejectUndeliveredOutgoingSend(_ original: MlsSendIntent) throws {
+        try performMlsMutation(cidString: original.cid) {
+            guard try self.mlsClient.sendIntentOwner() == original.owner else { throw MlsSendIntentError.conflict }
+            let assertCurrent = try self.captureSendOwnerFence()
+            let store = try self.mlsClient.outgoingIntentStore(original)
+            guard let current = try store.load(uuid: original.uuid, owner: original.owner),
+                  current.ciphertext == original.ciphertext, current.wireEnvelope == original.wireEnvelope else { throw MlsSendIntentError.conflict }
+            if current.phase == .accepted { return }
+            if current.phase == .canceled && current.nativeRetired { return }
+            var canceled = current
+            if canceled.phase != .canceled {
+                canceled.phase = .canceled
+                canceled.revision += 1
+                canceled = try store.save(canceled, replacing: current, allowServerRejectionCancel: true, assertCurrent: assertCurrent)
+            }
+            try self.finishOutgoingRetirement(canceled, store: store, assertCurrent: assertCurrent)
+        }
+    }
+
     private func finishOutgoingRetirement(_ terminal: MlsSendIntent, store: MlsSendIntentStore,
                                            assertCurrent: () throws -> Void) throws {
         guard [.accepted, .canceled].contains(terminal.phase) else { throw MlsSendIntentError.terminal }
@@ -9703,7 +9952,8 @@ class E2eRepository: EventsControllerDelegate {
         archiveRecovery = nil
         abortSync()
         syncLock.lock(); unverifiedLiveSyncScopes.removeAll(); successfulSyncScopes.removeAll(); pendingSyncReadinessScopes.removeAll()
-        liveSyncCoverage.removeAll(); scopeSyncDemand.removeAll(); successfulSyncDemand.removeAll(); activeSyncMembershipDates.removeAll()
+        liveSyncCoverage.removeAll(); scopeSyncDemand.removeAll(); successfulSyncDemand.removeAll(); successfulSyncConnectionEpochs.removeAll(); activeSyncMembershipDates.removeAll()
+        connectionSyncEpoch = 0; postConnectSyncedEpochByScope.removeAll()
         realtimeContiguousMsgSeqByCid.removeAll(); realtimeObservedCidsByScope.removeAll()
         deferredRealtimeScopes.removeAll(); realtimeGapScopes.removeAll(); realtimeGapRetryAttempts.removeAll(); deferredRealtimeMsgSeqByMessageId.removeAll()
         syncLock.unlock()

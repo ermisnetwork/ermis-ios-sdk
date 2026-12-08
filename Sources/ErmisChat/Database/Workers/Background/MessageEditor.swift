@@ -25,6 +25,10 @@ class MessageEditor: Worker {
     private let observer: ListDatabaseObserver<MessageDTO, MessageDTO>
     private let messageRepository: MessageRepository
     private let e2eRepository: E2eRepository?
+    private let editWorkQueue = DispatchQueue(
+        label: "network.ermis.MessageEditor.work",
+        qos: .userInitiated
+    )
 
     init(messageRepository: MessageRepository, e2eRepository: E2eRepository? = nil, database: DatabaseContainer, apiClient: APIClient) {
         observer = .init(
@@ -87,41 +91,49 @@ class MessageEditor: Worker {
                 return
             }
 
-            var requestBody = dto.asRequestBody() as MessageRequestBody
-            if dto.e2eeCaptionEditData != nil {
-                messageRepository?.editCaptionMessage(with: messageId) { _ in
-                    self.removeMessageIDAndContinue(messageId)
-                }
-                return
-            }
+            let snapshotRequestBody = dto.asRequestBody() as MessageRequestBody
+            let hasCaptionEditData = dto.e2eeCaptionEditData != nil
             // Topics inherit their parent channel's MLS group, so a topic under an
             // E2EE parent is encrypted too.
             let isEncrypted = dto.channel?.isE2eeEnabled == true
+            let minimumEpoch = dto.mlsEpoch
 
-            if isEpochStaleRetry && !epochRecoveryCompleted {
-                guard let e2eRepository else {
-                    messageRepository?.updateMessage(withID: messageId, localState: .syncingFailed) {
+            // Release backgroundReadOnlyContext before calling into E2eRepository or
+            // database.writeAndWait so MLS sync operations cannot ABBA deadlock with us.
+            self.editWorkQueue.async { [weak self, weak messageRepository, weak e2eRepository] in
+                guard let self else { return }
+                var requestBody = snapshotRequestBody
+                if hasCaptionEditData {
+                    messageRepository?.editCaptionMessage(with: messageId) { _ in
                         self.removeMessageIDAndContinue(messageId)
                     }
                     return
                 }
-                e2eRepository.recoverMessageEpoch(
-                    in: cid,
-                    minimumEpoch: dto.mlsEpoch
-                ) { [weak self] result in
-                    guard let self else { return }
-                    switch result {
-                    case .success:
-                        self.processMessage(messageId, epochRecoveryCompleted: true)
-                    case .failure(let error):
-                        log.error("[MESSAGE_EDIT] state=epoch_recovery_failed \(PrivacySafeLogMetadata.errorFields(error))")
+
+                if isEpochStaleRetry && !epochRecoveryCompleted {
+                    guard let e2eRepository else {
                         messageRepository?.updateMessage(withID: messageId, localState: .syncingFailed) {
                             self.removeMessageIDAndContinue(messageId)
                         }
+                        return
                     }
+                    e2eRepository.recoverMessageEpoch(
+                        in: cid,
+                        minimumEpoch: minimumEpoch
+                    ) { [weak self] result in
+                        guard let self else { return }
+                        switch result {
+                        case .success:
+                            self.processMessage(messageId, epochRecoveryCompleted: true)
+                        case .failure(let error):
+                            log.error("[MESSAGE_EDIT] state=epoch_recovery_failed \(PrivacySafeLogMetadata.errorFields(error))")
+                            messageRepository?.updateMessage(withID: messageId, localState: .syncingFailed) {
+                                self.removeMessageIDAndContinue(messageId)
+                            }
+                        }
+                    }
+                    return
                 }
-                return
-            }
 
             // Encrypt the edited message for E2E channels. A failed/unknown HTTP result must
             // reuse the exact ciphertext already stored on MessageDTO; generating another one
@@ -273,6 +285,7 @@ class MessageEditor: Worker {
                         self.removeMessageIDAndContinue(messageId)
                     }
                 }
+            }
             }
         }
     }
