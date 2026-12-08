@@ -94,10 +94,10 @@ public struct ErmisClientConfig {
     /// Independent, fail-closed controls for staged MLS replay, fallback, and repair rollout.
     public var e2eeMlsRolloutControls = E2eeMlsRolloutControls()
 
-    /// Explicit compatibility for expired leaves already in a Welcome/External Join tree.
+    /// Compatibility for expired leaves already in a Welcome/External Join tree (enabled by default).
     /// Keeps signatures, not-before, lifetime bounds and fresh Add validation strict.
     /// The setting is immutable for the MLS owner created from this configuration.
-    public var e2eeAllowExpiredJoinTreeLeaves: Bool = false
+    public var e2eeAllowExpiredJoinTreeLeaves: Bool = true
 
     public var applicationGroupIdentifier: String? {
         didSet {

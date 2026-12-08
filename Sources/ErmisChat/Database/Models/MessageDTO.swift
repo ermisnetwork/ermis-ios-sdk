@@ -233,7 +233,13 @@ class MessageDTO: NSManagedObject {
     }
 
     private static func channelPredicate(with cid: String) -> NSPredicate {
-        .init(format: "channel.cid == %@", cid)
+        NSCompoundPredicate(andPredicateWithSubpredicates: [
+            .init(format: "channel.cid == %@", cid),
+            NSCompoundPredicate(orPredicateWithSubpredicates: [
+                .init(format: "cid == nil"),
+                .init(format: "cid == %@", cid)
+            ])
+        ])
     }
 
     private static func messageSentPredicate() -> NSPredicate {
@@ -862,7 +868,14 @@ extension NSManagedObjectContext: MessageDatabaseSession {
             channelDTO.lastMessageAt = payload.createdAt.bridgeDate
         }
 
+        let previousPreviewOwner = dto.previewOfChannel
         dto.channel = channelDTO
+        if let previousPreviewOwner, previousPreviewOwner.cid != channelDTO.cid {
+            previousPreviewOwner.previewMessage = nil
+            if let oldCid = try? ChannelId(cid: previousPreviewOwner.cid) {
+                previousPreviewOwner.previewMessage = preview(for: oldCid)
+            }
+        }
 
         dto.latestReactions = payload
             .latestReactions

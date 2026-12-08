@@ -243,7 +243,7 @@ public class MlsClient {
         userDefaults: UserDefaults? = nil,
         importLegacyStorage: Bool = true,
         storageIsolationAvailable: Bool = true,
-        allowExpiredJoinTreeLeaves: Bool = false
+        allowExpiredJoinTreeLeaves: Bool = true
     ) {
         self.storageFolderURL = storageFolderURL
         self.legacyStorageFolderURLs = legacyStorageFolderURLs
@@ -1715,23 +1715,48 @@ public class MlsClient {
         let root = providerDatabaseURL.deletingLastPathComponent().appendingPathComponent("recovery", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let path = root.appendingPathComponent(UUID().uuidString + ".db").path
-        let candidate = try Provider.newWithPath(dbPath: path)
+        var committed = false
+        var candidate: Provider?
+        var candidateIdentity: Identity?
+        var joinResult: ExternalJoinResult?
+        defer {
+            if !committed {
+                generationProviders.removeValue(forKey: path)
+                generationIdentities.removeValue(forKey: path)
+                if let candidate, externalJoinCandidateContexts[cid]?.provider === candidate {
+                    externalJoinCandidateContexts.removeValue(forKey: cid)
+                }
+                joinResult = nil
+                candidateIdentity = nil
+                candidate = nil
+                for suffix in ["", "-wal", "-shm"] {
+                    let filePath = path + suffix
+                    if FileManager.default.fileExists(atPath: filePath) {
+                        try? FileManager.default.removeItem(atPath: filePath)
+                    }
+                }
+            }
+        }
+        let createdCandidate = try Provider.newWithPath(dbPath: path)
+        candidate = createdCandidate
         let identityBytes = try identity.toBytes()
-        let candidateIdentity = try Identity.fromBytes(provider: candidate, data: identityBytes)
-        try candidate.storeIdentity(userId: userId, identityBytes: identityBytes)
-        let result = try joinExternalWithPolicy(provider: candidate, identity: candidateIdentity, groupInfo: groupInfo,
-                                               ratchetTree: nil, allowExpiredTreeLeaves: allowExpiredJoinTreeLeaves)
+        let createdIdentity = try Identity.fromBytes(provider: createdCandidate, data: identityBytes)
+        candidateIdentity = createdIdentity
+        try createdCandidate.storeIdentity(userId: userId, identityBytes: identityBytes)
+        let result = try joinExternalWithPolicy(provider: createdCandidate, identity: createdIdentity, groupInfo: groupInfo,
+                                                ratchetTree: nil, allowExpiredTreeLeaves: allowExpiredJoinTreeLeaves)
+        joinResult = result
         if let expectedGroupId, result.group.groupId() != expectedGroupId {
             throw ClientError.Unexpected("External recovery group identity mismatch.")
         }
-        if result.group.hasPendingCommit() { try result.group.mergePendingCommit(provider: candidate) }
+        if result.group.hasPendingCommit() { try result.group.mergePendingCommit(provider: createdCandidate) }
         if let expectedTargetEpoch, result.group.epoch() != expectedTargetEpoch {
             throw ClientError.Unexpected("External recovery GroupInfo epoch mismatch.")
         }
-        try result.group.saveState(provider: candidate)
-        generationProviders[path] = candidate
-        generationIdentities[path] = candidateIdentity
-        externalJoinCandidateContexts[cid] = (result.group, candidate, candidateIdentity)
+        try result.group.saveState(provider: createdCandidate)
+        generationProviders[path] = createdCandidate
+        generationIdentities[path] = createdIdentity
+        externalJoinCandidateContexts[cid] = (result.group, createdCandidate, createdIdentity)
         var checkpoint = GroupGenerationMarker(cid: cid, generation: generation,
             groupId: result.group.groupId(), epoch: result.group.epoch(), status: "external_join_prepared",
             operationId: nil, providerPath: path)
@@ -1739,6 +1764,7 @@ public class MlsClient {
         checkpoint.candidateBaseEpoch = baseEpoch
         checkpoint.candidateFenceVersion = 1
         try savePendingGenerationJoin(checkpoint)
+        committed = true
         return result
     }
 

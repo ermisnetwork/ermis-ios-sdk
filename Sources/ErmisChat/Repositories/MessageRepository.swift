@@ -77,8 +77,6 @@ class MessageRepository {
             }
 
             var requestBody = dto.asRequestBody() as MessageRequestBody
-            var outgoingIntent: MlsSendIntent? = nil
-            var outgoingSessionFence: (() throws -> Void)? = nil
 
             // Topics inherit their parent channel's MLS group, so `isE2eeEnabled`
             // also returns true for a topic under an E2EE parent.
@@ -128,17 +126,19 @@ class MessageRepository {
                 stage: "send_preflight_succeeded",
                 reusedIntent: requestBody.hasDurableE2eeNetworkIntent
             )
-            // Encrypted message
+            // Encrypted message preflight snapshot (must finish on backgroundReadOnlyContext before
+            // dispatching off it, so we never hold backgroundReadOnlyContext while synchronously
+            // waiting on MlsMutationExecutor or database.writeAndWait — avoiding ABBA deadlocks).
+            var preparedE2ePayload: E2ePayload? = nil
             if isEncrypted {
-                let e2ePayload: E2ePayload
-                let authenticatedAAD: E2eeMessageAADV1?
                 do {
                     if let original = checkpoint {
-                        e2ePayload = try JSONDecoder().decode(E2ePayload.self, from: original.payload)
-                        authenticatedAAD = original.aad.isEmpty ? nil : try E2eeMessageAADV1.decoded(from: original.aad)
+                        preparedE2ePayload = try JSONDecoder().decode(E2ePayload.self, from: original.payload)
+                        _ = original.aad.isEmpty ? nil : try E2eeMessageAADV1.decoded(from: original.aad)
                     } else {
                     let cachedPayload = try dto.decryptedMessage?.asPayload()
                     try Self.validateE2eeAttachmentSendBinding(message: dto, cachedPayload: cachedPayload)
+                    let e2ePayload: E2ePayload
                     if let cachedPayload, !cachedPayload.e2eeAttachments.isEmpty {
                         try Self.bindCompletedE2eeAttachmentEnvelope(
                             request: &requestBody, manifests: cachedPayload.e2eeAttachments,
@@ -165,10 +165,11 @@ class MessageRepository {
                             )
                         }
                     }
-                    authenticatedAAD = try requestBody.authenticatedAAD()
+                    let authenticatedAAD = try requestBody.authenticatedAAD()
                     if requestBody.requiresE2eeAuthenticatedSendLane && authenticatedAAD == nil {
                         throw E2eeMessageAADError.authenticatedSendLaneUnavailable
                     }
+                    preparedE2ePayload = e2ePayload
                     }
                 } catch {
                     e2eeTrace?.failure(stage: "authenticated_send_lane_unavailable", error: error)
@@ -180,6 +181,17 @@ class MessageRepository {
                     }
                     return
                 }
+            }
+
+            let snapshotRequestBody = requestBody
+            let snapshotPayload = preparedE2ePayload
+            self.sendPersistenceCompletionQueue.async { [weak self] in
+                guard let self else { return }
+                var requestBody = snapshotRequestBody
+                var outgoingIntent: MlsSendIntent? = nil
+                var outgoingSessionFence: (() throws -> Void)? = nil
+
+            if isEncrypted, let e2ePayload = snapshotPayload {
                 do {
                     let intent = try self.e2eRepository.prepareOutgoingSend(requestBody, payload: e2ePayload, cid: cid)
                     guard let cipher = intent.ciphertext, let epoch = intent.epoch,
@@ -187,8 +199,8 @@ class MessageRepository {
                     let boundPayload = try E2eeArchiveMessageValidator.validate(
                         JSONDecoder().decode(E2ePayload.self, from: intent.payload),
                         processedAAD: intent.aad, messageId: messageId, cid: cid.rawValue,
-                        groupCid: e2eRepository.mlsGroupCid(for: cid).rawValue)
-                    try database.writeAndWait { session in
+                        groupCid: self.e2eRepository.mlsGroupCid(for: cid).rawValue)
+                    try self.database.writeAndWait { session in
                         guard let messageDTO = session.message(id: messageId), !messageDTO.isHardDeleted, messageDTO.localMessageState == localState else {
                             throw MessageRepositoryError.messageNotPendingSend
                         }
@@ -409,6 +421,7 @@ class MessageRepository {
                 // synchronously read the writer-owned durable inbox.
                 self.sendPersistenceCompletionQueue.async { continueSending(error) }
             })
+            }
         }
     }
 

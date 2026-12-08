@@ -232,7 +232,12 @@ class ChannelDTO: NSManagedObject {
         }
 
         let new = NSEntityDescription.insertNewObject(into: context, for: request)
+        let now = Date().bridgeDate
         new.cid = cid.rawValue
+        new.typeRawValue = cid.type.rawValue
+        new.createdAt = now
+        new.updatedAt = now
+        new.defaultSortingAt = now
         return new
     }
 }
@@ -859,7 +864,14 @@ extension Channel {
                 }
                 .sorted(by: { $0.pinnedAt ?? Date() > $1.pinnedAt ?? Date() })
             },
-            previewMessage: { try? dto.previewMessage?.relationshipAsModel(depth: depth) },
+            previewMessage: {
+                guard let preview = dto.previewMessage,
+                      preview.channel?.cid == dto.cid,
+                      preview.cid == nil || preview.cid == dto.cid else {
+                    return nil
+                }
+                return try? preview.relationshipAsModel(depth: depth)
+            },
             underlyingContext: dto.managedObjectContext,
             composerUnsentContent: dto.composerUnsentContent?.asModel()
         )
@@ -895,6 +907,9 @@ extension ChannelDTO {
     /// Returns `true` if the payload holds messages sent after the current channel preview.
     func needsPreviewUpdate(_ payload: ChannelPayload) -> Bool {
         guard let preview = previewMessage else {
+            return true
+        }
+        if preview.channel?.cid != cid || (preview.cid != nil && preview.cid != cid) {
             return true
         }
 
