@@ -89,4 +89,48 @@ final class MlsJoinTreePolicyTests: XCTestCase {
         XCTAssertEqual(group.groupId(), joined.group.groupId())
         XCTAssertEqual(group.epoch(), joined.group.epoch())
     }
+
+    func testDefaultAllowExpiredJoinTreeLeavesIsEnabled() throws {
+        let env = try XCTUnwrap(EndpointEnviroment(
+            baseURLString: "https://api-trieve.ermis.network",
+            authURLString: "https://api-trieve.ermis.network",
+            stickerURLString: "https://api-trieve.ermis.network"
+        ))
+        let config = ErmisClientConfig(apiKeyString: "test-api-key", endpointEnviroment: env)
+        XCTAssertTrue(config.e2eeAllowExpiredJoinTreeLeaves)
+
+        let id = UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("join-policy-default-" + id)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "join-policy-default-" + id))
+        let devices = MlsDeviceIdStore(defaults: defaults, legacyDefaults: defaults, secureStore: SecureStore())
+        let client = MlsClient(storageFolderURL: root, deviceIdStore: devices, userDefaults: defaults, importLegacyStorage: false)
+        defer {
+            try? client.reset()
+            try? FileManager.default.removeItem(at: root)
+            defaults.removePersistentDomain(forName: "join-policy-default-" + id)
+        }
+        try client.setup(with: "join-policy-default-" + id)
+        XCTAssertTrue(client.allowExpiredJoinTreeLeaves)
+        let joined = try client.externalJoinIsolated(cid: "team:policy-default", generation: 0,
+                                                     groupInfo: expiredGroupInfo, expectedGroupId: nil)
+        XCTAssertEqual(joined.group.epoch(), 9)
+    }
+
+    func testExternalJoinIsolatedFailureCleansUpRecoveryDatabaseFiles() throws {
+        let (strict, strictRoot, strictDefaults) = try fixture(allowExpired: false)
+        defer {
+            try? strict.reset()
+            try? FileManager.default.removeItem(at: strictRoot)
+            strictDefaults.removePersistentDomain(forName: strictRoot.lastPathComponent)
+        }
+        XCTAssertThrowsError(try strict.externalJoinIsolated(cid: "team:policy-cleanup", generation: 0,
+                                                             groupInfo: expiredGroupInfo, expectedGroupId: nil)) { error in
+            guard case MlsError.KeyPackageExpired = error else {
+                return XCTFail("Expected strict tree expiry rejection, got \(error)")
+            }
+        }
+        let recoveryDir = strictRoot.appendingPathComponent("recovery", isDirectory: true)
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: recoveryDir.path)) ?? []
+        XCTAssertTrue(remaining.isEmpty, "Failed externalJoinIsolated must not leak recovery DB files, found: \(remaining)")
+    }
 }

@@ -4187,7 +4187,7 @@ class E2eRepository: EventsControllerDelegate {
     }
 
     private func syncMembershipDates(_ cids: Set<String>) -> [String: Date] {
-        let context = database.backgroundReadOnlyContext
+        let context = e2eReadContext
         return context.performAndWait {
             let request = NSFetchRequest<ChannelDTO>(entityName: ChannelDTO.entityName)
             request.predicate = NSPredicate(format: "cid IN %@", Array(cids))
@@ -5325,7 +5325,7 @@ class E2eRepository: EventsControllerDelegate {
         scheduleDurableDrain(cid: cid, cidString: cidString)
     }
 
-    private func scheduleDurableDrain(
+    func scheduleDurableDrain(
         cid: ChannelId,
         cidString: String,
         resetProtocolBlock: Bool = false
@@ -5369,7 +5369,42 @@ class E2eRepository: EventsControllerDelegate {
                         return
                     }
                     var prefixChanged = false
-                    for event in events {
+                    var index = 0
+                    while index < events.count {
+                        if let batchResult = self.drainApplicationBatchIfPossible(
+                            events: events,
+                            startIndex: index,
+                            accountId: accountId,
+                            cid: cid,
+                            cidString: cidString
+                        ) {
+                            attempts += batchResult.consumed
+                            index += batchResult.consumed
+                            switch batchResult.outcome {
+                            case .applied:
+                                self.durableApplyLock.lock()
+                                self.awaitingWelcomeSyncScopes.remove("\(accountId)|\(cidString)")
+                                self.durableApplyLock.unlock()
+                            case .awaitingWelcomeAdmission:
+                                self.durableApplyLock.lock()
+                                let shouldSync = self.awaitingWelcomeSyncScopes.insert("\(accountId)|\(cidString)").inserted
+                                self.durableApplyLock.unlock()
+                                if shouldSync {
+                                    self.performE2eChannelSync(cid: cid)
+                                }
+                                return
+                            case .blocked: return
+                            case .prefixChanged(let predecessor):
+                                guard observedPredecessors.insert(predecessor).inserted else {
+                                    throw E2eeDurableInboxError.outOfOrderApply(expectedEventId: predecessor, actualEventId: events[index - batchResult.consumed].eventId)
+                                }
+                                prefixChanged = true
+                            }
+                            if prefixChanged { break }
+                            continue
+                        }
+                        let event = events[index]
+                        index += 1
                         attempts += 1
                         switch self.applyDurableEvent(event, accountId: accountId, cid: cid, cidString: cidString) {
                         case .applied:
@@ -5415,6 +5450,293 @@ class E2eRepository: EventsControllerDelegate {
         case awaitingWelcomeAdmission
         case blocked
         case prefixChanged(String)
+    }
+
+    /// Batches contiguous `.application` events in `scheduleDurableDrain` so large backlogs perform
+    /// 2 Core Data transactions + 1 OpenMLS `saveState` per up to 32 messages (instead of 3 Core Data
+    /// transactions + 1 OpenMLS `saveState` per message) while preserving the plaintext-before-ratchet
+    /// crash-recovery invariant.
+    private func drainApplicationBatchIfPossible(
+        events: [E2eSyncEventEnvelope],
+        startIndex: Int,
+        accountId: String,
+        cid: ChannelId,
+        cidString: String
+    ) -> (consumed: Int, outcome: DurableApplyOutcome)? {
+        guard startIndex < events.count else { return nil }
+        let effectiveCid = mlsGroupCid(for: cid)
+        let firstDecryptableEpoch = firstDecryptableEpoch(for: effectiveCid)
+        let welcomeBoundary: E2eSyncEventEnvelope?
+        let joinBoundary: E2eSyncEventEnvelope?
+        let awaitingBoundary: Bool
+        do {
+            welcomeBoundary = try installedGenerationWelcomeBoundary(for: cidString)
+            joinBoundary = try welcomeBoundary ?? durableInboxStore.localJoinBoundary(
+                accountId: accountId,
+                scopeCid: cidString
+            )
+            awaitingBoundary = try durableInboxStore.localJoinReceiptProof(
+                accountId: accountId,
+                scopeCid: cidString
+            )?.status == .merged && joinBoundary == nil && welcomeBoundary == nil
+        } catch {
+            return nil
+        }
+        let groupLoaded = mlsClient.isGroupLoaded(cid: effectiveCid.rawValue)
+
+        // Fast Path A: contiguous non-cryptographic `.preJoinHistorical` / `.pendingGroup` run (up to 100).
+        var nonCryptoBatch: [(E2eSyncEventEnvelope, E2eeApplicationDisposition)] = []
+        var cursor = startIndex
+        while cursor < events.count && nonCryptoBatch.count < 100 {
+            let env = events[cursor]
+            switch env.event {
+            case .application(let data) where !data.isSystemMessage:
+                let action = E2eeApplicationEpochAction.resolve(
+                    envelope: env,
+                    messageEpoch: data.mlsEpoch,
+                    firstDecryptableEpoch: firstDecryptableEpoch,
+                    joinBoundary: joinBoundary,
+                    awaitingExternalCommitBoundary: awaitingBoundary,
+                    hasGroup: groupLoaded
+                )
+                switch action {
+                case .preJoinHistorical:
+                    nonCryptoBatch.append((env, .preJoinHistorical))
+                    cursor += 1
+                case .pendingGroup:
+                    nonCryptoBatch.append((env, .pendingGroup))
+                    cursor += 1
+                case .decrypt:
+                    cursor = events.count // stop scanning non-crypto run
+                }
+            case .messageUpdated(let data) where data.message.encryptedData != nil && !groupLoaded:
+                let targetCid = data.message.cid ?? data.cid ?? cid
+                if targetCid == cid || (targetCid.type == .topic && mlsGroupCid(for: targetCid) == effectiveCid) {
+                    nonCryptoBatch.append((env, .pendingGroup))
+                    cursor += 1
+                } else {
+                    cursor = events.count
+                }
+            default:
+                cursor = events.count
+            }
+        }
+        if !nonCryptoBatch.isEmpty {
+            do {
+                try durableInboxStore.markApplicationDispositionsAndApplied(
+                    accountId: accountId,
+                    scopeCid: cidString,
+                    applications: nonCryptoBatch
+                )
+                return (nonCryptoBatch.count, .applied)
+            } catch let E2eeDurableInboxError.outOfOrderApply(expected, actual) where expected != actual {
+                return (nonCryptoBatch.count, .prefixChanged(expected))
+            } catch {
+                return nil
+            }
+        }
+
+        // Fast Path B: contiguous decryptable `.application` run (up to 32 messages).
+        guard groupLoaded else { return nil }
+        struct Candidate {
+            let envelope: E2eSyncEventEnvelope
+            let data: E2eSyncApplicationData
+            let targetCid: ChannelId
+            let ciphertext: Data
+        }
+        var candidates: [Candidate] = []
+        candidates.reserveCapacity(32)
+        var scan = startIndex
+        while scan < events.count && candidates.count < 32 {
+            let env = events[scan]
+            guard case .application(let data) = env.event,
+                  !data.isSystemMessage,
+                  let mlsCiphertext = data.mlsCiphertext else { break }
+            let action = E2eeApplicationEpochAction.resolve(
+                envelope: env,
+                messageEpoch: data.mlsEpoch,
+                firstDecryptableEpoch: firstDecryptableEpoch,
+                joinBoundary: joinBoundary,
+                awaitingExternalCommitBoundary: awaitingBoundary,
+                hasGroup: true
+            )
+            guard case .decrypt = action else { break }
+            let targetCid = data.cid.flatMap { try? ChannelId(cid: $0) } ?? cid
+            let cipherData = Data(mlsCiphertext)
+            if durableOwnPlaintext(messageId: data.id, ciphertext: cipherData, cid: targetCid) != nil {
+                break
+            }
+            candidates.append(Candidate(envelope: env, data: data, targetCid: targetCid, ciphertext: cipherData))
+            scan += 1
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // Batch-check existing MessageDecryptDTOs in one read so any crash-replay cached message
+        // runs through the exact single-event MessageAlreadyConsumed recovery path.
+        let candidateIds = candidates.map(\.data.id)
+        var existingDecryptIds = Set<String>()
+        e2eReadContext.performAndWait {
+            let req = NSFetchRequest<MessageDecryptDTO>(entityName: MessageDecryptDTO.entityName)
+            req.predicate = NSPredicate(format: "messageId IN %@", candidateIds)
+            if let rows = try? self.e2eReadContext.fetch(req) {
+                existingDecryptIds = Set(rows.map(\.messageId))
+            }
+        }
+        var uncachedCount = 0
+        while uncachedCount < candidates.count && !existingDecryptIds.contains(candidates[uncachedCount].data.id) {
+            uncachedCount += 1
+        }
+        guard uncachedCount > 0 else { return nil }
+        let batchCandidates = Array(candidates.prefix(uncachedCount))
+
+        let group: Group
+        do {
+            group = try mlsClient.loadGroup(with: effectiveCid.rawValue)
+        } catch {
+            return nil
+        }
+
+        struct DecryptedItem {
+            let candidate: Candidate
+            let payload: E2ePayload
+            let ciphertextHash: Data
+        }
+        var decryptedItems: [DecryptedItem] = []
+        decryptedItems.reserveCapacity(batchCandidates.count)
+        var postDecryptValidationFailure: (Candidate, Error)? = nil
+
+        for (idx, item) in batchCandidates.enumerated() {
+            MlsIncomingTrace.record(.decryptStarted, uuid: item.data.id, ciphertext: item.ciphertext)
+            let processed: MlsProcessedApplicationMessage
+            do {
+                processed = try mlsClient.processApplicationMessage(data: item.ciphertext, in: group)
+            } catch {
+                // OpenMLS does not advance the ratchet on decryption failure.
+                if idx == 0 {
+                    return nil // Let single-event path record exact failure/repair state.
+                }
+                break
+            }
+            MlsIncomingTrace.record(.decryptSucceeded, uuid: item.data.id, ciphertext: item.ciphertext)
+            do {
+                let validated = try validatedPayload(
+                    processed.payload,
+                    processedAAD: processed.aad,
+                    messageId: item.data.id,
+                    cid: item.targetCid,
+                    expectedEnvelope: item.data.e2eeReceivedEnvelope
+                )
+                let hash = Data(SHA256.hash(data: item.ciphertext))
+                decryptedItems.append(DecryptedItem(candidate: item, payload: validated, ciphertextHash: hash))
+            } catch {
+                // Ratchet already advanced for this message; persist healthy prefix + saveState first,
+                // then record permanent repair issue and advance past this message cleanly.
+                MlsIncomingTrace.record(.decryptFailed, uuid: item.data.id, ciphertext: item.ciphertext, error: error)
+                postDecryptValidationFailure = (item, error)
+                break
+            }
+        }
+
+        guard !decryptedItems.isEmpty || postDecryptValidationFailure != nil else { return nil }
+
+        do {
+            // 1. Persist ALL decrypted plaintexts + mark plaintextPersisted=true in ONE Core Data transaction.
+            if !decryptedItems.isEmpty {
+                let eventIds = decryptedItems.map(\.candidate.envelope.eventId)
+                try database.writeAndWait { session in
+                    for item in decryptedItems {
+                        let savedDecrypt = try session.saveMessageDecrypt(
+                            payload: item.payload,
+                            messageId: item.candidate.data.id,
+                            ciphertextHash: item.ciphertextHash
+                        )
+                        if let message = session.message(id: item.candidate.data.id) {
+                            if message.encryptedData == nil {
+                                message.encryptedData = item.candidate.ciphertext
+                            }
+                            if message.decryptedMessage == nil {
+                                message.decryptedMessage = savedDecrypt
+                            }
+                            message.text = item.payload.text
+                            message.forwardCid = item.payload.authenticatedMetadata?.forwardCid
+                        }
+                    }
+                    if let context = session as? NSManagedObjectContext {
+                        let req = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+                        req.predicate = NSPredicate(
+                            format: "accountId == %@ AND scopeCid == %@ AND eventId IN %@",
+                            accountId,
+                            cidString,
+                            eventIds
+                        )
+                        try context.fetch(req).forEach { $0.plaintextPersisted = true }
+                    }
+                }
+            }
+
+            // 2. Save OpenMLS group ratchet state ONCE for the entire batch.
+            try mlsClient.saveState(of: group)
+
+            // 3. Mark mlsStatePersisted + applied + advance applyCursor ONCE for the entire batch.
+            if !decryptedItems.isEmpty {
+                try durableInboxStore.markDecryptedApplicationsAndApplied(
+                    accountId: accountId,
+                    scopeCid: cidString,
+                    applications: decryptedItems.map(\.candidate.envelope)
+                )
+            }
+
+            // 4. Hydrate attachment previews & record contiguous msg_seq.
+            let presentation = database.persistentStoreCoordinator.encryptedMessageStates
+            for item in decryptedItems {
+                let key = EncryptedMessageStateStore.Key(
+                    cid: item.candidate.targetCid.rawValue,
+                    id: item.candidate.data.id,
+                    ciphertext: item.candidate.ciphertext
+                )
+                presentation.set(.encrypted, for: key)
+                e2eeAttachmentReceiveCoordinator.hydratePreviews(
+                    payload: item.payload,
+                    messageId: item.candidate.data.id,
+                    cid: item.candidate.targetCid,
+                    source: .scopeSync
+                )
+                consumeDeferredRealtimeMsgSeq(messageId: item.candidate.data.id)
+                recordRealtimeContiguousMsgSeq(
+                    item.candidate.data.canonicalMessageSequence,
+                    cid: item.candidate.targetCid,
+                    scope: effectiveCid
+                )
+            }
+
+            var consumed = decryptedItems.count
+            if let (failedCandidate, validationError) = postDecryptValidationFailure {
+                let category = (validationError as? E2eeSyncApplyError)?.repairCategory ?? "apply_failed"
+                try? durableInboxStore.recordRepairIssue(
+                    accountId: accountId,
+                    scopeCid: cidString,
+                    eventId: failedCandidate.envelope.eventId,
+                    category: category,
+                    details: String(describing: validationError)
+                )
+                try durableInboxStore.markApplied(
+                    accountId: accountId,
+                    scopeCid: cidString,
+                    envelope: failedCandidate.envelope,
+                    preservingFailure: true
+                )
+                consumed += 1
+            }
+            return (consumed, .applied)
+        } catch let E2eeDurableInboxError.outOfOrderApply(expected, actual) where expected != actual {
+            return (max(1, decryptedItems.count), .prefixChanged(expected))
+        } catch {
+            if !decryptedItems.isEmpty {
+                blockDurableScope(cidString, eventId: decryptedItems.last?.candidate.envelope.eventId, error: error)
+                return (decryptedItems.count, .blocked)
+            }
+            return nil
+        }
     }
 
     /// A changed prefix is retried locally; genuine protocol failure blocks that prefix.
@@ -5900,7 +6222,7 @@ class E2eRepository: EventsControllerDelegate {
                 _ = try decryptMessagePayloadSyncThrowing(
                     messageId: data.id,
                     encryptedData: Data(mlsCiphertext),
-                    cid: cid,
+                    cid: targetCid,
                     receiveSource: .scopeSync,
                     expectedEnvelope: data.e2eeReceivedEnvelope
                 )
@@ -5913,15 +6235,27 @@ class E2eRepository: EventsControllerDelegate {
         case .messageDeleted(let data):
             try handleMessageDeletedSyncEvent(data)
         case .messageUpdated(let data):
-            guard data.cid == nil || data.cid == cid else { throw E2eeArchiveError.invalidData }
-            let generation = Int(mlsClient.loadGenerationMarker(cid: mlsGroupCid(for: cid).rawValue)?.generation ?? 0)
+            let effectiveCid = mlsGroupCid(for: cid)
+            let targetCid = data.message.cid ?? data.cid ?? cid
+            guard targetCid == cid || (targetCid.type == .topic && mlsGroupCid(for: targetCid) == effectiveCid) else {
+                throw E2eeArchiveError.invalidData
+            }
+            if data.message.encryptedData != nil, !mlsClient.isGroupLoaded(cid: effectiveCid.rawValue) {
+                return .application(.pendingGroup)
+            }
+            let generation = Int(mlsClient.loadGenerationMarker(cid: effectiveCid.rawValue)?.generation ?? 0)
             if try durableInboxStore.isPreJoinEncryptedUpdate(accountId: accountId, scopeCid: cidString,
                 envelope: envelope, generation: generation) {
                 return .preJoinEncryptedUpdate(generation: generation)
             }
-            try handleMessageUpdatedSyncEvent(data, cid: cid)
+            try applyMessageUpdatedSyncEvent(data, cid: targetCid)
         case .messagePin(let data):
-            try handleMessagePinSyncEvent(data, cid: cid)
+            let effectiveCid = mlsGroupCid(for: cid)
+            let targetCid = data.message.cid ?? cid
+            guard targetCid == cid || (targetCid.type == .topic && mlsGroupCid(for: targetCid) == effectiveCid) else {
+                throw E2eeArchiveError.invalidData
+            }
+            try handleMessagePinSyncEvent(data, cid: targetCid)
         case .memberRemoved(let data, let createdAt):
             log.info(
                 "mls_membership_trace stage=removed event_id=\(envelope.eventId) created_at_ms=\(Int64(createdAt.timeIntervalSince1970 * 1000)) "
@@ -6322,7 +6656,10 @@ class E2eRepository: EventsControllerDelegate {
 
     private func applyMessageUpdatedSyncEvent(_ data: MessageUpdatedSyncData, cid: ChannelId) throws {
         let messageId = data.message.id
-        guard data.cid == nil || data.cid == cid else { throw E2eeArchiveError.invalidData }
+        let effectiveCid = mlsGroupCid(for: cid)
+        guard data.cid == nil || data.cid == cid || (cid.type == .topic && data.cid == effectiveCid) else {
+            throw E2eeArchiveError.invalidData
+        }
         log.debug("[E2eSync] state=metadata_apply_started type=message_updated", subsystems: .mls)
 
         // Check if the message has encrypted data that may need re-decryption

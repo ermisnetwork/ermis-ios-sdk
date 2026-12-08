@@ -809,32 +809,104 @@ final class E2eeDurableInboxStore {
         scopeCid: String,
         applications: [(E2eSyncEventEnvelope, E2eeApplicationDisposition)]
     ) throws {
+        try markApplicationDispositionsAndAppliedInternal(
+            accountId: accountId,
+            scopeCid: scopeCid,
+            applications: applications,
+            markPersistenceCompleted: false
+        )
+    }
+
+    /// Commits a batch of already-decrypted and provider-saved application events in one
+    /// Core Data transaction (setting `plaintextPersisted`, `mlsStatePersisted`, `appliedAt`,
+    /// resolving repairs, and advancing `applyCursor` after canonical prefix verification).
+    func markDecryptedApplicationsAndApplied(
+        accountId: String,
+        scopeCid: String,
+        applications: [E2eSyncEventEnvelope]
+    ) throws {
+        try markApplicationDispositionsAndAppliedInternal(
+            accountId: accountId,
+            scopeCid: scopeCid,
+            applications: applications.map { ($0, .decrypted) },
+            markPersistenceCompleted: true
+        )
+    }
+
+    private func markApplicationDispositionsAndAppliedInternal(
+        accountId: String,
+        scopeCid: String,
+        applications: [(E2eSyncEventEnvelope, E2eeApplicationDisposition)],
+        markPersistenceCompleted: Bool
+    ) throws {
         guard !applications.isEmpty else { return }
         try database.writeAndWait { context in
             guard let context = context as? NSManagedObjectContext else {
                 throw ClientError.Unexpected("Core Data writer context is unavailable.")
             }
             let appliedAt = Date().bridgeDate
-            for (envelope, disposition) in applications {
-                let pendingEnvelopes = try E2eeInboxEventDTO.loadFirstPendingTimestampBucket(
-                    accountId: accountId,
-                    scopeCid: scopeCid,
-                    context: context
-                ).map { try JSONDecoder.default.decode(E2eSyncEventEnvelope.self, from: $0.rawEnvelope) }
-                if let firstPending = pendingEnvelopes.sorted(by: E2eSyncEventEnvelope.canonicalScopeSyncOrder).first,
-                   firstPending.eventId != envelope.eventId {
-                    throw E2eeDurableInboxError.outOfOrderApply(
-                        expectedEventId: firstPending.eventId,
-                        actualEventId: envelope.eventId
+            let pendingFetch = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+            pendingFetch.predicate = NSPredicate(
+                format: "accountId == %@ AND scopeCid == %@ AND appliedAt == nil",
+                accountId,
+                scopeCid
+            )
+            pendingFetch.sortDescriptors = [
+                NSSortDescriptor(keyPath: \E2eeInboxEventDTO.createdAt, ascending: true),
+                NSSortDescriptor(keyPath: \E2eeInboxEventDTO.eventId, ascending: true),
+            ]
+            pendingFetch.fetchLimit = applications.count
+            var candidateRows = try context.fetch(pendingFetch)
+            if let lastDate = candidateRows.last?.createdAt {
+                let tailBucket = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+                tailBucket.predicate = NSPredicate(
+                    format: "accountId == %@ AND scopeCid == %@ AND appliedAt == nil AND createdAt == %@",
+                    accountId,
+                    scopeCid,
+                    lastDate
+                )
+                let seenIds = Set(candidateRows.map(\.eventId))
+                for row in try context.fetch(tailBucket) where !seenIds.contains(row.eventId) {
+                    candidateRows.append(row)
+                }
+            }
+            var rowById: [String: E2eeInboxEventDTO] = Dictionary(minimumCapacity: candidateRows.count)
+            var canonicalPending: [E2eSyncEventEnvelope] = []
+            canonicalPending.reserveCapacity(candidateRows.count)
+            for row in candidateRows {
+                rowById[row.eventId] = row
+                let decoded = try JSONDecoder.default.decode(E2eSyncEventEnvelope.self, from: row.rawEnvelope)
+                canonicalPending.append(decoded)
+            }
+            canonicalPending.sort(by: E2eSyncEventEnvelope.canonicalScopeSyncOrder)
+
+            for (index, (envelope, disposition)) in applications.enumerated() {
+                if index < canonicalPending.count {
+                    let expected = canonicalPending[index]
+                    if expected.eventId != envelope.eventId {
+                        throw E2eeDurableInboxError.outOfOrderApply(
+                            expectedEventId: expected.eventId,
+                            actualEventId: envelope.eventId
+                        )
+                    }
+                }
+                let loadedEvent: E2eeInboxEventDTO?
+                if let cached = rowById[envelope.eventId] {
+                    loadedEvent = cached
+                } else {
+                    loadedEvent = try E2eeInboxEventDTO.load(
+                        accountId: accountId,
+                        scopeCid: scopeCid,
+                        eventId: envelope.eventId,
+                        context: context
                     )
                 }
-                guard let event = try E2eeInboxEventDTO.load(
-                    accountId: accountId,
-                    scopeCid: scopeCid,
-                    eventId: envelope.eventId,
-                    context: context
-                ) else {
+                guard let event = loadedEvent else {
                     throw E2eeDurableInboxError.eventNotFound(eventId: envelope.eventId)
+                }
+                if markPersistenceCompleted {
+                    event.plaintextPersisted = true
+                    event.mlsStatePersisted = true
                 }
                 event.applicationDisposition = disposition.rawValue
                 event.appliedAt = appliedAt
@@ -1349,7 +1421,7 @@ final class E2eeDurableInboxStore {
                                                    scopeCid: String, context: NSManagedObjectContext) throws {
         let cipher = Data(bytes)
         guard let row = context.message(id: update.message.id), row.encryptedData == cipher,
-              row.channel?.cid == scopeCid || update.message.cid?.rawValue == row.channel?.cid,
+              row.channel?.cid == scopeCid || update.cid?.rawValue == row.channel?.cid || update.message.cid?.rawValue == row.channel?.cid,
               let decoded = row.decryptedMessage,
               decoded.ciphertextHash == Data(SHA256.hash(data: cipher)),
               let payload = try? decoded.asPayload() else {
