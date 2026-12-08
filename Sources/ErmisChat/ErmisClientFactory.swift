@@ -119,11 +119,17 @@ class ErmisClientFactory {
                         attributes: nil
                     )
                     dbFileURL = userFolder.appendingPathComponent("ermis.sqlite")
-                    try migrateLegacyStoreIfOwned(
-                        legacyURL: storeURL.appendingPathComponent(config.apiKey.apiKeyString),
-                        destinationURL: dbFileURL,
-                        userId: userId
-                    )
+                    do {
+                        try migrateLegacyStoreIfOwned(
+                            legacyURL: storeURL.appendingPathComponent(config.apiKey.apiKeyString),
+                            destinationURL: dbFileURL,
+                            userId: userId
+                        )
+                    } catch {
+                        // A transient legacy migration error (e.g. SQLITE_BUSY / extension race)
+                        // must NEVER downgrade the account's real on-disk Core Data store to .inMemory.
+                        log.error("Legacy Core Data migration failed transiently (\(error)); continuing with on-disk account store.", subsystems: .database)
+                    }
                     log.info("mls_storage_checkpoint mode=account_disk result=selected", subsystems: .mls)
                 }
                 return environment.databaseContainerBuilder(
@@ -162,19 +168,47 @@ class ErmisClientFactory {
             .joined()
     }
 
-    /// Moves the old API-key-only Core Data store only when its CurrentUserDTO proves that it
-    /// belongs to `userId`. A mismatch is deliberately quarantined at the legacy path.
-    private func migrateLegacyStoreIfOwned(
+    private func migrationUserDefaults() -> UserDefaults {
+        config.applicationGroupIdentifier.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+    }
+
+    /// Moves the old API-key-only Core Data store when its CurrentUserDTO proves ownership, or when
+    /// a logged-out legacy store has preserved `MessageDecryptDTO` rows and this installation's
+    /// `MlsDeviceIdStore` proves ownership for `userId`. A mismatch is quarantined at the legacy path.
+    func migrateLegacyStoreIfOwned(
         legacyURL: URL,
         destinationURL: URL,
-        userId: UserId
+        userId: UserId,
+        deviceIdStore: MlsDeviceIdStore? = nil
     ) throws {
         let fileManager = FileManager.default
         guard !fileManager.fileExists(atPath: destinationURL.path),
               fileManager.fileExists(atPath: legacyURL.path) else { return }
 
+        let defaults = migrationUserDefaults()
         let markerKey = "ermis_user_store_migration_v1_\(Self.storageNamespace(apiKey: config.apiKey.apiKeyString, userId: userId))"
-        guard UserDefaults.standard.object(forKey: markerKey) == nil else { return }
+        guard defaults.object(forKey: markerKey) == nil,
+              UserDefaults.standard.object(forKey: markerKey) == nil else { return }
+
+        // Coordinate Main App and Share/Notification Extensions with an advisory file lock so
+        // concurrent post-upgrade launches never race on the legacy SQLite store.
+        let lockURL = destinationURL.deletingLastPathComponent().appendingPathComponent(".legacy-migration.lock")
+        let lockFd = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+        if lockFd >= 0 {
+            flock(lockFd, LOCK_EX)
+        }
+        defer {
+            if lockFd >= 0 {
+                flock(lockFd, LOCK_UN)
+                close(lockFd)
+            }
+        }
+
+        // Re-check after acquiring lock in case another process just completed migration.
+        guard !fileManager.fileExists(atPath: destinationURL.path),
+              fileManager.fileExists(atPath: legacyURL.path),
+              defaults.object(forKey: markerKey) == nil,
+              UserDefaults.standard.object(forKey: markerKey) == nil else { return }
 
         guard let modelURL = Bundle.ermisChat.url(forResource: "ErmisChatModel", withExtension: "momd"),
               let model = NSManagedObjectModel(contentsOf: modelURL) else {
@@ -197,22 +231,47 @@ class ErmisClientFactory {
         let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
         context.persistentStoreCoordinator = coordinator
         var ownerMatches = false
+        var hasForeignCurrentUser = false
+        var hasPreservedDecrypts = false
         var inspectionError: Error?
         context.performAndWait {
             do {
                 let request = NSFetchRequest<NSManagedObject>(entityName: "CurrentUserDTO")
-                request.fetchLimit = 1
-                guard let currentUser = try context.fetch(request).first,
-                      let users = currentUser.value(forKey: "users") as? NSSet else { return }
-                ownerMatches = users.compactMap { $0 as? NSManagedObject }
-                    .contains { ($0.value(forKey: "userId") as? String) == userId }
+                let currentUsers = try context.fetch(request)
+                if !currentUsers.isEmpty {
+                    let matched = currentUsers.contains { currentUser in
+                        guard let users = currentUser.value(forKey: "users") as? NSSet else { return false }
+                        return users.compactMap { $0 as? NSManagedObject }
+                            .contains { userObject in
+                                let entityKeys = userObject.entity.attributesByName.keys
+                                let storedId = entityKeys.contains("id")
+                                    ? (userObject.value(forKey: "id") as? String)
+                                    : (entityKeys.contains("userId") ? (userObject.value(forKey: "userId") as? String) : nil)
+                                return storedId == userId
+                            }
+                    }
+                    ownerMatches = matched
+                    hasForeignCurrentUser = !matched
+                } else {
+                    // Legacy logout deleted CurrentUserDTO while intentionally preserving MessageDecryptDTO.
+                    let decryptRequest = NSFetchRequest<NSManagedObject>(entityName: "MessageDecryptDTO")
+                    decryptRequest.fetchLimit = 1
+                    hasPreservedDecrypts = !(try context.fetch(decryptRequest)).isEmpty
+                }
             } catch {
                 inspectionError = error
             }
         }
         if let inspectionError { throw inspectionError }
+        if !ownerMatches && !hasForeignCurrentUser && hasPreservedDecrypts {
+            let resolvedDeviceStore = deviceIdStore ?? MlsDeviceIdStore(defaults: defaults)
+            if resolvedDeviceStore.canonicalDeviceId(for: userId, createIfNeeded: false) != nil {
+                ownerMatches = true
+                log.info("Legacy Core Data store had post-logout preserved decrypts owned by authenticated MLS installation; allowing migration.", subsystems: .database)
+            }
+        }
         guard ownerMatches else {
-            UserDefaults.standard.set("quarantined", forKey: markerKey)
+            defaults.set("quarantined", forKey: markerKey)
             log.warning("Legacy Core Data store owner did not match the authenticated user; leaving it quarantined.", subsystems: .database)
             return
         }
@@ -223,7 +282,7 @@ class ErmisClientFactory {
             options: options,
             withType: NSSQLiteStoreType
         )
-        UserDefaults.standard.set("migrated", forKey: markerKey)
+        defaults.set("migrated", forKey: markerKey)
         log.info("Migrated the legacy Core Data store into a user-scoped namespace.", subsystems: .database)
     }
 
