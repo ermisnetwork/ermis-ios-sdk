@@ -1133,6 +1133,7 @@ struct E2eSyncApplicationData: Decodable {
     let canonicalMessageSequence: UInt64?
     let contentType: String
     let createdAt: Date
+    let updatedAt: Date?
     let forwardCid: String?
     let forwardMessageId: String?
     let forwardParentCid: String?
@@ -1150,6 +1151,7 @@ struct E2eSyncApplicationData: Decodable {
         case canonicalMessageSequence = "msg_seq"
         case contentType = "content_type"
         case createdAt = "created_at"
+        case updatedAt = "updated_at"
         case forwardCid = "forward_cid"
         case forwardMessageId = "forward_message_id"
         case forwardParentCid = "forward_parent_cid"
@@ -1169,6 +1171,7 @@ struct E2eSyncApplicationData: Decodable {
         canonicalMessageSequence = try container.decodeIfPresent(UInt64.self, forKey: .canonicalMessageSequence)
         contentType = try container.decode(String.self, forKey: .contentType)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
         forwardCid = try container.decodeIfPresent(String.self, forKey: .forwardCid)
         forwardMessageId = try container.decodeIfPresent(String.self, forKey: .forwardMessageId)
         forwardParentCid = try container.decodeIfPresent(String.self, forKey: .forwardParentCid)

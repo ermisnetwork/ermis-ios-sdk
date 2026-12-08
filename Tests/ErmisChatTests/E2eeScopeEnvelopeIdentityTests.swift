@@ -88,4 +88,78 @@ final class E2eeScopeEnvelopeIdentityTests: XCTestCase {
         XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(try envelope(payload: payload, root: root), try envelope(time: eventTime, payload: payload, root: root)))
         XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(try envelope(payload: ["id": "other"]), try envelope(time: eventTime, payload: ["id": "other"])))
     }
+
+    func testEditedLiveMessageMatchesImmutableWrapperIndexCopyInBothOrders() throws {
+        // Reproduces BUG-IOS-DUAL-INDEX-EDITED-MESSAGE-DUPLICATE-01:
+        // Bellboy mutates the `messages`-table row in place on edit (`updated_at > created_at`,
+        // `last_event_seq` bumped, new `mls_ciphertext`) while the 5us-later `e2ee_sync_index`
+        // wrapper keeps the immutable original creation snapshot.
+        let liveEdited = try envelope(
+            time: messageTime,
+            payload: [
+                "mls_ciphertext": "EDITED_CIPHERTEXT_354B",
+                "updated_at": "2026-11-05T04:22:15.100000Z",
+                "last_event_seq": 502,
+            ]
+        )
+        let indexOriginal = try envelope(
+            time: eventTime,
+            payload: [
+                "mls_ciphertext": "ORIGINAL_CIPHERTEXT_244B",
+                "last_event_seq": 501,
+            ]
+        )
+        XCTAssertTrue(E2eeScopeEnvelopeIdentity.matches(liveEdited, indexOriginal))
+        XCTAssertTrue(E2eeScopeEnvelopeIdentity.matches(indexOriginal, liveEdited))
+
+        // Immutable fields (epoch, user, cid, aad, unknown fields) must still fail closed even when edited!
+        let tamperedEpoch = try envelope(
+            time: messageTime,
+            payload: [
+                "mls_ciphertext": "EDITED_CIPHERTEXT_354B",
+                "updated_at": "2026-11-05T04:22:15.100000Z",
+                "mls_epoch": 67,
+            ]
+        )
+        XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(tamperedEpoch, indexOriginal))
+
+        // Reversed last_event_seq (live older than creation index) must still fail closed.
+        let regressedSeq = try envelope(
+            time: messageTime,
+            payload: [
+                "mls_ciphertext": "EDITED_CIPHERTEXT_354B",
+                "updated_at": "2026-11-05T04:22:15.100000Z",
+                "last_event_seq": 500,
+            ]
+        )
+        XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(regressedSeq, indexOriginal))
+    }
+
+    func testReactionMetadataDriftOnLiveMessageMatchesImmutableWrapperIndexCopy() throws {
+        let liveReacted = try envelope(
+            time: messageTime,
+            payload: [
+                "last_event_seq": 505,
+                "reaction_counts": ["like": 1],
+            ]
+        )
+        let indexOriginal = try envelope(
+            time: eventTime,
+            payload: [
+                "last_event_seq": 504,
+            ]
+        )
+        XCTAssertTrue(E2eeScopeEnvelopeIdentity.matches(liveReacted, indexOriginal))
+        XCTAssertTrue(E2eeScopeEnvelopeIdentity.matches(indexOriginal, liveReacted))
+
+        // Ciphertext drift WITHOUT `updated_at > created_at` must STILL be rejected!
+        let uneditedCipherMismatch = try envelope(
+            time: messageTime,
+            payload: [
+                "mls_ciphertext": "TAMPERED",
+                "last_event_seq": 505,
+            ]
+        )
+        XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(uneditedCipherMismatch, indexOriginal))
+    }
 }

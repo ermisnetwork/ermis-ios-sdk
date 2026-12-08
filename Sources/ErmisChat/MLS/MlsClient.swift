@@ -78,6 +78,7 @@ public class MlsClient {
     private let storageIsolationAvailable: Bool
     let allowExpiredJoinTreeLeaves: Bool
     private var providerDatabaseURL: URL?
+    private var receiveCheckpointStore: MlsReceiveCheckpointStore?
     private let installationSetupLock = NSRecursiveLock()
     private var providerScopeLeases: [MlsProviderScopeLease] = []
     var deviceBindingDidChange: (() -> Void)?
@@ -129,6 +130,7 @@ public class MlsClient {
               loadPendingGenerationJoin(cid: intent.cid) == nil else { throw MlsSendIntentError.conflict }
         let context = try generationContext(for: marker)
         guard try context.provider.keyPackageUploadProviderId() == intent.providerId else { throw MlsSendIntentError.conflict }
+        receiveCheckpointStore?.invalidateForOutbound(cid: intent.cid, groupId: intent.groupId)
         // The native primitive loads a transaction-local group, commits ratchet+cipher together,
         // and releases it. Never save a previously loaded handle after this call.
         return try context.identity.prepareApplicationSend(provider: context.provider,
@@ -268,6 +270,8 @@ public class MlsClient {
         userId = nil
         hasSetup = false
         providerDatabaseURL = nil
+        receiveCheckpointStore?.close()
+        receiveCheckpointStore = nil
         providerDatabaseCleanupURLs = []
         currentProviderMigrationMarkerKey = nil
         generationProviders = [:]
@@ -309,6 +313,8 @@ public class MlsClient {
         identity = nil
         hasSetup = false
         providerDatabaseURL = nil
+        receiveCheckpointStore?.close()
+        receiveCheckpointStore = nil
         providerDatabaseCleanupURLs = []
         currentProviderMigrationMarkerKey = nil
         generationProviders = [:]
@@ -404,6 +410,10 @@ public class MlsClient {
 
         self.provider = provider
         providerDatabaseURL = resolvedURL
+        receiveCheckpointStore?.close()
+        receiveCheckpointStore = try? MlsReceiveCheckpointStore(
+            databaseURL: resolvedURL.deletingPathExtension().appendingPathExtension("receive-checkpoints.sqlite")
+        )
         providerDatabaseCleanupURLs = Self.uniqueURLs(
             [resolvedURL, destinationURL] + legacyCandidates
         )
@@ -481,6 +491,8 @@ public class MlsClient {
         userId = nil
         hasSetup = false
         providerDatabaseURL = nil
+        receiveCheckpointStore?.close()
+        receiveCheckpointStore = nil
         providerDatabaseCleanupURLs = []
         currentProviderMigrationMarkerKey = nil
         generationProviders = [:]
@@ -678,8 +690,71 @@ public class MlsClient {
         return try generationProvider(for: nil)
     }
 
+    private func activeProviderPath(for group: Group, cid: String) -> String? {
+        if let path = providerContextByGroupId[group.groupId()] {
+            return path
+        }
+        if let path = loadGenerationMarker(cid: cid)?.providerPath {
+            return path
+        }
+        return providerDatabaseURL?.path
+    }
+
+    private func activeProviderPath(for cid: String) -> String? {
+        if let path = loadGenerationMarker(cid: cid)?.providerPath {
+            return path
+        }
+        return providerDatabaseURL?.path
+    }
+
+    @discardableResult
+    func captureReceiveCheckpoint(cid: String, group: Group) -> Bool {
+        guard let store = receiveCheckpointStore,
+              let path = activeProviderPath(for: group, cid: cid) else { return false }
+        return store.capture(cid: cid, groupId: group.groupId(), providerPath: path, epoch: group.epoch())
+    }
+
+    func commitReceiveCheckpoint(cid: String) {
+        receiveCheckpointStore?.commit(cid: cid)
+    }
+
+    @discardableResult
+    func rollbackReceiveCheckpointIfSafe(cid: String, group: Group) -> Bool {
+        guard let store = receiveCheckpointStore,
+              let path = activeProviderPath(for: group, cid: cid) else { return false }
+        return store.rollbackIfSafe(cid: cid, expectedGroupId: group.groupId(), expectedProviderPath: path)
+    }
+
+    @discardableResult
+    func recoverPendingReceiveCheckpoint(cid: String) -> Bool {
+        guard let store = receiveCheckpointStore,
+              let pending = store.pendingCheckpoint(cid: cid),
+              let activePath = activeProviderPath(for: cid) else { return false }
+        let rolledBack = store.rollbackIfSafe(
+            cid: cid,
+            expectedGroupId: pending.groupId,
+            expectedProviderPath: activePath
+        )
+        if rolledBack {
+            log.warning(
+                "mls_receive_checkpoint stage=crash_recovery rolled_back=true epoch=\(pending.epoch)",
+                subsystems: .mls
+            )
+        }
+        return rolledBack
+    }
+
+    func currentReceiveOutboundFence(cid: String, groupId: Data? = nil) -> Int64 {
+        receiveCheckpointStore?.currentOutboundFence(cid: cid, groupId: groupId) ?? 0
+    }
+
+    func invalidateReceiveCheckpointForOutbound(cid: String, groupId: Data? = nil) {
+        receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: groupId)
+    }
+
     func createGroup(cid: String, generation: UInt64, groupId: Data) throws -> Group {
         assertMutationExecutor()
+        receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: groupId)
         guard generation > 0, !groupId.isEmpty, groupId.count <= 255 else {
             throw ClientError.Unexpected("Invalid generation-aware MLS GroupId.")
         }
@@ -1047,6 +1122,7 @@ public class MlsClient {
 
     func addMember(to group: Group, memberKeyPackages: [KeyPackage]) throws -> CommitBundle {
         assertMutationExecutor()
+        receiveCheckpointStore?.invalidateForOutbound(groupId: group.groupId())
         let (provider, identity) = try generationContext(for: group)
         
         if group.hasPendingCommit() {
@@ -1061,6 +1137,7 @@ public class MlsClient {
 
     func removeMember(_ userId: String, in group: Group) throws -> CommitBundle {
         assertMutationExecutor()
+        receiveCheckpointStore?.invalidateForOutbound(groupId: group.groupId())
         let (provider, identity) = try generationContext(for: group)
         let commitBundle = try group.removeUser(provider: provider, sender: identity, userId: userId)
         return commitBundle
@@ -1068,6 +1145,7 @@ public class MlsClient {
 
     func removeMembers(_ userIds: [String], in group: Group) throws -> CommitBundle {
         assertMutationExecutor()
+        receiveCheckpointStore?.invalidateForOutbound(groupId: group.groupId())
         let (provider, identity) = try generationContext(for: group)
         traceRemovalLeaves(userIds, group: group)
         log.debug("TTTTT AAAA BEFORE REMOVE USER, EPOCH: \(group.epoch())")
@@ -1176,6 +1254,7 @@ public class MlsClient {
         )
         let encryptedData: Data
         do {
+            receiveCheckpointStore?.invalidateForOutbound(groupId: group.groupId())
             captureArchive(group)
             encryptedData = try group.createMessage(
                 provider: provider,
@@ -1247,6 +1326,7 @@ public class MlsClient {
         )
         let encryptedData: Data
         do {
+            receiveCheckpointStore?.invalidateForOutbound(groupId: group.groupId())
             captureArchive(group)
             encryptedData = try group.createMessageWithAad(
                 provider: provider,
@@ -1296,6 +1376,7 @@ public class MlsClient {
     func mergePendingCommit(in cid: ChannelId) throws {
         assertMutationExecutor()
         let group = try loadGroup(with: cid.rawValue)
+        receiveCheckpointStore?.invalidateForOutbound(cid: cid.rawValue, groupId: group.groupId())
         let provider = try generationProvider(for: group)
         captureArchive(group)
         try group.mergePendingCommit(provider: provider)
@@ -1314,6 +1395,7 @@ public class MlsClient {
     func commitPendingProposal(in cid: ChannelId) throws {
         assertMutationExecutor()
         let group = try loadGroup(with: cid.rawValue)
+        receiveCheckpointStore?.invalidateForOutbound(cid: cid.rawValue, groupId: group.groupId())
         let (provider, identity) = try generationContext(for: group)
         try group.commitPendingProposals(provider: provider, sender: identity)
     }
@@ -1371,6 +1453,7 @@ public class MlsClient {
 
     func encrypt(data: Data, in group: Group) throws -> Data {
         assertMutationExecutor()
+        receiveCheckpointStore?.invalidateForOutbound(groupId: group.groupId())
         let (provider, identity) = try generationContext(for: group)
         captureArchive(group)
         let encryptedData = try group.createMessage(provider: provider, sender: identity, plaintext: data)
@@ -1679,6 +1762,9 @@ public class MlsClient {
 
     func externalJoin(groupInfo: Data, expectedGroupId: Data? = nil) throws -> ExternalJoinResult {
         assertMutationExecutor()
+        if let expectedGroupId {
+            receiveCheckpointStore?.invalidateForOutbound(groupId: expectedGroupId)
+        }
         guard let provider else {
             throw ClientError.MlsNoProviderError()
         }
@@ -1687,6 +1773,7 @@ public class MlsClient {
         }
         let externalJoinResult = try joinExternalWithPolicy(provider: provider, identity: identity, groupInfo: groupInfo,
                                                            ratchetTree: nil, allowExpiredTreeLeaves: allowExpiredJoinTreeLeaves)
+        receiveCheckpointStore?.invalidateForOutbound(groupId: externalJoinResult.group.groupId())
         if let expectedGroupId, externalJoinResult.group.groupId() != expectedGroupId {
             throw ClientError.Unexpected(
                 "External-join GroupId does not match authoritative generation."
@@ -1703,6 +1790,7 @@ public class MlsClient {
     func externalJoinIsolated(cid: String, generation: UInt64, groupInfo: Data, expectedGroupId: Data?,
                               expectedTargetEpoch: UInt64?) throws -> ExternalJoinResult {
         assertMutationExecutor()
+        receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: expectedGroupId)
         guard provider != nil, let identity, let userId, let providerDatabaseURL else {
             throw ClientError.MlsNoIdentityError()
         }
@@ -1828,6 +1916,7 @@ public class MlsClient {
     func deleteGroup(cid: String) throws {
         assertMutationExecutor()
         let marker = loadGenerationMarker(cid: cid)
+        receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: marker?.groupId)
         var deletedEpoch: UInt64?
         do {
             let group = try loadGroup(with: cid)
@@ -1863,6 +1952,7 @@ public class MlsClient {
     func addMembersWithRemovals(in cid: String, removeUserIds: [String], addMembers: [KeyPackage]) throws -> (CommitBundle, RatchetTree, Int) {
         assertMutationExecutor()
         let group = try loadGroup(with: cid)
+        receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: group.groupId())
         let (provider, identity) = try generationContext(for: group)
         if group.hasPendingCommit() {
             throw ClientError.Unexpected("MLS mutation pending; reconcile server ACK before retry")
@@ -1895,6 +1985,7 @@ public class MlsClient {
     func removeMembersWithRemovals(in cid: String, removeUserIds: [String]) throws {
         assertMutationExecutor()
         let group = try loadGroup(with: cid)
+        receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: group.groupId())
         let (provider, identity) = try generationContext(for: group)
         try group.commitMemberRemovals(provider: provider, sender: identity, removeUserIds: removeUserIds)
     }

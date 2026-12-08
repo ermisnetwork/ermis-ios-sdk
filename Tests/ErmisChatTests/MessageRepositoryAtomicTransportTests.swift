@@ -53,6 +53,8 @@ final class MessageRepositoryAtomicTransportTests: XCTestCase {
         var beforePrepare: (() throws -> Void)?
         var beforeAccept: (() -> Void)?
         var beforeDispatch: (() -> Void)?
+        var beforePendingReconciliations: (() -> Void)?
+        var beforeOutgoingIntentLookup: (() -> Void)?
         override func markOutgoingDispatch(_ original: MlsSendIntent) throws -> MlsSendIntent {
             beforeDispatch?()
             return try super.markOutgoingDispatch(original)
@@ -60,6 +62,14 @@ final class MessageRepositoryAtomicTransportTests: XCTestCase {
         override func acceptOutgoingSend(_ original: MlsSendIntent) throws {
             beforeAccept?()
             try super.acceptOutgoingSend(original)
+        }
+        override func pendingOutgoingReconciliations() throws -> [MlsSendIntent] {
+            beforePendingReconciliations?()
+            return try super.pendingOutgoingReconciliations()
+        }
+        override func outgoingSendIntent(uuid: String) throws -> MlsSendIntent? {
+            beforeOutgoingIntentLookup?()
+            return try super.outgoingSendIntent(uuid: uuid)
         }
         override func prepareOutgoingSend(_ request: MessageRequestBody, payload: E2ePayload, cid: ChannelId) throws -> MlsSendIntent {
             try beforePrepare?()
@@ -79,6 +89,12 @@ final class MessageRepositoryAtomicTransportTests: XCTestCase {
     func testCancelAfterDispatchKeepsReconcileObligationAndLateCanonicalTruth() throws { try scenario(cancelAfterDispatch: true) }
     func testLostAckReconcilesAutomaticallyWithoutRetryOrLifecycleWake() throws {
         try scenario(cancelAfterDispatch: false, automaticReconcile: true)
+    }
+    func testFailedSendReconcileReleasesWriterBeforeMlsInboxRead() throws {
+        try scenario(cancelAfterDispatch: false, automaticReconcile: true, probeFailedReconcileWriter: true)
+    }
+    func testSendPreflightReleasesReadOnlyContextBeforeMlsLookup() throws {
+        try scenario(cancelAfterDispatch: false, directAcceptance: true, probePreflightReadOnlyContext: true)
     }
     func testWakeArrivingDuringReconcileIsCoalescedAfterUnknownOutcome() throws {
         try scenario(cancelAfterDispatch: false, coalescedWake: true)
@@ -233,7 +249,9 @@ final class MessageRepositoryAtomicTransportTests: XCTestCase {
 
     private func scenario(cancelAfterDispatch: Bool, cancelBeforeIntent: Bool = false,
                           automaticReconcile: Bool = false, coalescedWake: Bool = false,
-                          directAcceptance: Bool = false, probeDispatchWriter: Bool = false) throws {
+                          directAcceptance: Bool = false, probeDispatchWriter: Bool = false,
+                          probeFailedReconcileWriter: Bool = false,
+                          probePreflightReadOnlyContext: Bool = false) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("message-repository-" + UUID().uuidString)
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "message-repository-" + UUID().uuidString))
         let devices = MlsDeviceIdStore(defaults: defaults, legacyDefaults: defaults, secureStore: SecureStore())
@@ -276,6 +294,26 @@ final class MessageRepositoryAtomicTransportTests: XCTestCase {
                 database.writableContext.perform { writerAvailable.signal() }
                 XCTAssertEqual(writerAvailable.wait(timeout: .now() + 2), .success,
                     "Outgoing dispatch must release the database writer before waiting for MLS")
+            }
+        }
+        if probeFailedReconcileWriter {
+            e2e.beforePendingReconciliations = {
+                // Reproduce the ABBA deadlock: markMessageAsFailedToSend must release
+                // writableContext before resumeDispatchedIntents enters MLS.
+                let writerAvailable = DispatchSemaphore(value: 0)
+                database.writableContext.perform { writerAvailable.signal() }
+                XCTAssertEqual(writerAvailable.wait(timeout: .now() + 2), .success,
+                    "Failed-send reconciliation wake must release the database writer before entering MLS")
+            }
+        }
+        if probePreflightReadOnlyContext {
+            e2e.beforeOutgoingIntentLookup = {
+                // Reproduce the ABBA deadlock: sendMessage preflight must release
+                // backgroundReadOnlyContext before calling outgoingSendIntent (MLS executor).
+                let readOnlyAvailable = DispatchSemaphore(value: 0)
+                database.backgroundReadOnlyContext.perform { readOnlyAvailable.signal() }
+                XCTAssertEqual(readOnlyAvailable.wait(timeout: .now() + 2), .success,
+                    "Send preflight must release backgroundReadOnlyContext before entering MLS")
             }
         }
         e2e.beforeAccept = {
@@ -417,5 +455,79 @@ final class MessageRepositoryAtomicTransportTests: XCTestCase {
             XCTAssertNil(session.message(id: uuid)?.localMessageState)
             XCTAssertEqual(session.message(id: uuid)?.isHardDeleted, cancelAfterDispatch)
         }
+    }
+
+    /// Reproduces `BUG-IOS-SEND-INTENT-CAPACITY-LEAK-ON-REJECTED-SEND-01`:
+    /// When Bellboy deterministically rejects a first-attempt `POST /message` with HTTP 409
+    /// `epoch_stale` (proving the message was never persisted), `MessageRepository` MUST retire
+    /// the `.dispatched` `MlsSendIntent` to `.canceled` (`nativeRetired == true`) so repeated
+    /// epoch-stale rejections can never exhaust the 256-slot `ermis_send_intents_v1` budget.
+    func testEpochStalePreflightRejectionRetiresDispatchedIntentWithoutLeakingCapacity() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("stale-retire-" + UUID().uuidString)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "stale-retire-" + UUID().uuidString))
+        let devices = MlsDeviceIdStore(defaults: defaults, legacyDefaults: defaults, secureStore: SecureStore())
+        let client = MlsClient(storageFolderURL: root, deviceIdStore: devices, userDefaults: defaults, importLegacyStorage: false)
+        try client.setup(with: "native-sender")
+        let cid = try ChannelId(cid: "team:project:stale-retire-capacity")
+        let native = try XCTUnwrap(client.provider), signer = try XCTUnwrap(client.identity)
+        let group = try Group.createWithCid(provider: native, founder: signer, cid: cid.rawValue)
+        let peerProvider = Provider(), peer = try Identity(provider: peerProvider, userId: "stale-peer")
+        _ = try group.addMembers(provider: native, sender: signer, newMembers: [peer.keyPackage(provider: peerProvider)])
+        try group.mergePendingCommit(provider: native); try group.saveState(provider: native)
+
+        let database = DatabaseContainer(kind: .inMemory, shouldResetEphemeralValuesOnStart: false)
+        let loaded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !database.persistentStoreCoordinator.persistentStores.isEmpty }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 5), .completed)
+        let now = Date()
+        let account = CurrentUserPayload(id: "native-sender", projectId: "project", name: "Fixture", imageURL: nil,
+            phone: nil, email: nil, role: .user, createdAt: now, updatedAt: now, deactivatedAt: nil,
+            lastActiveAt: now, isOnline: false, isInvisible: false, isBanned: false, isBlocked: false,
+            language: nil, isEmailVerified: true, bellBoyId: "", aboutMe: "")
+        let channel = try JSONDecoder.ermis.decode(ChannelPayload.self, from: Data("""
+        {"channel":{"cid":"\(cid.rawValue)","type":"team","name":"Fixture","mls_enabled":true,"mls_epoch":1,
+        "created_at":"2026-11-02T00:00:00Z","updated_at":"2026-11-02T00:00:00Z","member_count":2},"messages":[],"read":[]}
+        """.utf8))
+        let uuid = UUID().uuidString.lowercased()
+        try database.writeAndWait { session in
+            try session.saveCurrentUser(payload: account, projectId: "project")
+            try session.saveChannel(payload: channel)
+            let dto = try session.createNewMessage(in: cid, messageId: uuid, text: "stale-epoch-msg", quotedMessageId: nil)
+            dto.localMessageState = .pendingSend
+        }
+        let base = try XCTUnwrap(URL(string: "https://transport-fixture.invalid"))
+        let encoder = DefaultRequestEncoder(baseURL: base, authURL: base, stickerURL: base, apiKey: APIKey("fixture"))
+        let decoder = DefaultRequestDecoder(), config = URLSessionConfiguration.ephemeral
+        let api = TransportAPI(
+            sessionConfiguration: config,
+            requestEncoder: encoder,
+            requestDecoder: decoder,
+            uploader: ErmisUploader(uploadClient: ErmisUploadClient(encoder: encoder, decoder: decoder, sessionConfiguration: config)),
+            downloader: ErmisDownloader(client: ErmisDownloadClient(sessionConfiguration: config))
+        )
+        let center = EventNotificationCenter(database: database)
+        let e2e = E2eRepository(database: database, eventNotificationCenter: center, mlsClient: client, apiClient: api)
+        let repository = MessageRepository(database: database, apiClient: api, e2eRepository: e2e)
+
+        let errPayload = try JSONDecoder().decode(
+            ErmisErrorPayload.self,
+            from: Data(#"{"ermis_code":409,"message":"epoch_stale: message encrypted with epoch 1, current group epoch is 2"}"#.utf8)
+        )
+        var reconcileCalls = 0
+        api.transport = { path, _ in
+            if path.hasSuffix("/message/reconcile") { reconcileCalls += 1 }
+            throw ErmisApiError(payload: errPayload, httpStatusCode: 409)
+        }
+
+        let done = expectation(description: "stale epoch rejection completes")
+        repository.sendMessage(with: uuid) { result in
+            if case .success = result { XCTFail("Expected epoch_stale failure") }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 10)
+
+        let intent = try XCTUnwrap(try e2e.outgoingSendIntent(uuid: uuid))
+        XCTAssertEqual(intent.phase, .canceled, "Deterministic epoch_stale rejection must retire intent to .canceled")
+        XCTAssertTrue(intent.nativeRetired, "Native send artifact must be retired so 256-slot capacity cannot leak")
+        XCTAssertEqual(reconcileCalls, 0, "Retired preflight rejection must not trigger /message/reconcile")
     }
 }

@@ -76,118 +76,126 @@ class MessageRepository {
                 return
             }
 
-            var requestBody = dto.asRequestBody() as MessageRequestBody
+            let isE2eeChannel = dto.channel?.isE2eeEnabled == true
+            let hasEncryptedData = dto.encryptedData != nil
+            let minimumEpoch = dto.mlsEpoch
+            let snapshotRequestBody = dto.asRequestBody() as MessageRequestBody
+            let hasLocalAttachments = dto.attachments.contains(where: { $0.localURL != nil })
+            let cachedPayloadResult: Result<E2ePayload?, Error> = Result { try dto.decryptedMessage?.asPayload() }
 
-            // Topics inherit their parent channel's MLS group, so `isE2eeEnabled`
-            // also returns true for a topic under an E2EE parent.
-            let checkpoint: MlsSendIntent?
-            do { checkpoint = try self.e2eRepository.outgoingSendIntent(uuid: messageId) }
-            catch {
-                completion(.failure(.failedToEncryptedMessage(error)))
-                return
-            }
-            let isEncrypted = dto.channel?.isE2eeEnabled == true || dto.encryptedData != nil || checkpoint != nil
-            let e2eeTrace = isEncrypted
-                ? E2eeSendTrace.Context(messageId: messageId, cid: cid)
-                : nil
-
-            if isEpochStaleRetry && !epochRecoveryCompleted {
-                let minimumEpoch = dto.mlsEpoch
-                e2eeTrace?.info(
-                    stage: "epoch_stale_scope_sync_started",
-                    epoch: UInt64(max(0, minimumEpoch))
-                )
-                self.e2eRepository.recoverMessageEpoch(
-                    in: cid,
-                    minimumEpoch: minimumEpoch
-                ) { [weak self] result in
-                    guard let self else { return }
-                    switch result {
-                    case .success(let localEpoch):
-                        e2eeTrace?.info(
-                            stage: "epoch_stale_scope_sync_succeeded",
-                            epoch: localEpoch
-                        )
-                        self.sendMessage(
-                            with: messageId,
-                            epochRecoveryCompleted: true,
-                            completion: completion
-                        )
-                    case .failure(let error):
-                        e2eeTrace?.failure(stage: "epoch_stale_scope_sync_failed", error: error)
-                        self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
-                            completion(.failure(.failedToEncryptedMessage(error)))
-                        }
-                    }
-                }
-                return
-            }
-            e2eeTrace?.info(
-                stage: "send_preflight_succeeded",
-                reusedIntent: requestBody.hasDurableE2eeNetworkIntent
-            )
-            // Encrypted message preflight snapshot (must finish on backgroundReadOnlyContext before
-            // dispatching off it, so we never hold backgroundReadOnlyContext while synchronously
-            // waiting on MlsMutationExecutor or database.writeAndWait — avoiding ABBA deadlocks).
-            var preparedE2ePayload: E2ePayload? = nil
-            if isEncrypted {
-                do {
-                    if let original = checkpoint {
-                        preparedE2ePayload = try JSONDecoder().decode(E2ePayload.self, from: original.payload)
-                        _ = original.aad.isEmpty ? nil : try E2eeMessageAADV1.decoded(from: original.aad)
-                    } else {
-                    let cachedPayload = try dto.decryptedMessage?.asPayload()
-                    try Self.validateE2eeAttachmentSendBinding(message: dto, cachedPayload: cachedPayload)
-                    let e2ePayload: E2ePayload
-                    if let cachedPayload, !cachedPayload.e2eeAttachments.isEmpty {
-                        try Self.bindCompletedE2eeAttachmentEnvelope(
-                            request: &requestBody, manifests: cachedPayload.e2eeAttachments,
-                            destinationCid: cid, groupCid: self.e2eRepository.mlsGroupCid(for: cid).rawValue
-                        )
-                        e2ePayload = cachedPayload
-                    } else {
-                        let cachedMetadata = (try dto.decryptedMessage?.asPayload())?
-                            .authenticatedMetadata
-                        e2ePayload = E2ePayload(
-                            text: requestBody.text,
-                            attachments: requestBody.attachments,
-                            stickerUrl: requestBody.stickerUrl,
-                            authenticatedMetadata: cachedMetadata
-                        )
-                        if requestBody.forwardCid?.isEmpty == false
-                            || requestBody.forwardMessageId?.isEmpty == false
-                            || requestBody.forwardParentCid?.isEmpty == false {
-                            try requestBody.bindE2eeAuthenticatedEnvelope(
-                                destinationCid: cid,
-                                groupId: self.e2eRepository.mlsGroupCid(for: cid).rawValue,
-                                attachmentIds: [],
-                                forwardParentCid: requestBody.forwardParentCid
-                            )
-                        }
-                    }
-                    let authenticatedAAD = try requestBody.authenticatedAAD()
-                    if requestBody.requiresE2eeAuthenticatedSendLane && authenticatedAAD == nil {
-                        throw E2eeMessageAADError.authenticatedSendLaneUnavailable
-                    }
-                    preparedE2ePayload = e2ePayload
-                    }
-                } catch {
-                    e2eeTrace?.failure(stage: "authenticated_send_lane_unavailable", error: error)
-                    // This is a deterministic local preflight failure. The sender worker removes
-                    // the completed request, so leaving the row in `.pendingSend` strands the
-                    // optimistic bubble at 100% until a later relaunch unexpectedly retries it.
-                    self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
-                        completion(.failure(.failedToEncryptedMessage(error)))
-                    }
-                    return
-                }
-            }
-
-            let snapshotRequestBody = requestBody
-            let snapshotPayload = preparedE2ePayload
+            // Release backgroundReadOnlyContext before calling any E2eRepository method
+            // (outgoingSendIntent, recoverMessageEpoch, mlsGroupCid, prepareOutgoingSend),
+            // because MlsMutationExecutor operations synchronously call
+            // backgroundReadOnlyContext.performAndWait — holding both causes an ABBA deadlock.
             self.sendPersistenceCompletionQueue.async { [weak self] in
                 guard let self else { return }
                 var requestBody = snapshotRequestBody
+
+                // Topics inherit their parent channel's MLS group, so `isE2eeEnabled`
+                // also returns true for a topic under an E2EE parent.
+                let checkpoint: MlsSendIntent?
+                do { checkpoint = try self.e2eRepository.outgoingSendIntent(uuid: messageId) }
+                catch {
+                    completion(.failure(.failedToEncryptedMessage(error)))
+                    return
+                }
+                let isEncrypted = isE2eeChannel || hasEncryptedData || checkpoint != nil
+                let e2eeTrace = isEncrypted
+                    ? E2eeSendTrace.Context(messageId: messageId, cid: cid)
+                    : nil
+
+                if isEpochStaleRetry && !epochRecoveryCompleted {
+                    e2eeTrace?.info(
+                        stage: "epoch_stale_scope_sync_started",
+                        epoch: UInt64(max(0, minimumEpoch))
+                    )
+                    self.e2eRepository.recoverMessageEpoch(
+                        in: cid,
+                        minimumEpoch: minimumEpoch
+                    ) { [weak self] result in
+                        guard let self else { return }
+                        switch result {
+                        case .success(let localEpoch):
+                            e2eeTrace?.info(
+                                stage: "epoch_stale_scope_sync_succeeded",
+                                epoch: localEpoch
+                            )
+                            self.sendMessage(
+                                with: messageId,
+                                epochRecoveryCompleted: true,
+                                completion: completion
+                            )
+                        case .failure(let error):
+                            e2eeTrace?.failure(stage: "epoch_stale_scope_sync_failed", error: error)
+                            self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
+                                completion(.failure(.failedToEncryptedMessage(error)))
+                            }
+                        }
+                    }
+                    return
+                }
+                e2eeTrace?.info(
+                    stage: "send_preflight_succeeded",
+                    reusedIntent: requestBody.hasDurableE2eeNetworkIntent
+                )
+
+                var preparedE2ePayload: E2ePayload? = nil
+                if isEncrypted {
+                    do {
+                        if let original = checkpoint {
+                            preparedE2ePayload = try JSONDecoder().decode(E2ePayload.self, from: original.payload)
+                            _ = original.aad.isEmpty ? nil : try E2eeMessageAADV1.decoded(from: original.aad)
+                        } else {
+                            let cachedPayload = try cachedPayloadResult.get()
+                            try Self.validateE2eeAttachmentSendBinding(
+                                hasLocalAttachments: hasLocalAttachments,
+                                cachedPayload: cachedPayload
+                            )
+                            let e2ePayload: E2ePayload
+                            if let cachedPayload, !cachedPayload.e2eeAttachments.isEmpty {
+                                try Self.bindCompletedE2eeAttachmentEnvelope(
+                                    request: &requestBody, manifests: cachedPayload.e2eeAttachments,
+                                    destinationCid: cid, groupCid: self.e2eRepository.mlsGroupCid(for: cid).rawValue
+                                )
+                                e2ePayload = cachedPayload
+                            } else {
+                                let cachedMetadata = cachedPayload?.authenticatedMetadata
+                                e2ePayload = E2ePayload(
+                                    text: requestBody.text,
+                                    attachments: requestBody.attachments,
+                                    stickerUrl: requestBody.stickerUrl,
+                                    authenticatedMetadata: cachedMetadata
+                                )
+                                if requestBody.forwardCid?.isEmpty == false
+                                    || requestBody.forwardMessageId?.isEmpty == false
+                                    || requestBody.forwardParentCid?.isEmpty == false {
+                                    try requestBody.bindE2eeAuthenticatedEnvelope(
+                                        destinationCid: cid,
+                                        groupId: self.e2eRepository.mlsGroupCid(for: cid).rawValue,
+                                        attachmentIds: [],
+                                        forwardParentCid: requestBody.forwardParentCid
+                                    )
+                                }
+                            }
+                            let authenticatedAAD = try requestBody.authenticatedAAD()
+                            if requestBody.requiresE2eeAuthenticatedSendLane && authenticatedAAD == nil {
+                                throw E2eeMessageAADError.authenticatedSendLaneUnavailable
+                            }
+                            preparedE2ePayload = e2ePayload
+                        }
+                    } catch {
+                        e2eeTrace?.failure(stage: "authenticated_send_lane_unavailable", error: error)
+                        // This is a deterministic local preflight failure. The sender worker removes
+                        // the completed request, so leaving the row in `.pendingSend` strands the
+                        // optimistic bubble at 100% until a later relaunch unexpectedly retries it.
+                        self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
+                            completion(.failure(.failedToEncryptedMessage(error)))
+                        }
+                        return
+                    }
+                }
+
+                let snapshotPayload = preparedE2ePayload
                 var outgoingIntent: MlsSendIntent? = nil
                 var outgoingSessionFence: (() throws -> Void)? = nil
 
@@ -386,9 +394,17 @@ class MessageRepository {
                                 }
                             }
                         } else {
-                            if let dispatched = outgoingIntent, !wasReconcile, error.isInternetOfflineError {
-                                try? self.e2eRepository.revertOfflineUndispatchedIntent(dispatched)
-                                outgoingIntent = nil
+                            if let dispatched = outgoingIntent {
+                                if !wasReconcile, error.isInternetOfflineError {
+                                    try? self.e2eRepository.revertOfflineUndispatchedIntent(dispatched)
+                                    outgoingIntent = nil
+                                } else if Self.isDeterministicServerNonAcceptance(error, wasReconcile: wasReconcile) {
+                                    try? self.e2eRepository.rejectUndeliveredOutgoingSend(dispatched)
+                                    outgoingIntent = nil
+                                    if E2eeMessageEpochStaleRejection.parse(error) != nil {
+                                        self.e2eRepository.performE2eChannelSync(cid: cid)
+                                    }
+                                }
                             }
                             self.handleSendingMessageError(
                                 error,
@@ -436,8 +452,13 @@ class MessageRepository {
         }
         reconciliationWakeInFlight = true
         reconcileLock.unlock()
-        do { reconcileNext(ArraySlice(try e2eRepository.pendingOutgoingReconciliations())) }
-        catch { finishReconciliationWake() }
+        // Never enter MLS synchronously from a Core Data writer callback or
+        // caller queue; MLS inbox reads also acquire Core Data's writer.
+        sendPersistenceCompletionQueue.async { [weak self] in
+            guard let self else { return }
+            do { self.reconcileNext(ArraySlice(try self.e2eRepository.pendingOutgoingReconciliations())) }
+            catch { self.finishReconciliationWake() }
+        }
     }
     private func finishReconciliationWake() {
         reconcileLock.lock()
@@ -483,9 +504,33 @@ class MessageRepository {
                         if case .success = saved { try? self.e2eRepository.acceptOutgoingSend(record) }
                         self.reconcileNext(rest)
                     }
-                } catch { self.reconcileNext(rest) }
+                } catch {
+                    if Self.isDeterministicServerNonAcceptance(error, wasReconcile: true) {
+                        try? self.e2eRepository.rejectUndeliveredOutgoingSend(record)
+                    }
+                    self.reconcileNext(rest)
+                }
             }
         } catch { reconcileNext(rest) }
+    }
+
+    private static func isDeterministicServerNonAcceptance(_ error: Error, wasReconcile: Bool) -> Bool {
+        if E2eeMessageEpochStaleRejection.parse(error) != nil {
+            return !wasReconcile
+        }
+        let apiError: ErmisApiError?
+        if let direct = error as? ErmisApiError {
+            apiError = direct
+        } else if let clientError = error as? ClientError {
+            apiError = clientError.underlyingError as? ErmisApiError
+        } else {
+            apiError = nil
+        }
+        guard let status = apiError?.httpStatusCode else { return false }
+        if wasReconcile {
+            return status == 403 || status == 404 || status == 410
+        }
+        return status == 400 || status == 403 || status == 404 || status == 410 || status == 422
     }
 
     /// A cancel can observe no intent before prepare creates it. If the local row wins
@@ -511,16 +556,23 @@ class MessageRepository {
                                         completion: @escaping (Result<MlsSendIntent?, Error>) -> Void) {
         database.backgroundReadOnlyContext.perform { [weak self] in
             guard let self else { return }
-            do {
-                guard let record = try self.e2eRepository.outgoingSendIntent(uuid: messageId), record.phase != .accepted else {
-                    completion(.success(nil)); return
-                }
+            let authorCheck: Result<Bool, Error> = Result {
                 guard let dto = self.database.backgroundReadOnlyContext.message(id: messageId),
-                      dto.channel?.cid == cid.rawValue,
-                      try self.database.backgroundReadOnlyContext.currentUserIsAuthor(of: dto) else { throw MlsSendIntentError.conflict }
-                // No Core Data write transaction is held while native/client journal commits.
-                completion(.success(try self.e2eRepository.cancelOutgoingSend(uuid: messageId, destination: cid)))
-            } catch { completion(.failure(error)) }
+                      dto.channel?.cid == cid.rawValue else { return false }
+                return try self.database.backgroundReadOnlyContext.currentUserIsAuthor(of: dto)
+            }
+            // Release backgroundReadOnlyContext before calling into MLS executor.
+            self.sendPersistenceCompletionQueue.async { [weak self] in
+                guard let self else { return }
+                do {
+                    guard let record = try self.e2eRepository.outgoingSendIntent(uuid: messageId), record.phase != .accepted else {
+                        completion(.success(nil)); return
+                    }
+                    guard try authorCheck.get() else { throw MlsSendIntentError.conflict }
+                    // No Core Data context is held while native/client journal commits.
+                    completion(.success(try self.e2eRepository.cancelOutgoingSend(uuid: messageId, destination: cid)))
+                } catch { completion(.failure(error)) }
+            }
         }
     }
 
@@ -650,7 +702,9 @@ class MessageRepository {
                     )
                 )
             }
-            completion()
+            self.sendPersistenceCompletionQueue.async {
+                completion()
+            }
         })
     }
 
@@ -667,15 +721,17 @@ class MessageRepository {
                 throw MessageRepositoryError.messageNotPendingSend
             }
         }, completion: { error in
-            if let error {
-                trace?.failure(stage: "epoch_stale_rebind_persist_failed", error: error)
-                completion(.failure(error))
-            } else {
-                trace?.info(
-                    stage: "epoch_stale_rebind_persist_succeeded",
-                    epoch: UInt64(rejection.currentGroupEpoch)
-                )
-                completion(.success(()))
+            self.sendPersistenceCompletionQueue.async {
+                if let error {
+                    trace?.failure(stage: "epoch_stale_rebind_persist_failed", error: error)
+                    completion(.failure(error))
+                } else {
+                    trace?.info(
+                        stage: "epoch_stale_rebind_persist_succeeded",
+                        epoch: UInt64(rejection.currentGroupEpoch)
+                    )
+                    completion(.success(()))
+                }
             }
         })
     }
@@ -924,7 +980,17 @@ extension MessageRepository: E2eeAttachmentMessageBinding {
         message: MessageDTO,
         cachedPayload: E2ePayload?
     ) throws {
-        guard message.attachments.contains(where: { $0.localURL != nil }) else { return }
+        try validateE2eeAttachmentSendBinding(
+            hasLocalAttachments: message.attachments.contains(where: { $0.localURL != nil }),
+            cachedPayload: cachedPayload
+        )
+    }
+
+    static func validateE2eeAttachmentSendBinding(
+        hasLocalAttachments: Bool,
+        cachedPayload: E2ePayload?
+    ) throws {
+        guard hasLocalAttachments else { return }
         guard let cachedPayload, !cachedPayload.e2eeAttachments.isEmpty,
               let metadata = cachedPayload.authenticatedMetadata else {
             throw E2eeMessageAADError.authenticatedSendLaneUnavailable

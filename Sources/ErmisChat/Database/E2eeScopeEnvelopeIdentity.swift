@@ -1,8 +1,32 @@
 import Foundation
 
 /// One application can occur in both the message index and its wrapper-event index.
-/// They retain different ordering clocks while identifying the exact same message payload.
+/// They retain different ordering clocks while identifying the same canonical message.
+/// Because Bellboy mutates the live `messages` table in place on edits/reactions/pins while
+/// the `e2ee_sync_index` wrapper keeps the immutable creation snapshot, the `messages`-table
+/// copy (`outer.created_at == data.created_at`) may carry newer mutable fields (`updated_at`,
+/// `last_event_seq`, reaction/pin metadata, and—strictly when `updated_at > created_at`—edited
+/// `mls_ciphertext` / attachments / mentions).
 enum E2eeScopeEnvelopeIdentity {
+    private static let mutableMetadataKeys: Set<String> = [
+        "last_event_seq",
+        "reaction_counts",
+        "latest_reactions",
+        "reaction_scores",
+        "own_reactions",
+        "pinned",
+        "pinned_at",
+        "pinned_by",
+    ]
+    private static let mutableEditKeys: Set<String> = [
+        "updated_at",
+        "mls_ciphertext",
+        "e2ee_attachment_ids",
+        "attachments",
+        "mentioned_users",
+        "mentioned_all",
+    ]
+
     static func matches(_ stored: Data, _ incoming: Data) -> Bool {
         if stored == incoming { return true }
         guard case .dictionary(var a) = try? JSONDecoder().decode(RawJSON.self, from: stored),
@@ -25,9 +49,60 @@ enum E2eeScopeEnvelopeIdentity {
         b.removeValue(forKey: "created_at")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let left = try? encoder.encode(RawJSON.dictionary(a)),
-              let right = try? encoder.encode(RawJSON.dictionary(b)) else { return false }
-        return left == right
+        if let left = try? encoder.encode(RawJSON.dictionary(a)),
+           let right = try? encoder.encode(RawJSON.dictionary(b)),
+           left == right {
+            return true
+        }
+        // Only allow in-place Bellboy `messages`-table mutation drift when strictly one copy is
+        // the live `messages` row (`outer.created_at == data.created_at`) and the other is the
+        // immutable wrapper-index row (`outer.created_at > data.created_at`).
+        guard firstDate != secondDate else { return false }
+        var live = firstTime == messageTime ? a : b
+        var index = firstTime == messageTime ? b : a
+        guard case .dictionary(var liveData) = live.removeValue(forKey: "data"),
+              case .dictionary(var indexData) = index.removeValue(forKey: "data"),
+              let liveRoot = try? encoder.encode(RawJSON.dictionary(live)),
+              let indexRoot = try? encoder.encode(RawJSON.dictionary(index)),
+              liveRoot == indexRoot else { return false }
+
+        if let liveSeq = nonNegativeInt(liveData["last_event_seq"]),
+           let indexSeq = nonNegativeInt(indexData["last_event_seq"]),
+           liveSeq < indexSeq {
+            return false
+        }
+
+        let liveUpdatedDate = liveData["updated_at"]?.stringValue.flatMap(timestamp)
+        let indexUpdatedDate = indexData["updated_at"]?.stringValue.flatMap(timestamp)
+        let isGenuinePostCreateEdit: Bool = {
+            guard let liveUpdatedDate, liveUpdatedDate > messageDate else { return false }
+            if let indexUpdatedDate {
+                return indexUpdatedDate < liveUpdatedDate
+            }
+            return true
+        }()
+
+        for key in mutableMetadataKeys {
+            liveData.removeValue(forKey: key)
+            indexData.removeValue(forKey: key)
+        }
+        if isGenuinePostCreateEdit {
+            for key in mutableEditKeys {
+                liveData.removeValue(forKey: key)
+                indexData.removeValue(forKey: key)
+            }
+        }
+        guard let leftData = try? encoder.encode(RawJSON.dictionary(liveData)),
+              let rightData = try? encoder.encode(RawJSON.dictionary(indexData)) else { return false }
+        return leftData == rightData
+    }
+
+    private static func nonNegativeInt(_ value: RawJSON?) -> UInt64? {
+        guard case .number(let number)? = value,
+              number.isFinite,
+              number >= 0,
+              number.rounded(.towardZero) == number else { return nil }
+        return UInt64(number)
     }
 
     private static func timestamp(_ value: String) -> String? {
