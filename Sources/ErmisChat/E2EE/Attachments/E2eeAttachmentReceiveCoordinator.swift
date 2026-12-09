@@ -216,10 +216,14 @@ private struct E2eeAttachmentPreviewStoredFlightWork {
 /// action and range streaming stays behind its independent feature gate.
 final class E2eeAttachmentReceiveCoordinator {
     static let maximumConcurrentPreviewOperations = 3
+    /// Matches the maximum visible media tiles rendered on the chat timeline (`ErmisMessageGalleryView`).
+    /// Off-grid items (`#10..#50`) hydrate on demand when opened in Gallery or Channel Info.
+    static let maxEagerTimelinePreviewCount = 9
 
     private let apiClient: APIClient
     private let database: DatabaseContainer
     private let previewCache: E2eeAttachmentPreviewCache
+    private let ciphertextDiskCache: E2eeAttachmentEncryptedPreviewDiskCache
     private let operationQueue: OperationQueue
     private let flightRegistry = E2eeAttachmentPreviewFlightRegistry()
     private let flightWorkLock = NSLock()
@@ -228,15 +232,46 @@ final class E2eeAttachmentReceiveCoordinator {
     init(
         apiClient: APIClient,
         database: DatabaseContainer,
-        previewCache: E2eeAttachmentPreviewCache = .shared
+        previewCache: E2eeAttachmentPreviewCache = .shared,
+        ciphertextDiskCache: E2eeAttachmentEncryptedPreviewDiskCache = .shared
     ) {
         self.apiClient = apiClient
         self.database = database
         self.previewCache = previewCache
+        self.ciphertextDiskCache = ciphertextDiskCache
         operationQueue = OperationQueue()
         operationQueue.name = "network.ermis.e2ee.attachment-preview"
         operationQueue.qualityOfService = .utility
         operationQueue.maxConcurrentOperationCount = Self.maximumConcurrentPreviewOperations
+    }
+
+    /// Selects at most `limit` media manifests (videos first, then images — matching
+    /// `GalleryAttachmentViewInjector`) that carry a `.preview` asset so timeline arrival
+    /// never queues 41 hidden off-grid downloads for a 50-attachment message.
+    static func eagerTimelinePreviewIndices(
+        for manifests: [E2eeAttachmentManifestV1],
+        limit: Int = maxEagerTimelinePreviewCount
+    ) -> [Int] {
+        guard limit > 0 else { return [] }
+        var videoIndices: [Int] = []
+        var imageIndices: [Int] = []
+        for (index, manifest) in manifests.enumerated() {
+            guard manifest.assets.contains(where: { $0.kind == .preview }),
+                  let original = manifest.assets.first(where: { $0.kind == .original }) else {
+                continue
+            }
+            let display = original.display ?? [:]
+            let explicitType = display["attachment_type"]?.stringValue
+            let mimeType = display["mime_type"]?.stringValue?.lowercased()
+            if explicitType == AttachmentType.video.rawValue
+                || (explicitType == nil && mimeType?.hasPrefix("video/") == true) {
+                videoIndices.append(index)
+            } else if explicitType == AttachmentType.image.rawValue
+                || (explicitType == nil && mimeType?.hasPrefix("image/") == true) {
+                imageIndices.append(index)
+            }
+        }
+        return Array((videoIndices + imageIndices).prefix(limit))
     }
 
     func hydratePreviews(
@@ -245,55 +280,65 @@ final class E2eeAttachmentReceiveCoordinator {
         cid: ChannelId,
         source: E2eeAttachmentReceiveSource
     ) {
+        let eagerIndices = Self.eagerTimelinePreviewIndices(for: payload.e2eeAttachments)
         log.info(
-            "[E2EE_ATTACHMENT_RECEIVE] operation=dispatch source=\(source.rawValue) manifest_count=\(payload.e2eeAttachments.count)",
+            "[E2EE_ATTACHMENT_RECEIVE] operation=dispatch source=\(source.rawValue) manifest_count=\(payload.e2eeAttachments.count) eager_count=\(eagerIndices.count)",
             subsystems: .mls
         )
-        for (index, manifest) in payload.e2eeAttachments.enumerated() {
-            guard let preview = manifest.assets.first(where: { $0.kind == .preview }) else {
-                log.error(
-                    "[E2EE_ATTACHMENT_RECEIVE] operation=dispatch source=\(source.rawValue) state=missing_preview",
-                    subsystems: .mls
-                )
-                continue
-            }
-            let target = E2eeAttachmentPreviewPersistenceTarget(
+        for index in eagerIndices {
+            let manifest = payload.e2eeAttachments[index]
+            hydrateTimelinePreview(
                 manifest: manifest,
-                previewAssetId: preview.assetId,
-                attachmentId: AttachmentId(cid: cid, messageId: messageId, index: index)
-            )
-            if let cached = previewCache.value(for: preview.assetId) {
-                previewCache.registerAlias(
-                    attachmentId: manifest.attachmentId,
-                    previewAssetId: preview.assetId
-                )
-                previewCache.notifyPreviewAvailable(
-                    assetId: preview.assetId,
-                    attachmentId: manifest.attachmentId
-                )
-                persistRenderableAttachments(
-                    [target],
-                    previewGeneration: cached.generation,
-                    source: source
-                )
-                continue
-            }
-            let registration = flightRegistry.register(assetId: preview.assetId, target: target)
-            guard registration.shouldStartFlight else {
-                log.info(
-                    "[E2EE_ATTACHMENT_RECEIVE] operation=preview source=\(source.rawValue) state=joined_existing_flight",
-                    subsystems: .mls
-                )
-                continue
-            }
-            startPreviewFlight(
-                manifest: manifest,
-                preview: preview,
+                index: index,
+                messageId: messageId,
                 cid: cid,
-                source: source,
-                flightId: registration.flightId
+                source: source
             )
         }
+    }
+
+    func hydrateTimelinePreview(
+        manifest: E2eeAttachmentManifestV1,
+        index: Int,
+        messageId: MessageId,
+        cid: ChannelId,
+        source: E2eeAttachmentReceiveSource
+    ) {
+        guard let preview = manifest.assets.first(where: { $0.kind == .preview }) else {
+            previewCache.notifyPreviewFailed(assetId: nil, attachmentId: manifest.attachmentId)
+            return
+        }
+        if previewCache.value(for: preview.assetId) != nil {
+            previewCache.registerAlias(
+                attachmentId: manifest.attachmentId,
+                previewAssetId: preview.assetId
+            )
+            previewCache.notifyPreviewAvailable(
+                assetId: preview.assetId,
+                attachmentId: manifest.attachmentId
+            )
+            return
+        }
+        let target = E2eeAttachmentPreviewPersistenceTarget(
+            manifest: manifest,
+            previewAssetId: preview.assetId,
+            attachmentId: AttachmentId(cid: cid, messageId: messageId, index: index)
+        )
+        let registration = flightRegistry.register(assetId: preview.assetId, target: target)
+        guard registration.shouldStartFlight else {
+            log.info(
+                "[E2EE_ATTACHMENT_RECEIVE] operation=preview source=\(source.rawValue) state=joined_existing_flight",
+                subsystems: .mls
+            )
+            return
+        }
+        startPreviewFlight(
+            manifest: manifest,
+            preview: preview,
+            cid: cid,
+            source: source,
+            flightId: registration.flightId
+        )
     }
 
     /// Loads exactly one manifest preview for a visible Channel Info cell. This joins the same
@@ -373,7 +418,7 @@ final class E2eeAttachmentReceiveCoordinator {
                         cid: cid
                     )
                     try Task.checkCancellation()
-                    let previewGeneration = try self.previewCache.insert(
+                    _ = try self.previewCache.insert(
                         data,
                         for: preview.assetId,
                         attachmentId: manifest.attachmentId
@@ -383,11 +428,10 @@ final class E2eeAttachmentReceiveCoordinator {
                         flightId: flightId
                     )
                     self.removeFlightWork(assetId: preview.assetId, flightId: flightId)
-                    await self.persistRenderableAttachmentsWithRetry(
-                        finished.targets,
-                        previewGeneration: previewGeneration,
-                        source: source
-                    )
+                    // MessageDTO already projects E2EE attachments directly from MessageDecryptDTO
+                    // + E2eeAttachmentPreviewCache, and live cells hydrate in-place via
+                    // `didInsertPreviewNotification`. Avoiding per-preview Core Data writes
+                    // prevents SQLite write contention from starving Channel Info and MLS reads.
                     finished.waiters.forEach { $0.completion(.success(data)) }
                     log.info(
                         "[E2EE_ATTACHMENT_RECEIVE] operation=preview source=\(source.rawValue) state=succeeded bytes=\(data.count) target_count=\(finished.targets.count) waiter_count=\(finished.waiters.count)",
@@ -399,6 +443,12 @@ final class E2eeAttachmentReceiveCoordinator {
                         flightId: flightId
                     )
                     self.removeFlightWork(assetId: preview.assetId, flightId: flightId)
+                    if !(error is CancellationError) {
+                        self.previewCache.notifyPreviewFailed(
+                            assetId: preview.assetId,
+                            attachmentId: manifest.attachmentId
+                        )
+                    }
                     finished.waiters.forEach { $0.completion(.failure(error)) }
                     log.error(
                         "[E2EE_ATTACHMENT_RECEIVE] operation=preview source=\(source.rawValue) state=failed category=\(Self.errorCategory(error)) "
@@ -459,38 +509,53 @@ final class E2eeAttachmentReceiveCoordinator {
         guard preview.cipherSize <= E2eeAttachmentFrameCryptoV1.previewCiphertextLimit else {
             throw E2eeAttachmentReceiveError.previewTooLarge
         }
-        let grant = try await apiClient.e2eeAttachmentDownloadGrant(
-            cid: cid,
-            attachmentId: manifest.attachmentId,
-            assetId: preview.assetId
-        )
-        let downloadedURL = try await downloadFile(from: grant.downloadURL)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ErmisE2eeAttachmentPreview", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let cipherURL = directory.appendingPathComponent(UUID().uuidString + ".cipher")
         let plaintextURL = directory.appendingPathComponent(UUID().uuidString + ".preview")
+        var downloadedURL: URL?
         defer {
-            try? FileManager.default.removeItem(at: downloadedURL)
+            if let downloadedURL { try? FileManager.default.removeItem(at: downloadedURL) }
             try? FileManager.default.removeItem(at: cipherURL)
             try? FileManager.default.removeItem(at: plaintextURL)
         }
-        try FileManager.default.moveItem(at: downloadedURL, to: cipherURL)
 
-        let attributes = try FileManager.default.attributesOfItem(atPath: cipherURL.path)
-        guard let fileSize = attributes[.size] as? NSNumber,
-              fileSize.uint64Value == preview.cipherSize else {
-            throw E2eeAttachmentReceiveError.cipherSizeMismatch
-        }
-        guard try sha256Hex(of: cipherURL).caseInsensitiveCompare(preview.cipherSha256) == .orderedSame else {
-            throw E2eeAttachmentReceiveError.cipherHashMismatch
+        let effectiveCipherURL: URL
+        var shouldStoreInDiskCache = false
+        if let cachedURL = ciphertextDiskCache.cachedCiphertextURL(
+            forSha256: preview.cipherSha256,
+            expectedSize: preview.cipherSize
+        ), (try? sha256Hex(of: cachedURL).caseInsensitiveCompare(preview.cipherSha256)) == .orderedSame {
+            effectiveCipherURL = cachedURL
+        } else {
+            let grant = try await apiClient.e2eeAttachmentDownloadGrant(
+                cid: cid,
+                attachmentId: manifest.attachmentId,
+                assetId: preview.assetId
+            )
+            let fetchedURL = try await downloadFile(from: grant.downloadURL)
+            downloadedURL = fetchedURL
+            try FileManager.default.moveItem(at: fetchedURL, to: cipherURL)
+            downloadedURL = nil
+
+            let attributes = try FileManager.default.attributesOfItem(atPath: cipherURL.path)
+            guard let fileSize = attributes[.size] as? NSNumber,
+                  fileSize.uint64Value == preview.cipherSize else {
+                throw E2eeAttachmentReceiveError.cipherSizeMismatch
+            }
+            guard try sha256Hex(of: cipherURL).caseInsensitiveCompare(preview.cipherSha256) == .orderedSame else {
+                throw E2eeAttachmentReceiveError.cipherHashMismatch
+            }
+            effectiveCipherURL = cipherURL
+            shouldStoreInDiskCache = true
         }
         guard let contentKey = Data(base64Encoded: preview.contentKey),
               let noncePrefix = Data(base64Encoded: preview.noncePrefix) else {
             throw E2eeAttachmentReceiveError.invalidKeyMaterial
         }
         let result = try E2eeAttachmentFrameCryptoV1.decryptFile(
-            at: cipherURL,
+            at: effectiveCipherURL,
             to: plaintextURL,
             contentKey: contentKey,
             noncePrefix: noncePrefix,
@@ -510,6 +575,9 @@ final class E2eeAttachmentReceiveCoordinator {
         let data = try Data(contentsOf: plaintextURL, options: .mappedIfSafe)
         guard data.count <= Int(E2eeAttachmentFrameCryptoV1.previewCiphertextLimit) else {
             throw E2eeAttachmentReceiveError.previewTooLarge
+        }
+        if shouldStoreInDiskCache {
+            ciphertextDiskCache.storeVerifiedCiphertext(from: cipherURL, sha256: preview.cipherSha256)
         }
         return data
     }

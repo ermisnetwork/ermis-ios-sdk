@@ -163,8 +163,13 @@ open class VideoAttachmentGalleryPreview: _View, UIProvider, RemoteImageDisplaya
             imageView.image = nil
             loadingIndicator.isHidden = true
             playButton.isVisible = content?.uploadingState == nil
-            if let url = content?.videoURL, url.scheme?.lowercased() == "ermis-e2ee-attachment" {
-                observeE2eePreviewHydration(for: url)
+            if let attachment = content,
+               attachment.videoURL.scheme?.lowercased() == "ermis-e2ee-attachment" {
+                observeE2eePreviewHydration(for: attachment.videoURL)
+                E2eeAttachmentPreviewCache.shared.requestPreviewIfNeeded(
+                    for: attachment.id,
+                    opaqueURL: attachment.videoURL
+                )
             }
         }
 

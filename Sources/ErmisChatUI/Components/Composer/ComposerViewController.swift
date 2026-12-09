@@ -195,10 +195,30 @@ private final class ComposerThumbnailContinuation {
     }
 }
 
+/// Pure count-limit policy shared by composer picker/paste/file/send admission paths.
+public enum ComposerAttachmentCountPolicy {
+    public static let defaultMaxAttachmentsPerMessage = 50
+
+    public static func userAttachmentCount(in attachments: [AnyAttachmentPayload]) -> Int {
+        attachments.filter { $0.type != .linkPreview }.count
+    }
+
+    public static func remainingSlots(existingCount: Int, maxAttachments: Int) -> Int {
+        max(0, max(1, maxAttachments) - max(0, existingCount))
+    }
+
+    public static func canAccept(existingCount: Int, incomingCount: Int, maxAttachments: Int) -> Bool {
+        let limit = max(1, maxAttachments)
+        return max(0, existingCount) + max(0, incomingCount) <= limit
+    }
+}
+
 /// The possible errors that can occur in attachment validation
-public enum AttachmentValidationError: Error {
+public enum AttachmentValidationError: Error, Equatable {
     /// The size of the attachment exceeds the max file size
     case maxFileSizeExceeded
+    /// Adding the attachment(s) would exceed the max attachments per message limit
+    case maxAttachmentCountExceeded(limit: Int)
 
     internal static var fileSizeMaxLimitFallback: Int64 = 2_147_287_040
 }
@@ -664,13 +684,35 @@ open class ComposerViewController: _ViewController,
         }
     }()
 
+    /// Maximum number of user-selected attachments permitted in a single message.
+    open var maxAttachmentsPerMessage: Int {
+        max(
+            1,
+            channelController?.client.config.maxAttachmentsPerMessage
+                ?? ComposerAttachmentCountPolicy.defaultMaxAttachmentsPerMessage
+        )
+    }
+
+    /// Number of user-selected attachments (excluding link previews) currently staged in the draft.
+    open var userAttachmentCount: Int {
+        ComposerAttachmentCountPolicy.userAttachmentCount(in: content.attachments)
+    }
+
+    /// Remaining attachment slots available before hitting `maxAttachmentsPerMessage`.
+    open func remainingAttachmentSlots() -> Int {
+        ComposerAttachmentCountPolicy.remainingSlots(
+            existingCount: userAttachmentCount,
+            maxAttachments: maxAttachmentsPerMessage
+        )
+    }
+
     /// Creates a fresh view controller for selecting photo/video attachments.
     /// Reusing a single `PHPickerViewController` retains previously picked assets across
     /// presentations, causing already-sent photos to reappear in the composer tray.
     open func makeMediaPickerVC() -> UIViewController {
         var configuration = PHPickerConfiguration(photoLibrary: .shared())
         configuration.filter = .any(of: [.images, .videos])
-        configuration.selectionLimit = 0
+        configuration.selectionLimit = max(1, remainingAttachmentSlots())
         configuration.preferredAssetRepresentationMode = .current
         let picker = PHPickerViewController(configuration: configuration)
         picker.view.tintColor = theme.colors.primary
@@ -1224,6 +1266,10 @@ open class ComposerViewController: _ViewController,
             mentionTokens = []
             channelController?.saveComposerUnsentContent(nil)
         } else {
+            if userAttachmentCount > maxAttachmentsPerMessage {
+                showAttachmentExceedsMaxCountAlert(limit: maxAttachmentsPerMessage)
+                return
+            }
             // Do not clear the composer until the optimistic message and its stable ID/plaintext
             // are durable. The revision also prevents a delayed completion from erasing text the
             // user entered while Core Data was finishing the previous draft write.
@@ -1239,6 +1285,10 @@ open class ComposerViewController: _ViewController,
 
     /// Shows a photo/media picker.
     open func showMediaPicker() {
+        guard remainingAttachmentSlots() > 0 else {
+            showAttachmentExceedsMaxCountAlert(limit: maxAttachmentsPerMessage)
+            return
+        }
         PHPhotoLibrary.requestAuthorization { [weak self] status in
             guard let self else {
                 return
@@ -1246,6 +1296,10 @@ open class ComposerViewController: _ViewController,
             DispatchQueue.main.async {
                 switch status {
                 case .authorized, .limited:
+                    guard self.remainingAttachmentSlots() > 0 else {
+                        self.showAttachmentExceedsMaxCountAlert(limit: self.maxAttachmentsPerMessage)
+                        return
+                    }
                     self.present(self.makeMediaPickerVC(), animated: true)
                 default:
                     self.showPhotoPermissionDeniedAlert()
@@ -1256,10 +1310,18 @@ open class ComposerViewController: _ViewController,
 
     /// Shows a document picker.
     @objc open func showFilePicker() {
+        guard remainingAttachmentSlots() > 0 else {
+            showAttachmentExceedsMaxCountAlert(limit: maxAttachmentsPerMessage)
+            return
+        }
         present(filePickerVC, animated: true)
     }
 
     open func showCamera() {
+        guard remainingAttachmentSlots() > 0 else {
+            showAttachmentExceedsMaxCountAlert(limit: maxAttachmentsPerMessage)
+            return
+        }
         present(cameraVC, animated: true)
     }
 
@@ -1305,6 +1367,10 @@ open class ComposerViewController: _ViewController,
     }
 
     @objc open func showPhotoPicker(sender: UIButton) {
+        guard remainingAttachmentSlots() > 0 else {
+            showAttachmentExceedsMaxCountAlert(limit: maxAttachmentsPerMessage)
+            return
+        }
         let isCameraAvailable = UIImagePickerController.isSourceTypeAvailable(.camera)
         if isCameraAvailable {
             presentAlert(
@@ -1780,6 +1846,17 @@ open class ComposerViewController: _ViewController,
             return
         }
 
+        if type != .linkPreview {
+            let maxCount = max(1, chatConfig.maxAttachmentsPerMessage)
+            guard ComposerAttachmentCountPolicy.canAccept(
+                existingCount: userAttachmentCount,
+                incomingCount: 1,
+                maxAttachments: maxCount
+            ) else {
+                throw AttachmentValidationError.maxAttachmentCountExceeded(limit: maxCount)
+            }
+        }
+
         let fileSize = (info[.size] as? Int64)
             ?? (try? AttachmentFile(url: url, fileSize: nil).size)
         guard let fileSize, fileSize >= 0 else {
@@ -1874,6 +1951,8 @@ open class ComposerViewController: _ViewController,
         switch error {
         case AttachmentValidationError.maxFileSizeExceeded:
             showAttachmentExceedsMaxSizeAlert(for: attachmentType)
+        case AttachmentValidationError.maxAttachmentCountExceeded(let limit):
+            showAttachmentExceedsMaxCountAlert(limit: limit)
         default:
             log.assertionFailure(error.localizedDescription)
         }
@@ -2018,6 +2097,26 @@ open class ComposerViewController: _ViewController,
     }
 
     open func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        guard !results.isEmpty else {
+            _Concurrency.Task {
+                await dismissPhotoPicker(picker)
+            }
+            return
+        }
+        let maxCount = maxAttachmentsPerMessage
+        guard ComposerAttachmentCountPolicy.canAccept(
+            existingCount: userAttachmentCount,
+            incomingCount: results.count,
+            maxAttachments: maxCount
+        ) else {
+            _Concurrency.Task {
+                await dismissPhotoPicker(picker)
+                await MainActor.run {
+                    self.showAttachmentExceedsMaxCountAlert(limit: maxCount)
+                }
+            }
+            return
+        }
         _Concurrency.Task {
             do {
                 let limitedAssetIds = await limitedAssets(results)
@@ -2034,6 +2133,15 @@ open class ComposerViewController: _ViewController,
                 let attachmentResults = try await self.handlePickerResults(results)
 
                 await MainActor.run {
+                    let currentLimit = self.maxAttachmentsPerMessage
+                    guard ComposerAttachmentCountPolicy.canAccept(
+                        existingCount: self.userAttachmentCount,
+                        incomingCount: attachmentResults.count,
+                        maxAttachments: currentLimit
+                    ) else {
+                        self.showAttachmentExceedsMaxCountAlert(limit: currentLimit)
+                        return
+                    }
                     let attachmentPickerResults = attachmentResults
                         .sorted { $0.0 < $1.0 }
                         .map(\.1)
@@ -2206,6 +2314,23 @@ open class ComposerViewController: _ViewController,
     // MARK: - UIDocumentPickerViewControllerDelegate
 
     open func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let maxCount = maxAttachmentsPerMessage
+        guard ComposerAttachmentCountPolicy.canAccept(
+            existingCount: userAttachmentCount,
+            incomingCount: urls.count,
+            maxAttachments: maxCount
+        ) else {
+            let showLimitAlert: () -> Void = { [weak self] in
+                self?.showAttachmentExceedsMaxCountAlert(limit: maxCount)
+            }
+            if controller.presentingViewController != nil {
+                controller.dismiss(animated: true, completion: showLimitAlert)
+            } else {
+                DispatchQueue.main.async(execute: showLimitAlert)
+            }
+            return
+        }
         let videoCandidates = urls.filter(ComposerDocumentVideoRouting.isVideoCandidate)
         guard !videoCandidates.isEmpty else {
             addDocumentAttachments(urls, videoURLs: [])
@@ -2277,6 +2402,15 @@ open class ComposerViewController: _ViewController,
     }
 
     private func addDocumentAttachments(_ urls: [URL], videoURLs: Set<URL>) {
+        let maxCount = maxAttachmentsPerMessage
+        guard ComposerAttachmentCountPolicy.canAccept(
+            existingCount: userAttachmentCount,
+            incomingCount: urls.count,
+            maxAttachments: maxCount
+        ) else {
+            showAttachmentExceedsMaxCountAlert(limit: maxCount)
+            return
+        }
         for fileURL in urls {
             let attachmentType: AttachmentType = videoURLs.contains(fileURL) ? .video : .file
             do {
@@ -2308,6 +2442,12 @@ open class ComposerViewController: _ViewController,
             fromByteCount: maxAttachmentSize(for: attachmentType)
         )
         presentAlert(message: L10n.Attachment.maxSizeExceededFormat(formattedLimit))
+    }
+
+    /// Shows an alert saying that the attachment count exceeds the per-message limit.
+    open func showAttachmentExceedsMaxCountAlert(limit: Int? = nil) {
+        let effectiveLimit = max(1, limit ?? maxAttachmentsPerMessage)
+        presentAlert(message: L10n.Attachment.maxCountExceededFormat(effectiveLimit))
     }
 
     // MARK: - InputTextViewClipboardAttachmentDelegate

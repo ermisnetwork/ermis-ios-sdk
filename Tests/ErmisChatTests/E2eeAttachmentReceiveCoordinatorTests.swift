@@ -205,8 +205,8 @@ final class E2eeAttachmentReceiveCoordinatorTests: XCTestCase {
     }
 
     func testDecodedPreviewCacheHasBoundedMemoryBudget() {
-        XCTAssertEqual(E2eeAttachmentPreviewCache.totalCostLimit, 24 * 1_024 * 1_024)
-        XCTAssertEqual(E2eeAttachmentPreviewCache.countLimit, 32)
+        XCTAssertEqual(E2eeAttachmentPreviewCache.totalCostLimit, 48 * 1_024 * 1_024)
+        XCTAssertEqual(E2eeAttachmentPreviewCache.countLimit, 256)
         XCTAssertEqual(E2eeAttachmentPreviewCache.maximumEntryCost, 4 * 1_024 * 1_024)
     }
 
@@ -250,7 +250,7 @@ final class E2eeAttachmentReceiveCoordinatorTests: XCTestCase {
         }
     }
 
-    func testPreviewCacheClearsPlaintextOnMemoryWarningAndBackground() throws {
+    func testPreviewCacheClearsOnMemoryWarningAndExplicitClearWhileSurvivingBackground() throws {
         let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).image { context in
             UIColor.systemTeal.setFill()
             context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
@@ -264,10 +264,117 @@ final class E2eeAttachmentReceiveCoordinatorTests: XCTestCase {
         NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         XCTAssertNil(E2eeAttachmentPreviewCache.shared.data(for: memoryWarningAssetId))
 
+        // Background -> foreground must keep previews cached so timeline cells do not flicker/reload.
         try E2eeAttachmentPreviewCache.shared.insert(compressed, for: backgroundAssetId)
         XCTAssertNotNil(E2eeAttachmentPreviewCache.shared.data(for: backgroundAssetId))
         NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertNotNil(E2eeAttachmentPreviewCache.shared.data(for: backgroundAssetId))
+
+        // Explicit clear (used on logout/account switch) removes all cached previews.
+        E2eeAttachmentPreviewCache.shared.clear()
         XCTAssertNil(E2eeAttachmentPreviewCache.shared.data(for: backgroundAssetId))
+    }
+
+    func testEagerTimelinePreviewIndicesCapsAtNineInDisplayOrder() {
+        var manifests: [E2eeAttachmentManifestV1] = []
+        // 48 images + 2 videos at the end (50 total) -> videos first, then first 7 images = 9 total
+        for i in 0..<48 {
+            manifests.append(makeManifest(mimeType: "image/jpeg", name: "img-\(i).jpg", width: 64, height: 64, duration: nil))
+        }
+        manifests.append(makeManifest(mimeType: "video/mp4", name: "vid-1.mp4", width: 64, height: 64, duration: 2))
+        manifests.append(makeManifest(mimeType: "video/mp4", name: "vid-2.mp4", width: 64, height: 64, duration: 3))
+
+        let indices = E2eeAttachmentReceiveCoordinator.eagerTimelinePreviewIndices(for: manifests)
+        XCTAssertEqual(indices.count, 9)
+        XCTAssertEqual(indices, [48, 49, 0, 1, 2, 3, 4, 5, 6])
+    }
+
+    func testEncryptedPreviewDiskCacheStoresAndRetrievesOnlyByValidatedSha256() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("e2ee-enc-preview-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let diskCache = E2eeAttachmentEncryptedPreviewDiskCache(directoryURL: tempDir, maxBytes: 1024 * 1024)
+
+        XCTAssertNil(E2eeAttachmentEncryptedPreviewDiskCache.validatedHexKey("../escape"))
+        XCTAssertNil(E2eeAttachmentEncryptedPreviewDiskCache.validatedHexKey("short"))
+
+        let sha = String(repeating: "a", count: 64)
+        let cipherBytes = Data(repeating: 0x5A, count: 128)
+        let srcURL = tempDir.appendingPathComponent("source.cipher")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try cipherBytes.write(to: srcURL)
+
+        diskCache.storeVerifiedCiphertext(from: srcURL, sha256: sha)
+        // Wait for async utility write queue to flush via clearAll/polling
+        let deadline = Date().addingTimeInterval(2)
+        var cachedURL: URL?
+        while Date() < deadline {
+            if let found = diskCache.cachedCiphertextURL(forSha256: sha, expectedSize: UInt64(cipherBytes.count)) {
+                cachedURL = found
+                break
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        let resolvedURL = try XCTUnwrap(cachedURL)
+        XCTAssertEqual(try Data(contentsOf: resolvedURL), cipherBytes)
+        XCTAssertNil(diskCache.cachedCiphertextURL(forSha256: sha, expectedSize: 999))
+
+        diskCache.clearAll()
+        XCTAssertNil(diskCache.cachedCiphertextURL(forSha256: sha, expectedSize: UInt64(cipherBytes.count)))
+    }
+
+    @MainActor
+    func testE2eeImagePreviewRequestsOnDemandHydrationAndStopsSpinnerOnFailure() throws {
+        let manifestAttachmentId = UUID().uuidString
+        let originalAssetId = UUID().uuidString
+        let opaqueURL = try XCTUnwrap(URL(string: "ermis-e2ee-attachment://asset/\(manifestAttachmentId)/\(originalAssetId)"))
+        let cid = try ChannelId(cid: "team:preview-project:on-demand")
+        let attachmentId = AttachmentId(cid: cid, messageId: UUID().uuidString, index: 0)
+        let payload = ImageAttachmentPayload(
+            title: "photo.jpg",
+            imageRemoteURL: opaqueURL,
+            file: AttachmentFile(type: .jpeg, size: 128, mimeType: "image/jpeg"),
+            thumbnailData: nil,
+            originalWidth: 64,
+            originalHeight: 64
+        )
+        let attachment = MessageImageAttachment(
+            id: attachmentId,
+            type: .image,
+            payload: payload,
+            thumbnailData: nil,
+            uploadingState: nil
+        )
+
+        var requestedIds: [AttachmentId] = []
+        let handlerId = E2eeAttachmentPreviewCache.shared.registerPreviewRequestHandler { reqId, _ in
+            requestedIds.append(reqId)
+        }
+        defer { E2eeAttachmentPreviewCache.shared.removePreviewRequestHandler(handlerId) }
+
+        let hostView = UIView(frame: CGRect(x: 0, y: 0, width: 120, height: 120))
+        let previewView = MessageGalleryView.ImagePreview()
+        hostView.addSubview(previewView)
+        previewView.content = attachment
+
+        XCTAssertEqual(requestedIds, [attachmentId])
+        XCTAssertTrue(previewView.loadingIndicator.isVisible)
+
+        let stopped = expectation(description: "spinner stops cleanly when preview fails")
+        let token = NotificationCenter.default.addObserver(
+            forName: E2eeAttachmentPreviewCache.didFailPreviewNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            if !previewView.loadingIndicator.isVisible {
+                stopped.fulfill()
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        E2eeAttachmentPreviewCache.shared.notifyPreviewFailed(assetId: nil, attachmentId: manifestAttachmentId)
+        wait(for: [stopped], timeout: 3)
+        XCTAssertFalse(previewView.loadingIndicator.isVisible)
     }
 
     @MainActor

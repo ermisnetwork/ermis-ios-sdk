@@ -674,6 +674,15 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
             }
             return
         }
+
+        let maxAttachments = max(1, client.config.maxAttachmentsPerMessage)
+        let userAttachmentCount = attachments.filter { $0.type != .linkPreview }.count
+        guard userAttachmentCount <= maxAttachments else {
+            callback {
+                completion?(.failure(ClientError("Maximum \(maxAttachments) attachments allowed per message.")))
+            }
+            return
+        }
         
         /// Send stop typing event.
         eventSender.stopTyping(in: cid, parentMessageId: nil)
@@ -692,6 +701,7 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
             quotedMessageId: quotedMessageId
         ) { [weak self] result in
             if let newMessage = try? result.get() {
+                self?.client.invalidateChannelAttachmentsCaches(for: cid)
                 self?.client.eventNotificationCenter.process(NewMessagePendingEvent(message: newMessage))
             }
             self?.callback {
@@ -1169,10 +1179,30 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
     
     public func getAttachments(in cid: ChannelId,
                                attachmentTypes: [ChannelAttachmentType],
+                               forceRefresh: Bool = false,
                                completion: @escaping (Result<[ChannelAttachmentPayload], Error>) -> Void) {
         client.getAttachments(in: cid,
                               attachmentTypes: attachmentTypes,
+                              forceRefresh: forceRefresh,
                               completion: completion)
+    }
+
+    public func getLinkAttachments(
+        limit: Int = 500,
+        forceRefresh: Bool = false,
+        completion: @escaping (Result<[ChannelAttachmentPayload], Error>) -> Void
+    ) {
+        guard let cid else {
+            completion(.failure(ClientError.InvalidChannelId()))
+            return
+        }
+        client.getLinkAttachments(
+            in: cid,
+            isE2eeEnabled: isE2eeEnabled,
+            limit: limit,
+            forceRefresh: forceRefresh,
+            completion: completion
+        )
     }
 
     /// Queries the E2EE Channel Info attachment projection. This path must be used for an

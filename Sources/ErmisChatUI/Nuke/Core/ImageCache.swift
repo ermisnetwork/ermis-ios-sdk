@@ -304,13 +304,12 @@ final class NukeCache<Key: Hashable, Value> {
 
     @objc
     private dynamic func didEnterBackground() {
-        // Remove most of the stored items when entering background.
-        // This behavior is similar to `NSCache` (which removes all
-        // items). This feature is not documented and may be subject
-        // to change in future Nuke versions.
+        // Keep half of the memory cache warm across background/foreground transitions so
+        // recently viewed chat timelines and Channel Info grids do not flash spinners or
+        // re-decode on resume. Memory warnings still purge 100% via `memoryPressure`.
         lock.sync {
-            _trim(toCost: Int(Double(costLimit) * 0.1))
-            _trim(toCount: Int(Double(countLimit) * 0.1))
+            _trim(toCost: Int(Double(costLimit) * 0.5))
+            _trim(toCount: Int(Double(countLimit) * 0.5))
         }
     }
 

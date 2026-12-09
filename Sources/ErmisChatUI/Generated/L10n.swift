@@ -57,6 +57,10 @@ public enum L10n {
   }
 
   public enum Attachment {
+    /// Maximum %@ attachments allowed per message.
+    public static func maxCountExceededFormat(_ p1: Any) -> String {
+      return L10n.tr("Localizable", "attachment.max-count-exceeded-format", String(describing: p1))
+    }
     /// File size exceeds the configured limit.
     public static var maxSizeExceeded: String { L10n.tr("Localizable", "attachment.max-size-exceeded") }
     /// File size exceeds the limit. Maximum allowed: %@.

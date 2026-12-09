@@ -332,6 +332,7 @@
 /// Shown when an attachment can't be uploaded because it's bigger than the allowed limit.
 "attachment.max-size-exceeded" = "File size exceeds the configured limit.";
 "attachment.max-size-exceeded-format" = "File size exceeds the limit. Maximum allowed: %@.";
+"attachment.max-count-exceeded-format" = "Maximum %@ attachments allowed per message.";
 
 /// Shown as title of pinned messages view.
 "pin.collapsed.title" = "Pinned messages";

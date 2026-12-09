@@ -81,6 +81,7 @@ final class E2eeAttachmentPreparationCoordinator {
     private let transferCoordinator: E2eeBackgroundTransferCoordinator
     private weak var initializingClient: E2eeAttachmentInitializing?
     private let wrappingKeyStore: E2eeAttachmentWrappingKeyStore
+    private let maxAttachmentsPerMessage: Int
     private let workQueue = DispatchQueue(
         label: "network.ermis.e2ee.attachment-preparation",
         qos: .utility
@@ -93,11 +94,13 @@ final class E2eeAttachmentPreparationCoordinator {
     init(
         transferCoordinator: E2eeBackgroundTransferCoordinator,
         initializingClient: E2eeAttachmentInitializing,
-        wrappingKeyStore: E2eeAttachmentWrappingKeyStore = E2eeAttachmentWrappingKeyStore(access: .mainApp)
+        wrappingKeyStore: E2eeAttachmentWrappingKeyStore = E2eeAttachmentWrappingKeyStore(access: .mainApp),
+        maxAttachmentsPerMessage: Int = 50
     ) {
         self.transferCoordinator = transferCoordinator
         self.initializingClient = initializingClient
         self.wrappingKeyStore = wrappingKeyStore
+        self.maxAttachmentsPerMessage = max(1, maxAttachmentsPerMessage)
     }
 
     @discardableResult
@@ -270,7 +273,7 @@ final class E2eeAttachmentPreparationCoordinator {
         cid: String,
         attachments: [E2eeAttachmentPreparationInput]
     ) throws -> (attemptId: String, logicalAttachments: [PreparedLogicalAttachment]) {
-        guard (1...10).contains(attachments.count) else {
+        guard (1...maxAttachmentsPerMessage).contains(attachments.count) else {
             throw E2eeAttachmentPreparationError.invalidAttachmentCount
         }
         guard (try? ChannelId(cid: cid)) != nil else {
