@@ -2,6 +2,7 @@
 // Copyright 2026 Ermis Inc.
 //
 
+import CoreData
 @testable import ErmisChat
 @testable import ErmisChatUI
 import Foundation
@@ -339,6 +340,169 @@ final class Attachment50LimitAndMediaGridTests: XCTestCase {
         XCTAssertEqual(merged[1].messageId, "msg-old")
         XCTAssertEqual(merged[1].fileName, "Example OG Title", "Richer server OG metadata must win dedupe")
         XCTAssertEqual(merged[1].thumbUrl, "https://example.com/thumb.png")
+    }
+
+    func testOriginalDownloadLoadManifestSucceedsForOrphanedDurableMessageDecryptDTO() async throws {
+        let database = DatabaseContainer(kind: .inMemory, shouldResetEphemeralValuesOnStart: false)
+        let storeLoaded = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in !database.persistentStoreCoordinator.persistentStores.isEmpty },
+            object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [storeLoaded], timeout: 5), .completed)
+        defer {
+            for context in database.allContext { context.performAndWait { context.reset() } }
+            for store in database.persistentStoreCoordinator.persistentStores {
+                try? database.persistentStoreCoordinator.remove(store)
+            }
+        }
+
+        let messageId = "orphaned-voice-\(UUID().uuidString)"
+        let attachmentId = "77777777-7777-4777-8777-777777777777"
+        let assetId = "88888888-8888-4888-8888-888888888888"
+        let key = Data(repeating: 1, count: E2eeAttachmentFrameCryptoV1.keySize).base64EncodedString()
+        let nonce = Data(repeating: 2, count: E2eeAttachmentFrameCryptoV1.noncePrefixSize).base64EncodedString()
+        let manifest = E2eeAttachmentManifestV1(
+            attachmentId: attachmentId,
+            assets: [
+                E2eeAttachmentManifestAssetV1(
+                    assetId: assetId,
+                    kind: .original,
+                    cipherSize: 16_068,
+                    cipherSha256: String(repeating: "a", count: 64),
+                    frameSize: UInt32(E2eeAttachmentFrameCryptoV1.defaultFrameSize),
+                    contentKey: key,
+                    noncePrefix: nonce,
+                    plaintextSize: 16_044,
+                    plaintextSha256: String(repeating: "b", count: 64),
+                    display: [
+                        "attachment_type": .string("voiceRecording"),
+                        "name": .string("CH1-R2I-0998-AUDIO-SIM.wav"),
+                        "mime_type": .string("audio/wav"),
+                        "duration": .number(1),
+                    ]
+                )
+            ]
+        )
+        let payload = E2ePayload(
+            text: "",
+            attachments: [],
+            e2eeAttachments: [manifest],
+            stickerUrl: nil,
+            authenticatedMetadata: E2eeAuthenticatedMessageMetadata(
+                forwardCid: nil,
+                forwardMessageId: nil,
+                forwardParentCid: nil,
+                attachmentIds: [attachmentId]
+            )
+        )
+        try database.writeAndWait { session in
+            try session.saveMessageDecrypt(
+                payload: payload,
+                messageId: messageId,
+                ciphertextHash: Data([9])
+            )
+        }
+
+        let resolved = try await E2eeAttachmentOriginalDownloadCoordinator.loadManifest(
+            messageId: messageId,
+            attachmentIndex: 0,
+            reference: .init(attachmentId: attachmentId, assetId: assetId),
+            database: database
+        )
+        XCTAssertEqual(resolved.attachmentId, attachmentId)
+        XCTAssertEqual(resolved.assets.first(where: { $0.kind == .original })?.assetId, assetId)
+    }
+
+    func testOriginalDownloadLoadManifestRejectsDeletedMessage() async throws {
+        let database = DatabaseContainer(kind: .inMemory, shouldResetEphemeralValuesOnStart: false)
+        let storeLoaded = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in !database.persistentStoreCoordinator.persistentStores.isEmpty },
+            object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [storeLoaded], timeout: 5), .completed)
+        defer {
+            for context in database.allContext { context.performAndWait { context.reset() } }
+            for store in database.persistentStoreCoordinator.persistentStores {
+                try? database.persistentStoreCoordinator.remove(store)
+            }
+        }
+
+        let messageId = "deleted-voice-\(UUID().uuidString)"
+        let attachmentId = "77777777-7777-4777-8777-777777777778"
+        let assetId = "88888888-8888-4888-8888-888888888889"
+        let key = Data(repeating: 1, count: E2eeAttachmentFrameCryptoV1.keySize).base64EncodedString()
+        let nonce = Data(repeating: 2, count: E2eeAttachmentFrameCryptoV1.noncePrefixSize).base64EncodedString()
+        let manifest = E2eeAttachmentManifestV1(
+            attachmentId: attachmentId,
+            assets: [
+                E2eeAttachmentManifestAssetV1(
+                    assetId: assetId,
+                    kind: .original,
+                    cipherSize: 16_068,
+                    cipherSha256: String(repeating: "a", count: 64),
+                    frameSize: UInt32(E2eeAttachmentFrameCryptoV1.defaultFrameSize),
+                    contentKey: key,
+                    noncePrefix: nonce,
+                    plaintextSize: 16_044,
+                    plaintextSha256: String(repeating: "b", count: 64),
+                    display: [
+                        "attachment_type": .string("voiceRecording"),
+                        "name": .string("deleted-voice.wav"),
+                        "mime_type": .string("audio/wav"),
+                        "duration": .number(1),
+                    ]
+                )
+            ]
+        )
+        let payload = E2ePayload(
+            text: "",
+            attachments: [],
+            e2eeAttachments: [manifest],
+            stickerUrl: nil,
+            authenticatedMetadata: E2eeAuthenticatedMessageMetadata(
+                forwardCid: nil,
+                forwardMessageId: nil,
+                forwardParentCid: nil,
+                attachmentIds: [attachmentId]
+            )
+        )
+        try database.writeAndWait { session in
+            let context = try XCTUnwrap(session as? NSManagedObjectContext)
+            try session.saveMessageDecrypt(
+                payload: payload,
+                messageId: messageId,
+                ciphertextHash: Data([10])
+            )
+            let author = UserDTO.loadOrCreate(id: "u1", projectId: "proj", context: context, cache: nil)
+            let msg = MessageDTO.loadOrCreate(id: messageId, context: context, cache: nil)
+            msg.cid = "team:proj:voice-del"
+            msg.type = "deleted"
+            msg.deletedAt = Date().bridgeDate
+            msg.createdAt = Date().bridgeDate
+            msg.updatedAt = Date().bridgeDate
+            msg.text = ""
+            msg.reactionScores = [:]
+            msg.reactionCounts = [:]
+            msg.mentionedUserIds = []
+            msg.isSilent = false
+            msg.mentionedAll = false
+            msg.user = author
+        }
+
+        do {
+            _ = try await E2eeAttachmentOriginalDownloadCoordinator.loadManifest(
+                messageId: messageId,
+                attachmentIndex: 0,
+                reference: .init(attachmentId: attachmentId, assetId: assetId),
+                database: database
+            )
+            XCTFail("Expected deleted message manifest load to fail closed")
+        } catch let error as E2eeAttachmentOriginalDownloadError {
+            guard case .missingMessage = error else {
+                XCTFail("Expected .missingMessage, got \(error)")
+                return
+            }
+        }
     }
 
     private func makeMediaMessage(imageCount: Int, fileCount: Int) throws -> ChatMessage {
