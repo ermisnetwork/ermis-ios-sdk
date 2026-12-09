@@ -1170,7 +1170,7 @@ actor E2eeAttachmentOriginalDownloadCoordinator {
         return try await delegate.download(request: request)
     }
 
-    private static func loadManifest(
+    static func loadManifest(
         messageId: MessageId,
         attachmentIndex: Int,
         reference: OpaqueAssetReference,
@@ -1179,9 +1179,21 @@ actor E2eeAttachmentOriginalDownloadCoordinator {
         try await withCheckedThrowingContinuation { continuation in
             let context = database.backgroundReadOnlyContext
             context.perform {
-                guard let message = context.message(id: messageId),
-                      let decrypted = message.decryptedMessage else {
+                let message = context.message(id: messageId)
+                if let message,
+                   message.deletedAt != nil || message.isHardDeleted || message.type == "deleted" {
                     continuation.resume(throwing: E2eeAttachmentOriginalDownloadError.missingMessage)
+                    return
+                }
+                guard let decrypted = message?.decryptedMessage
+                    ?? MessageDecryptDTO.load(messageId: messageId, context: context) else {
+                    continuation.resume(throwing: E2eeAttachmentOriginalDownloadError.missingMessage)
+                    return
+                }
+                if let encryptedData = message?.encryptedData,
+                   let savedHash = decrypted.ciphertextHash,
+                   savedHash != Data(SHA256.hash(data: encryptedData)) {
+                    continuation.resume(throwing: E2eeAttachmentOriginalDownloadError.missingManifest)
                     return
                 }
                 do {
