@@ -292,6 +292,10 @@ public struct ErmisClientConfig {
         2_147_287_040
     }
 
+    /// Maximum number of user-selected attachments permitted in a single message
+    /// across both Standard and E2EE channels.
+    public var maxAttachmentsPerMessage: Int = 50
+
     /// Allows to inject a custom API client for downloading attachments, if not specified, `ErmisDownloadClient` is used.
     /// If a custom `Downloader` is provided, the custom `DownloadClient` won't be used. You should use 1 of them only.
     public var customDownloadClient: DownloadClient?

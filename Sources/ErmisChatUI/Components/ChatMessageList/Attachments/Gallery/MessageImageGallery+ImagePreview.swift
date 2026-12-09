@@ -42,6 +42,14 @@ extension MessageGalleryView {
             }
         }
 
+        private var e2eePreviewFailureObserver: NSObjectProtocol? {
+            didSet {
+                if let oldValue {
+                    NotificationCenter.default.removeObserver(oldValue)
+                }
+            }
+        }
+
         // MARK: - Subviews
 
         public private(set) lazy var imageView: UIImageView = {
@@ -97,6 +105,7 @@ extension MessageGalleryView {
         override open func contentDidChanged() {
             super.contentDidChanged()
             e2eePreviewObserver = nil
+            e2eePreviewFailureObserver = nil
             let attachment = content
 
             guard let attachment else {
@@ -124,6 +133,10 @@ extension MessageGalleryView {
                     imageView.image = nil
                     loadingIndicator.isVisible = true
                     observeE2eePreviewHydration(for: opaqueURL)
+                    E2eeAttachmentPreviewCache.shared.requestPreviewIfNeeded(
+                        for: attachment.id,
+                        opaqueURL: opaqueURL
+                    )
                 }
             } else {
                 loadingIndicator.isVisible = true
@@ -160,11 +173,33 @@ extension MessageGalleryView {
                     self.imageView.image = cachedImage
                     self.loadingIndicator.isVisible = false
                     self.e2eePreviewObserver = nil
+                    self.e2eePreviewFailureObserver = nil
                 }
                 if Thread.isMainThread {
                     apply()
                 } else {
                     DispatchQueue.main.async(execute: apply)
+                }
+            }
+            e2eePreviewFailureObserver = NotificationCenter.default.addObserver(
+                forName: E2eeAttachmentPreviewCache.didFailPreviewNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                let applyFailure = { [weak self] in
+                    guard let self, self.content?.payload.imageURL == opaqueURL else { return }
+                    if let expectedAttachmentId,
+                       let notifiedAttachmentId = notification.userInfo?[E2eeAttachmentPreviewCache.attachmentIdUserInfoKey] as? String,
+                       notifiedAttachmentId != expectedAttachmentId {
+                        return
+                    }
+                    self.loadingIndicator.isVisible = false
+                    self.e2eePreviewFailureObserver = nil
+                }
+                if Thread.isMainThread {
+                    applyFailure()
+                } else {
+                    DispatchQueue.main.async(execute: applyFailure)
                 }
             }
         }
@@ -180,6 +215,7 @@ extension MessageGalleryView {
 
         deinit {
             e2eePreviewObserver = nil
+            e2eePreviewFailureObserver = nil
             imageTask?.cancel()
             imageView.image = nil
         }

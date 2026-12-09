@@ -244,6 +244,51 @@ public class ErmisClient {
             }
         )
 
+    private let channelAttachmentsCacheLock = NSLock()
+    private var standardChannelAttachmentsCache: [String: (fetchedAt: Date, items: [ChannelAttachmentPayload])] = [:]
+    var e2eeChannelAttachmentsPage1Cache: [String: (fetchedAt: Date, page: E2eeChannelAttachmentListPage)] = [:]
+    static let channelAttachmentsCacheTTL: TimeInterval = 60
+    private var channelAttachmentsEventObserver: NSObjectProtocol?
+
+    func clearChannelAttachmentsCaches() {
+        channelAttachmentsCacheLock.withLock {
+            standardChannelAttachmentsCache.removeAll()
+            e2eeChannelAttachmentsPage1Cache.removeAll()
+        }
+    }
+
+    func invalidateChannelAttachmentsCaches(for cid: ChannelId) {
+        let prefix = "\(cid.rawValue)|"
+        channelAttachmentsCacheLock.withLock {
+            standardChannelAttachmentsCache = standardChannelAttachmentsCache.filter { !$0.key.hasPrefix(prefix) }
+            e2eeChannelAttachmentsPage1Cache.removeValue(forKey: cid.rawValue)
+        }
+    }
+
+    func cachedE2eeChannelAttachmentsFirstPage(for cid: ChannelId) -> E2eeChannelAttachmentListPage? {
+        let now = Date()
+        return channelAttachmentsCacheLock.withLock {
+            guard let entry = e2eeChannelAttachmentsPage1Cache[cid.rawValue],
+                  now.timeIntervalSince(entry.fetchedAt) < Self.channelAttachmentsCacheTTL else {
+                return nil
+            }
+            return entry.page
+        }
+    }
+
+    func storeE2eeChannelAttachmentsFirstPage(_ page: E2eeChannelAttachmentListPage, for cid: ChannelId) {
+        let now = Date()
+        channelAttachmentsCacheLock.withLock {
+            e2eeChannelAttachmentsPage1Cache[cid.rawValue] = (fetchedAt: now, page: page)
+        }
+    }
+
+    func invalidateE2eeChannelAttachmentsFirstPage(for cid: ChannelId) {
+        channelAttachmentsCacheLock.withLock {
+            e2eeChannelAttachmentsPage1Cache.removeValue(forKey: cid.rawValue)
+        }
+    }
+
     func makeMessagesPaginationStateHandler() -> MessagesPaginationStateHandling {
         MessagesPaginationStateHandler()
     }
@@ -467,6 +512,27 @@ public class ErmisClient {
         setupTokenRefresher()
         setupOfflineRequestQueue()
         setupConnectionRecoveryHandler(with: environment)
+        channelAttachmentsEventObserver = eventNotificationCenter.addObserver(
+            forName: .NewEventReceived,
+            object: eventNotificationCenter,
+            queue: nil
+        ) { [weak self] notification in
+            guard let self, let event = notification.event else { return }
+            switch event {
+            case let e as MessageNewEvent:
+                self.invalidateChannelAttachmentsCaches(for: e.cid)
+            case let e as NotificationMessageNewEvent:
+                self.invalidateChannelAttachmentsCaches(for: e.cid)
+            case let e as MessageUpdatedEvent:
+                self.invalidateChannelAttachmentsCaches(for: e.cid)
+            case let e as MessageDeletedEvent:
+                self.invalidateChannelAttachmentsCaches(for: e.cid)
+            case let e as ChannelTruncatedEvent:
+                self.invalidateChannelAttachmentsCaches(for: e.cid)
+            default:
+                break
+            }
+        }
         e2eeAttachmentTransferCoordinator?.configureCompletionClient(
             apiClient,
             messageBinding: messageRepository
@@ -484,6 +550,9 @@ public class ErmisClient {
     }
 
     deinit {
+        if let channelAttachmentsEventObserver {
+            eventNotificationCenter.removeObserver(channelAttachmentsEventObserver)
+        }
         completeConnectionIdWaiters(connectionId: nil)
         completeTokenWaiters(token: nil)
     }
@@ -692,6 +761,7 @@ public class ErmisClient {
         }
         authenticationRepository.clearTokenProvider()
         authenticationRepository.cancelTimers()
+        clearChannelAttachmentsCaches()
     }
 
     /// Disconnects the chat client while preserving the current user's local data.
@@ -716,6 +786,11 @@ public class ErmisClient {
         // Stop tracking active components
         activeChannelControllers.removeAllObjects()
         activeChannelListControllers.removeAllObjects()
+        clearChannelAttachmentsCaches()
+        E2eeAttachmentPreviewCache.shared.clear()
+        if case .purgeCurrentUser = localDataPolicy {
+            E2eeAttachmentEncryptedPreviewDiskCache.shared.clearAll()
+        }
 
         // Disconnect first so no WebSocket event can enqueue MLS work after runtime teardown.
         disconnect { [weak self] in
@@ -1086,7 +1161,8 @@ public class ErmisClient {
                 e2eePreparationCoordinator: e2eeAttachmentTransferCoordinator.map {
                     E2eeAttachmentPreparationCoordinator(
                         transferCoordinator: $0,
-                        initializingClient: apiClient
+                        initializingClient: apiClient,
+                        maxAttachmentsPerMessage: config.maxAttachmentsPerMessage
                     )
                 },
                 currentUserId: { [weak self] in self?.currentUserId }
@@ -1232,22 +1308,154 @@ public class ErmisClient {
     ///   Contains Result of `ChannelAttachmentListPayload` list or `Error`
     public func getAttachments(in cid: ChannelId,
                                attachmentTypes: [ChannelAttachmentType],
+                               forceRefresh: Bool = false,
                                completion: @escaping (Result<[ChannelAttachmentPayload], Error>) -> Void) {
+        let typeKey = attachmentTypes.map(\.rawValue).sorted().joined(separator: ",")
+        let cacheKey = "\(cid.rawValue)|\(typeKey)"
+        if !forceRefresh {
+            let cached: [ChannelAttachmentPayload]? = channelAttachmentsCacheLock.withLock {
+                guard let entry = standardChannelAttachmentsCache[cacheKey],
+                      Date().timeIntervalSince(entry.fetchedAt) < Self.channelAttachmentsCacheTTL else {
+                    return nil
+                }
+                return entry.items
+            }
+            if let cached {
+                completion(.success(cached))
+                return
+            }
+        }
         apiClient.request(endpoint: .channelAttachment(cid: cid,
                                                        body: .init(attachmentTypes: attachmentTypes)),
                           completion: { [weak self] result in
+            guard let self else {
+                completion(.failure(ClientError.ClientHasBeenDeallocated()))
+                return
+            }
             switch result {
             case .success(let channelAttachmentList):
-                let channelAttachments = channelAttachmentList.attachments.map({
-                    var channelAttachment = $0
-                    channelAttachment.user = self?.getUser(with: channelAttachment.userId)
-                    return channelAttachment
-                })
-                completion(.success(channelAttachments))
+                // Batch-resolve unique sender user models once on the background read context
+                // instead of blocking `viewContext` (main thread) once per attachment.
+                let uniqueUserIds = Set(channelAttachmentList.attachments.map(\.userId))
+                let projectId = self.projectId
+                let readContext = self.databaseContainer.backgroundReadOnlyContext
+                readContext.perform {
+                    var usersById: [String: ChatUser] = [:]
+                    usersById.reserveCapacity(uniqueUserIds.count)
+                    for userId in uniqueUserIds {
+                        if let dto = readContext.user(id: userId, projectId: projectId),
+                           let user = try? dto.asModel() {
+                            usersById[userId] = user
+                        }
+                    }
+                    let channelAttachments = channelAttachmentList.attachments.map { item -> ChannelAttachmentPayload in
+                        var updated = item
+                        updated.user = usersById[item.userId]
+                        return updated
+                    }
+                    self.channelAttachmentsCacheLock.withLock {
+                        self.standardChannelAttachmentsCache[cacheKey] = (fetchedAt: Date(), items: channelAttachments)
+                    }
+                    completion(.success(channelAttachments))
+                }
             case .failure(let error):
                 completion(.failure(error))
             }
         })
+    }
+
+    /// Loads link preview items for Channel Info's Links tab across Standard, E2EE, and
+    /// upgraded Standard→E2EE channels.
+    ///
+    /// - E2EE messages keep text and links encrypted on Bellboy, so `POST /e2ee_attachments/query`
+    ///   never returns links. We extract link previews and text URLs from locally decrypted
+    ///   Core Data messages on `backgroundReadOnlyContext`, and merge any server-indexed
+    ///   Standard `linkPreview` rows when the channel is Standard or has pre-E2EE history.
+    public func getLinkAttachments(
+        in cid: ChannelId,
+        isE2eeEnabled: Bool,
+        limit: Int = 500,
+        forceRefresh: Bool = false,
+        completion: @escaping (Result<[ChannelAttachmentPayload], Error>) -> Void
+    ) {
+        let readContext = databaseContainer.backgroundReadOnlyContext
+        readContext.perform { [weak self] in
+            guard let self else {
+                completion(.failure(ClientError.ClientHasBeenDeallocated()))
+                return
+            }
+
+            let channelDTO = readContext.channel(cid: cid)
+            let hasPreE2eeHistory = channelDTO?.mlsEnabledAt != nil
+
+            let request = NSFetchRequest<MessageDTO>(entityName: MessageDTO.entityName)
+            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                NSPredicate(format: "cid == %@", cid.rawValue),
+                NSPredicate(format: "deletedAt == nil"),
+                NSPredicate(format: "isHardDeleted == NO"),
+                NSPredicate(format: "type != %@", "deleted")
+            ])
+            request.sortDescriptors = [NSSortDescriptor(keyPath: \MessageDTO.createdAt, ascending: false)]
+            request.fetchLimit = max(1, limit)
+
+            let detector = TextLinkDetector()
+            var localLinks: [ChannelAttachmentPayload] = []
+            if let messageDTOs = try? readContext.fetch(request) {
+                for dto in messageDTOs {
+                    guard let message = try? dto.asModel() else { continue }
+                    let linkAttachments = message.linkAttachments
+                    let extracted = ChannelLinkAttachmentExtractor.extractFromMessage(
+                        messageId: message.id,
+                        cid: cid,
+                        userId: message.author.id,
+                        user: message.author,
+                        createdAt: message.createdAt,
+                        updatedAt: message.updatedAt,
+                        text: message.text,
+                        linkAttachments: linkAttachments,
+                        detector: detector
+                    )
+                    if !extracted.isEmpty {
+                        localLinks.append(contentsOf: extracted)
+                    }
+                }
+            }
+
+            let shouldFetchServerLinks = !isE2eeEnabled || hasPreE2eeHistory
+            guard shouldFetchServerLinks else {
+                let merged = ChannelLinkAttachmentExtractor.mergeAndSort(
+                    serverItems: [],
+                    localItems: localLinks
+                )
+                completion(.success(merged))
+                return
+            }
+
+            self.getAttachments(
+                in: cid,
+                attachmentTypes: [.linkPreview],
+                forceRefresh: forceRefresh
+            ) { result in
+                switch result {
+                case let .success(serverItems):
+                    let merged = ChannelLinkAttachmentExtractor.mergeAndSort(
+                        serverItems: serverItems,
+                        localItems: localLinks
+                    )
+                    completion(.success(merged))
+                case let .failure(error):
+                    if !localLinks.isEmpty || isE2eeEnabled {
+                        let merged = ChannelLinkAttachmentExtractor.mergeAndSort(
+                            serverItems: [],
+                            localItems: localLinks
+                        )
+                        completion(.success(merged))
+                    } else {
+                        completion(.failure(error))
+                    }
+                }
+            }
+        }
     }
 
     func getTokenProvider(_ refreshTokenHelper: ErmisRefreshTokenHelper) -> TokenProvider? {

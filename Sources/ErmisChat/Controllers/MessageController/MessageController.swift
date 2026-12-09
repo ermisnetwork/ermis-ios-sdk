@@ -316,6 +316,15 @@ public class MessageController: DataController, DelegateCallable, DataStoreProvi
         quotedMessageId: MessageId? = nil,
         completion: ((Result<MessageId, Error>) -> Void)? = nil
     ) {
+        let maxAttachments = max(1, client.config.maxAttachmentsPerMessage)
+        let userAttachmentCount = attachments.filter { $0.type != .linkPreview }.count
+        guard userAttachmentCount <= maxAttachments else {
+            callback {
+                completion?(.failure(ClientError("Maximum \(maxAttachments) attachments allowed per message.")))
+            }
+            return
+        }
+
         let parentMessageId = self.messageId
 
         messageUpdater.createNewReply(
@@ -333,6 +342,9 @@ public class MessageController: DataController, DelegateCallable, DataStoreProvi
             quotedMessageId: quotedMessageId
         ) { [weak self] result in
             if let newMessage = try? result.get() {
+                if let cid = self?.cid {
+                    self?.client.invalidateChannelAttachmentsCaches(for: cid)
+                }
                 self?.client.eventNotificationCenter.process(NewMessagePendingEvent(message: newMessage))
             }
             self?.callback {

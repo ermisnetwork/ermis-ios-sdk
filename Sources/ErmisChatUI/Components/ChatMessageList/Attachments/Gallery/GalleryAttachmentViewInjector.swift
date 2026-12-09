@@ -51,6 +51,21 @@ open class GalleryAttachmentViewInjector: CustomCellViewInjector {
 
     open var galleryViewSizeRatioConstraint: NSLayoutConstraint?
 
+    private struct RenderedMediaItemSignature: Equatable {
+        let id: AttachmentId
+        let remoteURL: URL?
+        let isVideo: Bool
+        let hasThumbnailData: Bool
+        let uploadingState: AttachmentUploadingState?
+    }
+
+    private struct RenderedMediaSignature: Equatable {
+        let totalCount: Int
+        let items: [RenderedMediaItemSignature]
+    }
+
+    private var lastRenderedMediaSignature: RenderedMediaSignature?
+
     open override func contentViewDidLayout(options: MessageLayoutOptions) {
         super.contentViewDidLayout(options: options)
         contentView.bubbleView?.clipsToBounds = true
@@ -66,13 +81,48 @@ open class GalleryAttachmentViewInjector: CustomCellViewInjector {
         super.contentViewContentDidChanged()
         let videos = attachments(payloadType: VideoAttachmentPayload.self)
         let images = attachments(payloadType: ImageAttachmentPayload.self)
-        if videos.count + images.count == 1, let image = images.first {
+        let totalMediaCount = videos.count + images.count
+        if totalMediaCount == 1, let image = images.first {
             galleryViewAspectRatio = ratioValue(for: image)
         } else {
             galleryViewAspectRatio = galleryViewDefaultAspectRatio
         }
         updateGalleryViewRatio()
-        galleryView.content = videos.map(preview) + images.map(preview)
+        // Only instantiate preview views for the visible timeline grid slots (e.g. max 9 on
+        // `ErmisMessageGalleryView`); `GalleryViewController` resolves all message media items
+        // on demand when opened so 50-item messages stay fast and low-memory in the timeline.
+        let maxVisible = max(0, galleryView.maxVisibleItems)
+        let visibleVideos = Array(videos.prefix(maxVisible))
+        let remainingSlots = max(0, maxVisible - visibleVideos.count)
+        let visibleImages = Array(images.prefix(remainingSlots))
+        let signature = RenderedMediaSignature(
+            totalCount: totalMediaCount,
+            items: visibleVideos.map {
+                RenderedMediaItemSignature(
+                    id: $0.id,
+                    remoteURL: $0.videoURL,
+                    isVideo: true,
+                    hasThumbnailData: $0.thumbnailData != nil,
+                    uploadingState: $0.uploadingState
+                )
+            } + visibleImages.map {
+                RenderedMediaItemSignature(
+                    id: $0.id,
+                    remoteURL: $0.imageURL,
+                    isVideo: false,
+                    hasThumbnailData: $0.thumbnailData != nil,
+                    uploadingState: $0.uploadingState
+                )
+            }
+        )
+        if lastRenderedMediaSignature == signature,
+           galleryView.content.count == signature.items.count,
+           galleryView.totalItemsCount == totalMediaCount {
+            return
+        }
+        lastRenderedMediaSignature = signature
+        galleryView.totalItemsCount = totalMediaCount
+        galleryView.content = visibleVideos.map(preview) + visibleImages.map(preview)
     }
 
     /// Is invoked when attachment preview is tapped.
@@ -96,6 +146,8 @@ open class GalleryAttachmentViewInjector: CustomCellViewInjector {
 
     open override func contentViewDidPrepareForReuse() {
         super.contentViewDidPrepareForReuse()
+        lastRenderedMediaSignature = nil
+        galleryView.totalItemsCount = nil
         galleryView.content = []
         contentView.content = nil
     }
@@ -121,7 +173,9 @@ open class GalleryAttachmentViewInjector: CustomCellViewInjector {
     /// Update current gallery view ratio constraint.
     open func updateGalleryViewRatio() {
         if galleryViewSizeRatioConstraint?.multiplier != galleryViewAspectRatio {
-            NSLayoutConstraint.deactivate([galleryViewSizeRatioConstraint!])
+            if let existing = galleryViewSizeRatioConstraint {
+                NSLayoutConstraint.deactivate([existing])
+            }
             galleryViewSizeRatioConstraint = galleryView
                 .widthAnchor
                 .pin(equalTo: galleryView.heightAnchor, multiplier: galleryViewAspectRatio ?? galleryViewDefaultAspectRatio)

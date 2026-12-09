@@ -534,8 +534,13 @@ class AttachmentQueueUploader: Worker {
                   let message = self.database.backgroundReadOnlyContext.message(id: messageId),
                   let cid = message.cid,
                   message.channel?.isE2eeEnabled == true else { return }
-            let ordered = message.attachments.sorted {
-                ($0.attachmentID?.rawValue ?? "") < ($1.attachmentID?.rawValue ?? "")
+            let ordered = message.attachments.sorted { lhs, rhs in
+                let lhsIndex = lhs.attachmentID?.index ?? Int.max
+                let rhsIndex = rhs.attachmentID?.index ?? Int.max
+                if lhsIndex != rhsIndex {
+                    return lhsIndex < rhsIndex
+                }
+                return (lhs.attachmentID?.rawValue ?? "") < (rhs.attachmentID?.rawValue ?? "")
             }
             let models = ordered.compactMap { $0.asAnyModel() }
             guard !ordered.isEmpty,

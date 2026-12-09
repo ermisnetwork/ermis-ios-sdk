@@ -12,6 +12,18 @@ open class MessageGalleryView: _View, UIProvider {
         didSet { updateContentIfNeeded() }
     }
 
+    /// Optional authoritative total number of media items in the message. When greater than
+    /// `maxVisibleItems`, the final visible tile shows `+N` (`effectiveTotal - maxVisibleItems`)
+    /// without instantiating off-grid preview views in the timeline.
+    public var totalItemsCount: Int? {
+        didSet { updateContentIfNeeded() }
+    }
+
+    /// Maximum number of preview tiles rendered in the timeline grid.
+    open var maxVisibleItems: Int {
+        itemSpots.count
+    }
+
     public private(set) lazy var itemSpots = [
         UIView()
             .withoutAutoresizingMaskConstraints
@@ -89,7 +101,8 @@ open class MessageGalleryView: _View, UIProvider {
         moreItemsOverlay.adjustsFontForContentSizeCategory = true
         moreItemsOverlay.textAlignment = .center
         moreItemsOverlay.textColor = theme.colors.white
-        moreItemsOverlay.backgroundColor = theme.colors.surfaceContainerHigh.withAlphaComponent(0.4)
+        moreItemsOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        moreItemsOverlay.isUserInteractionEnabled = false
     }
 
     override open func contentDidChanged() {
@@ -122,8 +135,10 @@ open class MessageGalleryView: _View, UIProvider {
         previewsContainerView.isHidden = previewsContainerView.subviews
             .allSatisfy(\.isHidden)
 
-        let notShownPreviewsCount = content.count - itemSpots.count
+        let effectiveTotalCount = max(totalItemsCount ?? content.count, content.count)
+        let notShownPreviewsCount = effectiveTotalCount - maxVisibleItems
         moreItemsOverlay.text = notShownPreviewsCount > 0 ? "+\(notShownPreviewsCount)" : nil
         moreItemsOverlay.isHidden = moreItemsOverlay.text == nil
+        bringSubviewToFront(moreItemsOverlay)
     }
 }

@@ -199,6 +199,7 @@ public final class E2eeChannelAttachmentListController {
     private let pageSize: Int
     private let pageLoader: PageLoader
     private let failureClassifier: FailureClassifier
+    private let onRefresh: (() -> Void)?
     private var cursor: E2eeChannelAttachmentListCursor?
     private var pageTask: Task<Void, Never>?
     private var generation: UInt64 = 0
@@ -208,11 +209,13 @@ public final class E2eeChannelAttachmentListController {
         cid: ChannelId,
         pageSize: Int = 50,
         failureClassifier: @escaping FailureClassifier = E2eeChannelAttachmentListController.classifyFailure,
+        onRefresh: (() -> Void)? = nil,
         pageLoader: @escaping PageLoader
     ) {
         self.cid = cid
         self.pageSize = min(max(pageSize, 1), 100)
         self.failureClassifier = failureClassifier
+        self.onRefresh = onRefresh
         self.pageLoader = pageLoader
     }
 
@@ -243,6 +246,7 @@ public final class E2eeChannelAttachmentListController {
         pageTask = nil
         generation &+= 1
         cursor = nil
+        onRefresh?()
         snapshot = Snapshot(
             items: [],
             phase: .idle,
@@ -511,8 +515,21 @@ extension ErmisClient {
         for cid: ChannelId,
         pageSize: Int = 50
     ) -> E2eeChannelAttachmentListController {
-        E2eeChannelAttachmentListController(cid: cid, pageSize: pageSize) { cid, limit, cursor in
-            return try await self.queryE2eeChannelAttachments(in: cid, limit: limit, cursor: cursor)
+        E2eeChannelAttachmentListController(
+            cid: cid,
+            pageSize: pageSize,
+            onRefresh: { [weak self] in
+                self?.invalidateE2eeChannelAttachmentsFirstPage(for: cid)
+            }
+        ) { cid, limit, cursor in
+            if cursor == nil, let cached = self.cachedE2eeChannelAttachmentsFirstPage(for: cid) {
+                return cached
+            }
+            let page = try await self.queryE2eeChannelAttachments(in: cid, limit: limit, cursor: cursor)
+            if cursor == nil {
+                self.storeE2eeChannelAttachmentsFirstPage(page, for: cid)
+            }
+            return page
         }
     }
 

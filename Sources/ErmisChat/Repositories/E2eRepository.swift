@@ -641,6 +641,7 @@ class E2eRepository: EventsControllerDelegate {
         apiClient: apiClient,
         database: database
     )
+    private var previewRequestHandlerId: UUID?
 
     private lazy var groupInfoRepairCoordinator = GroupInfoRepairCoordinator(
         store: UserDefaultsGroupInfoRepairStore(defaults: mlsClient.userDefaults)
@@ -1058,6 +1059,15 @@ class E2eRepository: EventsControllerDelegate {
             }
         )
         eventController.delegate = self
+        previewRequestHandlerId = E2eeAttachmentPreviewCache.shared.registerPreviewRequestHandler { [weak self] attachmentId, opaqueURL in
+            self?.requestTimelinePreviewHydration(attachmentId: attachmentId, opaqueURL: opaqueURL)
+        }
+    }
+
+    deinit {
+        if let previewRequestHandlerId {
+            E2eeAttachmentPreviewCache.shared.removePreviewRequestHandler(previewRequestHandlerId)
+        }
     }
 
     private lazy var mlsRolloutTelemetryBuffer = E2eeMlsRolloutTelemetryBuffer { [weak self] observations, completion in
@@ -6805,6 +6815,40 @@ class E2eRepository: EventsControllerDelegate {
             cid: cid,
             source: .channelInfo
         )
+    }
+
+    /// On-demand preview hydration triggered when a visible timeline tile misses the in-memory
+    /// E2EE preview cache (e.g. after memory warning, scroll back, or cold relaunch).
+    func requestTimelinePreviewHydration(attachmentId: AttachmentId, opaqueURL: URL) {
+        guard let targetAttachmentId = E2eeAttachmentPreviewCache.opaqueAttachmentId(from: opaqueURL) else {
+            return
+        }
+        let messageId = attachmentId.messageId
+        let cid = attachmentId.cid
+        let fallbackIndex = attachmentId.index
+        e2eReadContext.perform { [weak self, e2eReadContext] in
+            guard let self else { return }
+            guard let payload = try? MessageDecryptDTO.load(
+                messageId: messageId,
+                context: e2eReadContext
+            ).flatMap({ try $0.asPayload() }),
+            let resolvedIndex = payload.e2eeAttachments.firstIndex(where: { $0.attachmentId == targetAttachmentId })
+                ?? (payload.e2eeAttachments.indices.contains(fallbackIndex) ? fallbackIndex : nil) else {
+                E2eeAttachmentPreviewCache.shared.notifyPreviewFailed(
+                    assetId: nil,
+                    attachmentId: targetAttachmentId
+                )
+                return
+            }
+            let manifest = payload.e2eeAttachments[resolvedIndex]
+            self.e2eeAttachmentReceiveCoordinator.hydrateTimelinePreview(
+                manifest: manifest,
+                index: resolvedIndex,
+                messageId: messageId,
+                cid: cid,
+                source: .cachedModel
+            )
+        }
     }
 
     private func retryPendingGroupApplications(in cid: ChannelId) {
