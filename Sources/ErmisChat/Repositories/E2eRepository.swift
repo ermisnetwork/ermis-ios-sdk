@@ -927,6 +927,9 @@ class E2eRepository: EventsControllerDelegate {
     private let syncThrottleQueue = DispatchQueue(label: "io.ermis.e2e.sync-throttle")
     private var lastSyncTriggeredAt: Date?
     private var pendingSyncWorkItem: DispatchWorkItem?
+    private var autoHealWorkItem: DispatchWorkItem?
+    private var autoHealAttempts: Int = 0
+    private var autoHealPendingScopes: Set<String> = []
 
     private lazy var durableInboxStore = E2eeDurableInboxStore(database: database)
     private let durableApplyLock = NSLock()
@@ -1932,6 +1935,93 @@ class E2eRepository: EventsControllerDelegate {
         realtimeContiguousMsgSeqByCid.removeAll()
         realtimeObservedCidsByScope.removeAll()
         syncLock.unlock()
+        resetAutoHealState()
+    }
+
+    private func resetAutoHealState() {
+        syncThrottleQueue.async { [weak self] in
+            self?.autoHealWorkItem?.cancel()
+            self?.autoHealWorkItem = nil
+            self?.autoHealAttempts = 0
+            self?.autoHealPendingScopes.removeAll()
+        }
+    }
+
+    private func collectHealableScopes() -> Set<String> {
+        durableApplyLock.lock()
+        var candidates = blockedDurableScopes
+        durableApplyLock.unlock()
+
+        readinessLock.lock()
+        for (cidString, state) in readinessByCid where E2eeSelfHealingPolicy.shouldAutoHealReadiness(state) {
+            candidates.insert(cidString)
+        }
+        let excludedStates: Set<E2eeChannelReadiness> = [.manualInterventionRequired, .clientUpgradeRequired]
+        candidates = candidates.filter { cidString in
+            if let state = readinessByCid[cidString], excludedStates.contains(state) {
+                return false
+            }
+            return true
+        }
+        readinessLock.unlock()
+
+        return candidates.filter { cidString in
+            if let control = try? installedRecoveryControl(cid: cidString),
+               control.control.action == .manualInterventionRequired {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func scheduleAutoHealIfNeeded(owner: UUID) {
+        let scopes = collectHealableScopes()
+        syncThrottleQueue.async { [weak self] in
+            guard let self, self.sessionProgress.owns(owner) else { return }
+            if scopes.isEmpty {
+                self.autoHealWorkItem?.cancel()
+                self.autoHealWorkItem = nil
+                self.autoHealAttempts = 0
+                self.autoHealPendingScopes.removeAll()
+                return
+            }
+            self.autoHealPendingScopes.formUnion(scopes)
+            guard self.autoHealWorkItem == nil,
+                  let delay = E2eeSelfHealingPolicy.nextAutoHealDelay(attemptsCompleted: self.autoHealAttempts) else {
+                return
+            }
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.sessionProgress.owns(owner) else { return }
+                self.autoHealWorkItem = nil
+                let queued = self.autoHealPendingScopes
+                self.autoHealPendingScopes.removeAll()
+                let liveTargets = queued.intersection(self.collectHealableScopes())
+                guard !liveTargets.isEmpty else {
+                    self.autoHealAttempts = 0
+                    return
+                }
+                self.autoHealAttempts += 1
+                let attempt = self.autoHealAttempts
+                log.info(
+                    "[E2ESyncHealth] auto_heal_probe attempt=\(attempt) scopes=\(liveTargets.count)",
+                    subsystems: .mls
+                )
+                let targetChannelIds = liveTargets.compactMap { try? ChannelId(cid: $0) }
+                for cid in targetChannelIds {
+                    self.scheduleDurableDrain(cid: cid, cidString: cid.rawValue, resetProtocolBlock: true)
+                }
+                if E2eeSelfHealingPolicy.shouldEscalateAutoHeal(attemptNumber: attempt) {
+                    self.recoverRetainedGroups(targetChannelIds) { [weak self] in
+                        guard let self, self.sessionProgress.owns(owner) else { return }
+                        self.performE2eChannelSync(cids: liveTargets) {}
+                    }
+                } else {
+                    self.performE2eChannelSync(cids: liveTargets) {}
+                }
+            }
+            self.autoHealWorkItem = item
+            self.syncThrottleQueue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
     }
 
     private func isRealtimeAwaitingPostConnectSync(_ scopeCid: String) -> Bool {
@@ -5370,7 +5460,10 @@ class E2eRepository: EventsControllerDelegate {
             })
             return
         }
-        guard !pending.isEmpty else { return }
+        guard !pending.isEmpty else {
+            scheduleAutoHealIfNeeded(owner: owner)
+            return
+        }
         log.debug("[E2eSync] Draining \(pending.count) queued channel sync(s)", subsystems: .mls)
         runSync(forCidStrings: pending, completion: {
             pendingCompletions.forEach { $0() }
@@ -6030,6 +6123,7 @@ class E2eRepository: EventsControllerDelegate {
                 details: String(describing: error)
             )
             if isNonBlockingEvent(event) {
+                let terminalApplicationFailure = isTerminalApplicationDecryptFailure(event, cidString: cidString, error: error)
                 do {
                     try durableInboxStore.markApplied(
                         accountId: accountId,
@@ -6037,9 +6131,10 @@ class E2eRepository: EventsControllerDelegate {
                         envelope: event,
                         preservingFailure: true,
                         allowUnrecoverableCryptoFailure: isTerminalEncryptedUpdateCryptoFailure(event, error: error)
+                            || terminalApplicationFailure
                     )
                     log.debug(
-                        "[E2ESyncHealth] sync_health=repairing category=\(category)",
+                        "[E2ESyncHealth] sync_health=\(terminalApplicationFailure ? "quarantined_terminal" : "repairing") category=\(category)",
                         subsystems: .mls
                     )
                     return .applied
@@ -6068,6 +6163,21 @@ class E2eRepository: EventsControllerDelegate {
         if isKnownNonCryptoMetadata(event) { return true }
         if case .application(let application) = event.event { return !application.isSystemMessage }
         return false
+    }
+
+    private func isTerminalApplicationDecryptFailure(
+        _ event: E2eSyncEventEnvelope,
+        cidString: String,
+        error: Error
+    ) -> Bool {
+        guard case .application(let application) = event.event,
+              !application.isSystemMessage else { return false }
+        let localEpoch = (try? mlsClient.loadGroup(with: cidString).epoch()).map(Int64.init)
+        return E2eeSelfHealingPolicy.isTerminalApplicationDecryptError(
+            error,
+            localEpoch: localEpoch,
+            incomingEpoch: application.mlsEpoch
+        )
     }
 
     private func isTerminalEncryptedUpdateCryptoFailure(
@@ -9960,6 +10070,7 @@ class E2eRepository: EventsControllerDelegate {
         bootstrapQueue.reset()
         syncThrottleQueue.async { [weak self] in
             self?.pendingSyncWorkItem?.cancel(); self?.pendingSyncWorkItem = nil; self?.lastSyncTriggeredAt = nil
+            self?.autoHealWorkItem?.cancel(); self?.autoHealWorkItem = nil; self?.autoHealAttempts = 0; self?.autoHealPendingScopes.removeAll()
         }
         readinessLock.lock()
         readinessByCid.removeAll()
@@ -10243,5 +10354,53 @@ class E2eRepository: EventsControllerDelegate {
                 )
             }
         }
+    }
+}
+
+enum E2eeSelfHealingPolicy {
+    static let autoHealBackoffSeconds: [TimeInterval] = [3, 10, 30]
+
+    static func isTerminalApplicationDecryptError(
+        _ error: Error,
+        localEpoch: Int64? = nil,
+        incomingEpoch: Int64? = nil
+    ) -> Bool {
+        if case MlsError.MessageAlreadyConsumed = error { return true }
+        if let localEpoch, let incomingEpoch, incomingEpoch >= 0, localEpoch > incomingEpoch {
+            switch error {
+            case MlsError.InvalidMessage,
+                 MlsError.CryptoError,
+                 MlsError.DeserializationError:
+                return true
+            default:
+                break
+            }
+        }
+        let text = String(describing: error)
+        return text.contains("TooDistantInThePast")
+            || text.contains("NoPastEpochData")
+            || text.contains("EpochTooOld")
+            || text.contains("epoch too far in the past")
+            || text.contains("Generation is too old")
+            || text.contains("CannotDecryptOwnMessage")
+            || text.contains("Cannot decrypt own")
+            || text.contains("requested secret was deleted")
+            || text.contains("forward secrecy")
+    }
+
+    static func shouldAutoHealReadiness(_ state: E2eeChannelReadiness?) -> Bool {
+        guard let state else { return false }
+        return state == .needsRetry || state == .infrastructureRetryable
+    }
+
+    static func nextAutoHealDelay(attemptsCompleted: Int) -> TimeInterval? {
+        guard attemptsCompleted >= 0, attemptsCompleted < autoHealBackoffSeconds.count else {
+            return nil
+        }
+        return autoHealBackoffSeconds[attemptsCompleted]
+    }
+
+    static func shouldEscalateAutoHeal(attemptNumber: Int) -> Bool {
+        attemptNumber >= 2
     }
 }
