@@ -53,6 +53,7 @@ public enum MlsIncomingTrace {
         case beforeFirstEpoch = "before_first_epoch"
         case beforeJoinBoundary = "before_join_boundary"
         case joinReceipt = "join_receipt"
+        case reorderHold = "reorder_hold"
     }
 
     static func recordRealtimeDeferral(_ reason: RealtimeDeferral, uuid: String, ciphertext: Data) {
@@ -65,6 +66,12 @@ public enum MlsIncomingTrace {
         guard let error else { return "none" }
         switch error {
         case MlsError.MessageAlreadyConsumed: return "already_consumed"
+        case MlsError.TooDistantInThePast: return "too_distant_in_the_past"
+        case MlsError.TooDistantInTheFuture: return "too_distant_in_the_future"
+        case MlsError.WrongEpoch: return "wrong_epoch"
+        case MlsError.NoPastEpochData: return "no_past_epoch_data"
+        case MlsError.CannotDecryptOwnMessage: return "cannot_decrypt_own_message"
+        case MlsError.AeadDecryptionError: return "aead_decryption_error"
         case MlsError.GroupNotFound: return "group_missing"
         case MlsError.GroupNotOperational: return "group_not_operational"
         case MlsError.KeyPackageExpired: return "expired"

@@ -28,6 +28,9 @@ struct MlsSendIntent: Codable, Equatable {
     var nativeRetired: Bool = false
     var editMessageId: String? = nil
     var editBaseCiphertextHash: Data? = nil
+    var reconcileUnknownCount: Int = 0
+    var reconcileUnknownFirstAtMs: Int64? = nil
+    var reconcileFallbackAttempted: Bool = false
 
     var requiresReconcile: Bool { phase == .dispatched || phase == .canceledDispatched }
     func validate() throws {
@@ -42,7 +45,8 @@ struct MlsSendIntent: Codable, Equatable {
               aad.count <= 65_536, originalEnvelope.count <= 4_194_304,
               (ciphertext == nil) == (epoch == nil), (ciphertext == nil) == (wireEnvelope == nil),
               !nativeSealed || ciphertext != nil,
-              !nativeRetired || phase == .accepted || phase == .canceled else { throw MlsSendIntentError.invalid }
+              !nativeRetired || phase == .accepted || phase == .canceled,
+              reconcileUnknownCount >= 0 else { throw MlsSendIntentError.invalid }
         if [.sealed, .dispatched, .canceledDispatched, .accepted].contains(phase), ciphertext?.isEmpty != false {
             throw MlsSendIntentError.invalid
         }
@@ -53,7 +57,8 @@ struct MlsSendIntent: Codable, Equatable {
 extension MlsSendIntent {
     enum CodingKeys: String, CodingKey {
         case version, uuid, owner, cid, scope, groupId, generation, providerId, payload, aad,
-             originalEnvelope, phase, ciphertext, epoch, wireEnvelope, revision, nativeSealed, nativeRetired, editMessageId, editBaseCiphertextHash
+             originalEnvelope, phase, ciphertext, epoch, wireEnvelope, revision, nativeSealed, nativeRetired, editMessageId, editBaseCiphertextHash,
+             reconcileUnknownCount, reconcileUnknownFirstAtMs, reconcileFallbackAttempted
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -70,6 +75,9 @@ extension MlsSendIntent {
         nativeRetired = try c.decodeIfPresent(Bool.self, forKey: .nativeRetired) ?? false
         editMessageId = try c.decodeIfPresent(String.self, forKey: .editMessageId)
         editBaseCiphertextHash = try c.decodeIfPresent(Data.self, forKey: .editBaseCiphertextHash)
+        reconcileUnknownCount = try c.decodeIfPresent(Int.self, forKey: .reconcileUnknownCount) ?? 0
+        reconcileUnknownFirstAtMs = try c.decodeIfPresent(Int64.self, forKey: .reconcileUnknownFirstAtMs)
+        reconcileFallbackAttempted = try c.decodeIfPresent(Bool.self, forKey: .reconcileFallbackAttempted) ?? false
         try validate()
     }
 }
@@ -270,7 +278,13 @@ final class MlsSendIntentStore {
                     && [.dispatched, .canceledDispatched].contains(previous.phase) && next.phase == .canceled
                     && previous.ciphertext != nil && previous.ciphertext == next.ciphertext
                     && previous.wireEnvelope != nil && previous.wireEnvelope == next.wireEnvelope
-                guard allowed[previous.phase]?.contains(next.phase) == true || finishingRetirement || offlineUndispatchedRevert || serverRejectionCancel else { throw MlsSendIntentError.terminal }
+                let reconcileMetadataUpdate = previous.phase == next.phase
+                    && [.dispatched, .canceledDispatched].contains(previous.phase)
+                    && previous.ciphertext != nil && previous.ciphertext == next.ciphertext
+                    && previous.wireEnvelope != nil && previous.wireEnvelope == next.wireEnvelope
+                    && next.reconcileUnknownCount >= previous.reconcileUnknownCount
+                    && (!previous.reconcileFallbackAttempted || next.reconcileFallbackAttempted)
+                guard allowed[previous.phase]?.contains(next.phase) == true || finishingRetirement || offlineUndispatchedRevert || serverRejectionCancel || reconcileMetadataUpdate else { throw MlsSendIntentError.terminal }
                 let recoveredCancellation = [.unsealed, .failedUnsealed].contains(previous.phase)
                     && next.phase == .canceled && previous.ciphertext == nil
                     && next.nativeSealed && next.ciphertext != nil && next.wireEnvelope != nil

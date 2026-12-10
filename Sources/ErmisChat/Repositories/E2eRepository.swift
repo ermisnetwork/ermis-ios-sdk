@@ -499,9 +499,12 @@ enum E2eeApplicationEpochAction: Equatable {
 /// Classifies the only safe application-message replay shortcut after a process interruption.
 ///
 /// OpenMLS may report `MessageAlreadyConsumed` when the receiver ratchet was saved before the
-/// durable apply cursor advanced. The event can be finalized from the local plaintext cache only
-/// when that cache proves it came from the exact same ciphertext. Every other error (including a
-/// bad tag/malformed TLS message) and a missing/mismatched proof must follow the repair path.
+/// durable apply cursor advanced, OR `TooDistantInThePast` / `NoPastEpochData` if OS `SIGKILL`
+/// landed right across an epoch rotation or ratchet advance after `MessageDecryptDTO` had already
+/// been committed. The event can be finalized from the local plaintext cache ONLY when that cache
+/// proves it came from the exact same SHA-256 ciphertext hash. Every other error (including AEAD
+/// tamper/bad tag/wrong epoch/malformed TLS message) and any missing/mismatched proof MUST NOT
+/// use the shortcut.
 enum E2eeApplicationReplayRecovery {
     static func canFinalizeFromCachedPlaintext(
         error: Error,
@@ -509,11 +512,17 @@ enum E2eeApplicationReplayRecovery {
         ciphertext: Data
     ) -> Bool {
         guard let mlsError = error as? MlsError,
-              case .MessageAlreadyConsumed = mlsError,
               let cachedCiphertextHash else {
             return false
         }
-        return cachedCiphertextHash == Data(SHA256.hash(data: ciphertext))
+        switch mlsError {
+        case .MessageAlreadyConsumed,
+             .TooDistantInThePast,
+             .NoPastEpochData:
+            return cachedCiphertextHash == Data(SHA256.hash(data: ciphertext))
+        default:
+            return false
+        }
     }
 }
 
@@ -932,6 +941,29 @@ class E2eRepository: EventsControllerDelegate {
     /// can advance the contiguous anchor after decrypting without re-triggering gap detection.
     /// Guarded by `syncLock`.
     private var deferredRealtimeMsgSeqByMessageId: [String: UInt64] = [:]
+    private struct HeldRealtimeApplication {
+        let messageId: MessageId
+        let encryptedData: Data
+        let cid: ChannelId
+        let seq: UInt64
+    }
+    /// Layer 1 Defense: Contiguous `msg_seq` Gap Gate + 250ms Reorder Hold + `scope_sync` Escalation.
+    private lazy var realtimeGapGate: E2eeRealtimeGapGate<HeldRealtimeApplication> = E2eeRealtimeGapGate(
+        onGapEscalated: { [weak self] scopeCid, _, reason in
+            guard let self else { return }
+            self.markRealtimeScopeDeferred(scopeCid, gap: true)
+            log.info(
+                "mls_telemetry event=realtime_gap_sync_started scope=\(scopeCid) reason=\(reason)",
+                subsystems: .mls
+            )
+            if let scope = try? ChannelId(cid: scopeCid) {
+                self.performE2eChannelSync(cid: scope)
+            }
+        }
+    )
+    /// Layer 4 Defense: Bounded same-epoch `TooDistantInThePast` LKG self-rescue tracker
+    /// (at most 1 automatic LKG rollback per `(scopeCid, epoch)`). Guarded by `syncLock`.
+    private var sameEpochLkgRescuedEpochByScope: [String: Int64] = [:]
     private let membershipRequestLock = NSLock()
     private var membershipRequestsInFlight: Set<String> = []
     private var membershipPreparationInFlight: Set<String> = []
@@ -1976,6 +2008,7 @@ class E2eRepository: EventsControllerDelegate {
         realtimeContiguousMsgSeqByCid.removeAll()
         realtimeObservedCidsByScope.removeAll()
         syncLock.unlock()
+        realtimeGapGate.reset()
         resetAutoHealState()
     }
 
@@ -2027,8 +2060,12 @@ class E2eRepository: EventsControllerDelegate {
                 return
             }
             self.autoHealPendingScopes.formUnion(scopes)
+            let isForegroundTarget = self.activePrioritySyncCid(in: self.autoHealPendingScopes) != nil
             guard self.autoHealWorkItem == nil,
-                  let delay = E2eeSelfHealingPolicy.nextAutoHealDelay(attemptsCompleted: self.autoHealAttempts) else {
+                  let delay = E2eeSelfHealingPolicy.nextAutoHealDelay(
+                      attemptsCompleted: self.autoHealAttempts,
+                      isForeground: isForegroundTarget
+                  ) else {
                 return
             }
             let item = DispatchWorkItem { [weak self] in
@@ -2043,8 +2080,9 @@ class E2eRepository: EventsControllerDelegate {
                 }
                 self.autoHealAttempts += 1
                 let attempt = self.autoHealAttempts
+                let fgNow = self.activePrioritySyncCid(in: liveTargets) != nil
                 log.info(
-                    "[E2ESyncHealth] auto_heal_probe attempt=\(attempt) scopes=\(liveTargets.count)",
+                    "[E2ESyncHealth] auto_heal_probe attempt=\(attempt) scopes=\(liveTargets.count) foreground=\(fgNow)",
                     subsystems: .mls
                 )
                 let targetChannelIds = liveTargets.compactMap { try? ChannelId(cid: $0) }
@@ -2127,6 +2165,34 @@ class E2eRepository: EventsControllerDelegate {
         }
         realtimeObservedCidsByScope[scope.rawValue, default: []].insert(cid.rawValue)
         syncLock.unlock()
+        let drained = realtimeGapGate.recordContiguousSeq(
+            routeCid: cid.rawValue,
+            scopeCid: scope.rawValue,
+            seq: seq
+        )
+        if !drained.isEmpty {
+            let assertOwner = captureRetainedHistoryOwner()
+            for held in drained {
+                let op = BlockOperation { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try assertOwner()
+                        try self.receiveStoredRealtimeApplication(
+                            messageId: held.messageId,
+                            encryptedData: held.encryptedData,
+                            cid: held.cid,
+                            canonicalMessageSequence: held.seq,
+                            assertOwner: assertOwner
+                        )
+                    } catch {
+                        log.error("[MLS] state=realtime_reorder_drain_failed action=retain_ciphertext "
+                            + PrivacySafeLogMetadata.errorFields(error), subsystems: .mls)
+                    }
+                }
+                op.queuePriority = .high
+                enqueueGroupOperation(op, cidString: scope.rawValue)
+            }
+        }
     }
 
     private func rememberDeferredRealtimeMsgSeq(_ seq: UInt64?, messageId: MessageId) {
@@ -2171,15 +2237,24 @@ class E2eRepository: EventsControllerDelegate {
             deferredRealtimeScopes.remove(rawCid)
             realtimeGapScopes.remove(rawCid)
             realtimeGapRetryAttempts.removeValue(forKey: rawCid)
+            sameEpochLkgRescuedEpochByScope.removeValue(forKey: rawCid)
             clearRealtimeMsgSeqAnchorsLocked(forScope: rawCid)
         }
         if let scope {
             deferredRealtimeScopes.remove(scope)
             realtimeGapScopes.remove(scope)
             realtimeGapRetryAttempts.removeValue(forKey: scope)
+            sameEpochLkgRescuedEpochByScope.removeValue(forKey: scope)
             clearRealtimeMsgSeqAnchorsLocked(forScope: scope)
         }
         syncLock.unlock()
+        for rawCid in cids {
+            realtimeGapGate.clearRoute(rawCid)
+            realtimeGapGate.clearScope(rawCid)
+        }
+        if let scope {
+            realtimeGapGate.clearScope(scope)
+        }
     }
 
     private func drainDeferredRealtimeScopeIfReady(_ scopeCid: String) {
@@ -2265,11 +2340,27 @@ class E2eRepository: EventsControllerDelegate {
             deferred(.scopeUnavailable)
             return
         }
-        if hasRealtimeMsgSeqGap(canonicalMessageSequence, cid: cid) {
+        // Layer 1 Defense: Contiguous `msg_seq` Gap Gate + 250ms Reorder Hold + `scope_sync`
+        // Escalation. Never advance OpenMLS SenderRatchet on `seq > lastContiguous + 1`.
+        let heldItem = canonicalMessageSequence.map {
+            HeldRealtimeApplication(messageId: messageId, encryptedData: encryptedData, cid: cid, seq: $0)
+        }
+        switch realtimeGapGate.evaluateIncoming(
+            routeCid: cid.rawValue,
+            scopeCid: scope.rawValue,
+            seq: canonicalMessageSequence,
+            item: heldItem
+        ) {
+        case .processNow:
+            break
+        case .holdReorder:
+            rememberDeferredRealtimeMsgSeq(canonicalMessageSequence, messageId: messageId)
+            deferred(.reorderHold)
+            return
+        case .escalateSync, .deferLocked:
             rememberDeferredRealtimeMsgSeq(canonicalMessageSequence, messageId: messageId)
             markRealtimeScopeDeferred(scope.rawValue, gap: true)
             deferred(.scopeUnavailable)
-            performE2eChannelSync(cid: scope)
             return
         }
         var generation: Int64?, epoch: Int64?, createdAt: Date?
@@ -2508,7 +2599,23 @@ class E2eRepository: EventsControllerDelegate {
             let diagnosticHash = ciphertextHash.map { String(format: "%02x", $0) }.joined()
             log.info("mls_application_readback uuid=\(messageId.lowercased()) cipher_sha256=\(diagnosticHash) result=committed", subsystems: .mls)
         }
-        try mlsClient.saveState(of: group)
+        let scope = mlsGroupCid(for: cid)
+        let checkpointCaptured = mlsClient.captureReceiveCheckpoint(cid: scope.rawValue, group: group)
+        do {
+            try mlsClient.saveState(of: group)
+            if checkpointCaptured {
+                mlsClient.commitReceiveCheckpoint(cid: scope.rawValue)
+            }
+        } catch {
+            if checkpointCaptured {
+                let rolledBack = mlsClient.rollbackReceiveCheckpointIfSafe(cid: scope.rawValue, group: group)
+                log.warning(
+                    "[MLS] stage=single_receive_checkpoint_rollback scope=\(scope.rawValue) rolled_back=\(rolledBack)",
+                    subsystems: .mls
+                )
+            }
+            throw error
+        }
         log.info("[MLS] application_checkpoint stage=provider_saved result=stored", subsystems: .mls)
         if !supersededByNewerCiphertext {
             e2eeAttachmentReceiveCoordinator.hydratePreviews(
@@ -3374,6 +3481,38 @@ class E2eRepository: EventsControllerDelegate {
             triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
             completion(current)
             return
+        }
+        let controlBlocked = (try? installedRecoveryControl(cid: groupCid.rawValue))?.control.action == .manualInterventionRequired
+        if E2eeSelfHealingPolicy.shouldEscalateManualRetry(current, manualInterventionRequired: controlBlocked) {
+            resetAutoHealState()
+            syncLock.lock()
+            realtimeGapScopes.remove(groupCid.rawValue)
+            syncLock.unlock()
+            realtimeGapGate.unlockScope(groupCid.rawValue)
+            scheduleDurableDrain(cid: groupCid, cidString: groupCid.rawValue, resetProtocolBlock: true)
+            if (try? mlsClient.loadGroup(with: groupCid.rawValue)) != nil {
+                log.info("[E2ESyncHealth] manual_retry_escalate scope=\(groupCid.rawValue)", subsystems: .mls)
+                let owner = sessionProgress.owner
+                recoverRetainedGroups([groupCid]) { [weak self] in
+                    guard let self else { return }
+                    guard self.sessionProgress.owns(owner) else {
+                        completion(self.readiness(for: groupCid))
+                        return
+                    }
+                    let updated = self.readiness(for: groupCid)
+                    if updated == .ready || updated == .recovered || updated == .historyIncomplete {
+                        self.triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
+                        completion(updated)
+                        return
+                    }
+                    self.readinessLock.lock()
+                    self.prioritySyncRequestedCids.insert(groupCid.rawValue)
+                    self.readinessCallbacks[groupCid.rawValue, default: []].append(completion)
+                    self.readinessLock.unlock()
+                    if self.bootstrapQueue.enqueuePriority(groupCid) { self.runNextBootstrap() }
+                }
+                return
+            }
         }
         readinessLock.lock()
         prioritySyncRequestedCids.insert(groupCid.rawValue)
@@ -4751,8 +4890,16 @@ class E2eRepository: EventsControllerDelegate {
             }
             if finalized, let cid = try? ChannelId(cid: cidString) {
                 normalizeHistoricalApplications(cid: cid)
+                if let loadedGroup = try? mlsClient.loadGroup(with: cidString) {
+                    mlsClient.captureVerifiedLkgBackup(
+                        cid: cidString,
+                        group: loadedGroup,
+                        cursor: nil,
+                        trigger: "external_join"
+                    )
+                }
                 retryPendingGroupApplications(in: cid)
-                reDecryptPendingMessages(in: cid)
+                reDecryptPendingMessages(in: cid, trigger: "external_join_ready")
             }
             return try durableInboxStore.localJoinReceiptProof(
                 accountId: accountId,
@@ -5599,10 +5746,12 @@ class E2eRepository: EventsControllerDelegate {
                     }
                     self.realtimeGapScopes.remove(raw)
                     self.realtimeGapRetryAttempts.removeValue(forKey: raw)
-                    self.clearRealtimeMsgSeqAnchorsLocked(forScope: raw)
                     shouldDrainRealtime = self.deferredRealtimeScopes.contains(raw)
                 }
                 self.syncLock.unlock()
+                if current {
+                    self.realtimeGapGate.unlockScope(raw)
+                }
                 guard current else { return }
                 let inPreAdmissionInvitationSync = self.bootstrapQueue.isActiveBootstrap(cid)
                     && self.bootstrapQueue.needsInvitationSync(cid)
@@ -5669,7 +5818,6 @@ class E2eRepository: EventsControllerDelegate {
             }
             realtimeGapScopes.remove(scopeCid)
             realtimeGapRetryAttempts.removeValue(forKey: scopeCid)
-            clearRealtimeMsgSeqAnchorsLocked(forScope: scopeCid)
         }
         if !runPendingFullSync && !fullSyncQueuedOnThrottle {
             for scopeCid in completedCids where deferredRealtimeScopes.contains(scopeCid)
@@ -5697,6 +5845,9 @@ class E2eRepository: EventsControllerDelegate {
             }
         }
         syncLock.unlock()
+        for scopeCid in delivered {
+            realtimeGapGate.unlockScope(scopeCid)
+        }
 
         let now = ProcessInfo.processInfo.systemUptime
         let coverage = delivered.compactMap { cid -> (String, LiveSyncCoverage)? in
@@ -6269,12 +6420,33 @@ class E2eRepository: EventsControllerDelegate {
                 if checkpointCaptured {
                     mlsClient.commitReceiveCheckpoint(cid: effectiveCid.rawValue)
                 }
+                let latestEnvelope = decryptedItems.last?.candidate.envelope
+                let lkgCursor = latestEnvelope.map {
+                    MlsLkgCursorSnapshot(createdAt: $0.createdAtRaw, eventId: $0.eventId)
+                }
+                mlsClient.captureVerifiedLkgBackup(
+                    cid: effectiveCid.rawValue,
+                    group: group,
+                    cursor: lkgCursor,
+                    trigger: "batch_decrypt_commit"
+                )
             } catch {
+                var rolledBack = false
                 if checkpointCaptured && mlsStateSaved {
-                    let rolledBack = mlsClient.rollbackReceiveCheckpointIfSafe(
+                    rolledBack = mlsClient.rollbackReceiveCheckpointIfSafe(
                         cid: effectiveCid.rawValue,
                         group: group
                     )
+                }
+                if !rolledBack && mlsStateSaved {
+                    let lkgOutcome = mlsClient.recoverScopeFromLkgBackup(
+                        cid: effectiveCid.rawValue,
+                        expectedGroupId: group.groupId(),
+                        reason: "batch_decrypt_failure"
+                    )
+                    rolledBack = lkgOutcome.restored
+                }
+                if mlsStateSaved {
                     log.warning(
                         "[E2eSync] stage=receive_checkpoint_rollback scope=\(cidString) rolled_back=\(rolledBack)",
                         subsystems: .mls
@@ -6401,8 +6573,16 @@ class E2eRepository: EventsControllerDelegate {
                     requireReceipt: requireReceipt
                 )
                 normalizeHistoricalApplications(cid: cid)
+                if let loadedGroup = try? mlsClient.loadGroup(with: cidString) {
+                    mlsClient.captureVerifiedLkgBackup(
+                        cid: cidString,
+                        group: loadedGroup,
+                        cursor: MlsLkgCursorSnapshot(createdAt: event.createdAtRaw, eventId: event.eventId),
+                        trigger: "external_join"
+                    )
+                }
                 retryPendingGroupApplications(in: cid)
-                reDecryptPendingMessages(in: cid)
+                reDecryptPendingMessages(in: cid, trigger: "external_join_ready")
                 trace.info(
                     stage: "external_commit_finalized",
                     source: "scope_sync",
@@ -6428,6 +6608,15 @@ class E2eRepository: EventsControllerDelegate {
                 details: String(describing: error)
             )
             if isNonBlockingEvent(event) {
+                if trySameEpochLkgSelfRescue(
+                    accountId: accountId,
+                    cid: cid,
+                    cidString: cidString,
+                    event: event,
+                    error: error
+                ) {
+                    return .blocked
+                }
                 let terminalApplicationFailure = isTerminalApplicationDecryptFailure(event, cidString: cidString, error: error)
                 do {
                     try durableInboxStore.markApplied(
@@ -6442,6 +6631,12 @@ class E2eRepository: EventsControllerDelegate {
                         "[E2ESyncHealth] sync_health=\(terminalApplicationFailure ? "quarantined_terminal" : "repairing") category=\(category)",
                         subsystems: .mls
                     )
+                    if terminalApplicationFailure {
+                        log.warning(
+                            "mls_telemetry event=terminal_quarantined scope=\(cidString) count=1 reason=past_epoch_or_consumed",
+                            subsystems: .mls
+                        )
+                    }
                     return .applied
                 } catch {
                     self.blockDurableScope(cidString, eventId: event.eventId, error: error)
@@ -6483,6 +6678,57 @@ class E2eRepository: EventsControllerDelegate {
             localEpoch: localEpoch,
             incomingEpoch: application.mlsEpoch
         )
+    }
+
+    /// Layer 4 Defense: When a same-epoch application fails with structured
+    /// `MlsError.TooDistantInThePast` and an outbound-fence-safe rolling LKG backup exists at
+    /// an earlier state/cursor, automatically roll back to LKG, rewind the durable inbox cursor,
+    /// and replay sequentially instead of permanently quarantining the message.
+    private func trySameEpochLkgSelfRescue(
+        accountId: String,
+        cid: ChannelId,
+        cidString: String,
+        event: E2eSyncEventEnvelope,
+        error: Error
+    ) -> Bool {
+        guard case .application(let application) = event.event,
+              !application.isSystemMessage,
+              case MlsError.TooDistantInThePast = error,
+              let incomingEpoch = application.mlsEpoch,
+              incomingEpoch >= 0,
+              let localEpoch = (try? mlsClient.loadGroup(with: cidString).epoch()).map(Int64.init),
+              localEpoch == incomingEpoch else {
+            return false
+        }
+        syncLock.lock()
+        let alreadyAttempted = sameEpochLkgRescuedEpochByScope[cidString] == incomingEpoch
+        if !alreadyAttempted {
+            sameEpochLkgRescuedEpochByScope[cidString] = incomingEpoch
+        }
+        syncLock.unlock()
+        guard !alreadyAttempted else { return false }
+
+        let outcome = mlsClient.recoverScopeFromLkgBackup(
+            cid: cidString,
+            reason: "same_epoch_too_distant_in_the_past"
+        )
+        guard outcome.restored else { return false }
+        if let lkgCursor = outcome.cursor {
+            try? durableInboxStore.rewindAfterLkgRestore(
+                accountId: accountId,
+                scopeCid: cidString,
+                cursor: lkgCursor
+            )
+        }
+        realtimeGapGate.lockScope(cidString)
+        markRealtimeScopeDeferred(cidString, gap: true)
+        log.warning(
+            "mls_telemetry event=same_epoch_lkg_rescue_restored scope=\(cidString) epoch=\(incomingEpoch)",
+            subsystems: .mls
+        )
+        performE2eChannelSync(cid: cid)
+        scheduleDurableDrain(cid: cid, cidString: cidString, resetProtocolBlock: true)
+        return true
     }
 
     private func isTerminalEncryptedUpdateCryptoFailure(
@@ -7675,10 +7921,11 @@ class E2eRepository: EventsControllerDelegate {
     /// messages that arrived *before* their epoch's protocol message self-heal, instead of
     /// being stuck on the "encrypted" placeholder until the user leaves and re-opens the
     /// channel. Idempotent: messages already decrypted (cache present) are skipped.
-    private func reDecryptPendingMessages(in cid: ChannelId) {
+    private func reDecryptPendingMessages(in cid: ChannelId, trigger: String = "epoch_advanced") {
         let context = e2eReadContext
         let scope = mlsGroupCid(for: cid)
         let assertOwner = captureRetainedHistoryOwner()
+        let isForegroundScope = activePrioritySyncCid(in: [scope.rawValue, cid.rawValue]) != nil
         var pending: [(id: MessageId, data: Data, cid: ChannelId)] = []
         let firstEpoch = firstDecryptableEpoch(for: scope)
         context.performAndWait {
@@ -7707,20 +7954,56 @@ class E2eRepository: EventsControllerDelegate {
         }
         guard !pending.isEmpty else { return }
         log.debug(
-            "[MLS] state=pending_redecrypt_started message_count=\(pending.count) reason=epoch_advanced",
+            "[MLS] state=pending_redecrypt_started message_count=\(pending.count) reason=\(trigger)",
             subsystems: .mls
         )
+        let total = pending.count
+        let lock = NSLock()
+        var succeeded = 0
+        var completed = 0
         for item in pending {
             let op = BlockOperation { [weak self] in
                 guard let self else { return }
-                do { try assertOwner(); try self.receiveStoredRealtimeApplication(messageId: item.id,
-                    encryptedData: item.data, cid: item.cid, assertOwner: assertOwner) }
-                catch { log.error("[MLS] state=realtime_decrypt_failed action=retain_ciphertext "
-                    + PrivacySafeLogMetadata.errorFields(error), subsystems: .mls) }
+                var ok = false
+                do {
+                    try assertOwner()
+                    try self.receiveStoredRealtimeApplication(messageId: item.id,
+                        encryptedData: item.data, cid: item.cid, assertOwner: assertOwner)
+                    ok = true
+                } catch {
+                    log.error("[MLS] state=realtime_decrypt_failed action=retain_ciphertext "
+                        + PrivacySafeLogMetadata.errorFields(error), subsystems: .mls)
+                }
+                lock.lock()
+                if ok { succeeded += 1 }
+                completed += 1
+                let done = completed == total
+                let finalCount = succeeded
+                lock.unlock()
+                if done && finalCount > 0 {
+                    log.info(
+                        "mls_telemetry event=instant_redecrypt_count scope=\(scope.rawValue) count=\(finalCount) trigger=\(trigger)",
+                        subsystems: .mls
+                    )
+                }
             }
-            op.queuePriority = .low
+            op.queuePriority = isForegroundScope ? .high : .normal
             enqueueGroupOperation(op, cidString: scope.rawValue)
         }
+    }
+
+    /// Rolls `cid` back to its verified rolling LKG backup and immediately triggers durable inbox + pending ciphertext re-decryption.
+    @discardableResult
+    func recoverScopeFromLkgAndReplay(cid: ChannelId, reason: String) -> MlsLkgRestoreResult {
+        let scope = mlsGroupCid(for: cid)
+        let result = (try? performMlsMutation(cidString: scope.rawValue) {
+            self.mlsClient.recoverScopeFromLkgBackup(cid: scope.rawValue, reason: reason)
+        }) ?? MlsLkgRestoreResult(restored: false, decision: .applyFailed, cursor: nil, epoch: nil, trigger: nil)
+        if result.restored {
+            scheduleDurableDrain(cid: scope, cidString: scope.rawValue, resetProtocolBlock: true)
+            reDecryptPendingMessages(in: scope, trigger: "lkg_rollback")
+        }
+        return result
     }
 
     private func applyE2eSyncProtocolEvent(
@@ -8066,6 +8349,15 @@ class E2eRepository: EventsControllerDelegate {
                     eventEpoch: data.epoch,
                     localEpoch: group.epoch()
                 )
+                mlsClient.captureVerifiedLkgBackup(
+                    cid: cidString,
+                    group: group,
+                    cursor: MlsLkgCursorSnapshot(createdAt: envelope.createdAtRaw, eventId: envelope.eventId),
+                    trigger: "commit_merged"
+                )
+                if let cid = try? ChannelId(cid: cidString) {
+                    reDecryptPendingMessages(in: cid, trigger: "commit_merged")
+                }
                 return .requiresCursorAdvance
             case .welcome:
                 if let targets = data.targetUserIds, !targets.contains(accountId) { return .requiresCursorAdvance }
@@ -10053,6 +10345,57 @@ class E2eRepository: EventsControllerDelegate {
                 try store.save(accepted, replacing: current, assertCurrent: assertCurrent)
             }
             try self.finishOutgoingRetirement(accepted, store: store, assertCurrent: assertCurrent)
+            if let group = try? self.mlsClient.loadGroup(with: original.cid) {
+                self.mlsClient.captureVerifiedLkgBackup(
+                    cid: original.cid,
+                    group: group,
+                    cursor: nil,
+                    trigger: "outbound_commit"
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    func recordOutgoingReconcileUnknown(
+        _ original: MlsSendIntent,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> MlsSendIntent {
+        try performMlsMutation(cidString: original.cid) {
+            guard try self.mlsClient.sendIntentOwner() == original.owner else { throw MlsSendIntentError.conflict }
+            let assertCurrent = try self.captureSendOwnerFence()
+            let store = try self.mlsClient.outgoingIntentStore(original)
+            guard let current = try store.load(uuid: original.uuid, owner: original.owner),
+                  current.ciphertext == original.ciphertext, current.wireEnvelope == original.wireEnvelope else {
+                throw MlsSendIntentError.conflict
+            }
+            guard current.requiresReconcile else { return current }
+            var next = current
+            next.reconcileUnknownCount += 1
+            if next.reconcileUnknownFirstAtMs == nil {
+                next.reconcileUnknownFirstAtMs = nowMs
+            }
+            next.revision += 1
+            return try store.save(next, replacing: current, assertCurrent: assertCurrent)
+        }
+    }
+
+    @discardableResult
+    func markOutgoingReconcileFallbackAttempted(_ original: MlsSendIntent) throws -> MlsSendIntent {
+        try performMlsMutation(cidString: original.cid) {
+            guard try self.mlsClient.sendIntentOwner() == original.owner else { throw MlsSendIntentError.conflict }
+            let assertCurrent = try self.captureSendOwnerFence()
+            let store = try self.mlsClient.outgoingIntentStore(original)
+            guard let current = try store.load(uuid: original.uuid, owner: original.owner),
+                  current.ciphertext == original.ciphertext, current.wireEnvelope == original.wireEnvelope else {
+                throw MlsSendIntentError.conflict
+            }
+            guard current.phase == .dispatched else { throw MlsSendIntentError.terminal }
+            if current.reconcileFallbackAttempted { return current }
+            var next = current
+            next.reconcileFallbackAttempted = true
+            next.revision += 1
+            return try store.save(next, replacing: current, assertCurrent: assertCurrent)
         }
     }
 
@@ -10409,7 +10752,9 @@ class E2eRepository: EventsControllerDelegate {
         connectionSyncEpoch = 0; postConnectSyncedEpochByScope.removeAll()
         realtimeContiguousMsgSeqByCid.removeAll(); realtimeObservedCidsByScope.removeAll()
         deferredRealtimeScopes.removeAll(); realtimeGapScopes.removeAll(); realtimeGapRetryAttempts.removeAll(); deferredRealtimeMsgSeqByMessageId.removeAll()
+        sameEpochLkgRescuedEpochByScope.removeAll()
         syncLock.unlock()
+        realtimeGapGate.reset()
         bootstrapQueue.reset()
         syncThrottleQueue.async { [weak self] in
             self?.pendingSyncWorkItem?.cancel(); self?.pendingSyncWorkItem = nil; self?.lastSyncTriggeredAt = nil
@@ -10703,19 +11048,35 @@ class E2eRepository: EventsControllerDelegate {
 
 enum E2eeSelfHealingPolicy {
     static let autoHealBackoffSeconds: [TimeInterval] = [3, 10, 30]
+    static let foregroundAutoHealBackoffSeconds: [TimeInterval] = [1.5, 5, 15]
 
     static func isTerminalApplicationDecryptError(
         _ error: Error,
         localEpoch: Int64? = nil,
         incomingEpoch: Int64? = nil
     ) -> Bool {
-        if case MlsError.MessageAlreadyConsumed = error { return true }
-        if let localEpoch, let incomingEpoch, incomingEpoch >= 0, localEpoch > incomingEpoch {
-            switch error {
-            case MlsError.InvalidMessage,
-                 MlsError.CryptoError,
-                 MlsError.DeserializationError:
+        if let mlsError = error as? MlsError {
+            switch mlsError {
+            case .MessageAlreadyConsumed,
+                 .TooDistantInThePast,
+                 .NoPastEpochData,
+                 .CannotDecryptOwnMessage:
                 return true
+            case .TooDistantInTheFuture:
+                return false
+            case .WrongEpoch:
+                if let localEpoch, let incomingEpoch, incomingEpoch >= 0 {
+                    return localEpoch > incomingEpoch
+                }
+                return false
+            case .InvalidMessage,
+                 .CryptoError,
+                 .DeserializationError,
+                 .AeadDecryptionError:
+                if let localEpoch, let incomingEpoch, incomingEpoch >= 0, localEpoch > incomingEpoch {
+                    return true
+                }
+                return false
             default:
                 break
             }
@@ -10737,14 +11098,77 @@ enum E2eeSelfHealingPolicy {
         return state == .needsRetry || state == .infrastructureRetryable
     }
 
-    static func nextAutoHealDelay(attemptsCompleted: Int) -> TimeInterval? {
-        guard attemptsCompleted >= 0, attemptsCompleted < autoHealBackoffSeconds.count else {
+    static func nextAutoHealDelay(attemptsCompleted: Int, isForeground: Bool = false) -> TimeInterval? {
+        let schedule = isForeground ? foregroundAutoHealBackoffSeconds : autoHealBackoffSeconds
+        guard attemptsCompleted >= 0, attemptsCompleted < schedule.count else {
             return nil
         }
-        return autoHealBackoffSeconds[attemptsCompleted]
+        return schedule[attemptsCompleted]
     }
 
     static func shouldEscalateAutoHeal(attemptNumber: Int) -> Bool {
         attemptNumber >= 2
+    }
+
+    static func shouldEscalateManualRetry(
+        _ state: E2eeChannelReadiness?,
+        manualInterventionRequired: Bool = false
+    ) -> Bool {
+        guard !manualInterventionRequired, let state else { return false }
+        switch state {
+        case .needsRetry, .infrastructureRetryable, .failed, .waitingForRepair:
+            return true
+        case .ready, .recovered, .historyIncomplete, .manualInterventionRequired,
+             .clientUpgradeRequired, .restoring, .syncing, .joining, .rebootstrapping:
+            return false
+        }
+    }
+}
+
+/// Symmetric mobile `/message/reconcile` HTTP 503 `message_delivery_unknown` self-healing
+/// policy (`SH-MOBILE-RECONCILE-503`), matching Web `SH-WEB-04` and Android `MlsReconcile503Policy`.
+enum E2eeReconcile503Policy {
+    static let fallbackCountThreshold = 3
+    static let fallbackElapsedThresholdMs: Int64 = 120_000
+    static let terminalUnknownCap = 5
+    static let terminalPostFallbackElapsedMs: Int64 = 600_000
+
+    static func isReconcileDeliveryUnknown503(_ error: Error) -> Bool {
+        if E2eeMessageEpochStaleRejection.parse(error) != nil { return false }
+        let apiError: ErmisApiError?
+        if let direct = error as? ErmisApiError {
+            apiError = direct
+        } else if let clientError = error as? ClientError {
+            apiError = clientError.underlyingError as? ErmisApiError
+        } else {
+            apiError = nil
+        }
+        if apiError?.httpStatusCode == 503 { return true }
+        let desc = String(describing: error).lowercased()
+        return desc.contains("message_delivery_unknown") || desc.contains("message delivery unknown")
+    }
+
+    static func hasConfirmedUnknownThreshold(_ intent: MlsSendIntent, nowMs: Int64) -> Bool {
+        if intent.reconcileUnknownCount >= fallbackCountThreshold { return true }
+        guard let firstAt = intent.reconcileUnknownFirstAtMs else { return false }
+        return intent.reconcileUnknownCount >= 2 && (nowMs - firstAt) >= fallbackElapsedThresholdMs
+    }
+
+    static func shouldRetireCanceledAfterUnknown(_ intent: MlsSendIntent, nowMs: Int64) -> Bool {
+        intent.phase == .canceledDispatched && hasConfirmedUnknownThreshold(intent, nowMs: nowMs)
+    }
+
+    static func shouldAttemptIdempotentFallback(_ intent: MlsSendIntent, nowMs: Int64, isOnline: Bool) -> Bool {
+        isOnline
+            && intent.phase == .dispatched
+            && !intent.reconcileFallbackAttempted
+            && hasConfirmedUnknownThreshold(intent, nowMs: nowMs)
+    }
+
+    static func shouldRetireExhausted(_ intent: MlsSendIntent, nowMs: Int64) -> Bool {
+        guard intent.reconcileFallbackAttempted else { return false }
+        if intent.reconcileUnknownCount >= terminalUnknownCap { return true }
+        guard let firstAt = intent.reconcileUnknownFirstAtMs else { return false }
+        return (nowMs - firstAt) >= terminalPostFallbackElapsedMs
     }
 }

@@ -309,6 +309,32 @@ final class MlsReceiveCheckpointStore {
         return restored
     }
 
+    /// Exports the exact 4-table OpenMLS SQLite snapshot as JSON data for rolling LKG backup.
+    func exportGroupSnapshotData(providerPath: String, groupId: Data) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard FileManager.default.fileExists(atPath: providerPath),
+              let snapshot = readGroupSnapshot(providerPath: providerPath, groupId: groupId),
+              !snapshot.groupData.isEmpty else {
+            return nil
+        }
+        return try? JSONEncoder().encode(snapshot)
+    }
+
+    /// Atomically restores a verified JSON snapshot into the 4 OpenMLS SQLite tables.
+    @discardableResult
+    func restoreGroupSnapshotData(providerPath: String, groupId: Data, payload: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard FileManager.default.fileExists(atPath: providerPath),
+              !payload.isEmpty,
+              let snapshot = try? JSONDecoder().decode(GroupSnapshot.self, from: payload),
+              !snapshot.groupData.isEmpty else {
+            return false
+        }
+        return writeGroupSnapshot(providerPath: providerPath, groupId: groupId, snapshot: snapshot)
+    }
+
     // MARK: - Private SQLite Helpers
 
     private func createSchemaLocked() throws {

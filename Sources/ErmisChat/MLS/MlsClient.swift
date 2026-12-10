@@ -79,6 +79,8 @@ public class MlsClient {
     let allowExpiredJoinTreeLeaves: Bool
     private var providerDatabaseURL: URL?
     private var receiveCheckpointStore: MlsReceiveCheckpointStore?
+    private var lkgBackupStore: MlsLkgBackupStore?
+    private var lkgOwnerFence: MlsLkgOwnerFence?
     private let installationSetupLock = NSRecursiveLock()
     private var providerScopeLeases: [MlsProviderScopeLease] = []
     var deviceBindingDidChange: (() -> Void)?
@@ -272,6 +274,8 @@ public class MlsClient {
         providerDatabaseURL = nil
         receiveCheckpointStore?.close()
         receiveCheckpointStore = nil
+        lkgBackupStore = nil
+        lkgOwnerFence = nil
         providerDatabaseCleanupURLs = []
         currentProviderMigrationMarkerKey = nil
         generationProviders = [:]
@@ -315,6 +319,8 @@ public class MlsClient {
         providerDatabaseURL = nil
         receiveCheckpointStore?.close()
         receiveCheckpointStore = nil
+        lkgBackupStore = nil
+        lkgOwnerFence = nil
         providerDatabaseCleanupURLs = []
         currentProviderMigrationMarkerKey = nil
         generationProviders = [:]
@@ -414,6 +420,21 @@ public class MlsClient {
         receiveCheckpointStore = try? MlsReceiveCheckpointStore(
             databaseURL: resolvedURL.deletingPathExtension().appendingPathExtension("receive-checkpoints.sqlite")
         )
+        let signerSha = SHA256.hash(data: identity.signaturePublicKey()).map { String(format: "%02x", $0) }.joined()
+        let deviceId = currentDeviceId ?? ""
+        let providerScopeSha = MlsLkgBackupStore.sha256Hex(Data(resolvedURL.standardizedFileURL.path.utf8))
+        let ownerFence = MlsLkgOwnerFence(
+            userId: userId,
+            deviceId: deviceId,
+            signerPubKeySha256: signerSha,
+            backendOrigin: "local-provider",
+            providerScope: providerScopeSha
+        )
+        lkgOwnerFence = ownerFence
+        lkgBackupStore = MlsLkgBackupStore(
+            directoryURL: resolvedURL.deletingLastPathComponent().appendingPathComponent("lkg-backups", isDirectory: true),
+            owner: ownerFence
+        )
         providerDatabaseCleanupURLs = Self.uniqueURLs(
             [resolvedURL, destinationURL] + legacyCandidates
         )
@@ -493,6 +514,8 @@ public class MlsClient {
         providerDatabaseURL = nil
         receiveCheckpointStore?.close()
         receiveCheckpointStore = nil
+        lkgBackupStore = nil
+        lkgOwnerFence = nil
         providerDatabaseCleanupURLs = []
         currentProviderMigrationMarkerKey = nil
         generationProviders = [:]
@@ -750,6 +773,76 @@ public class MlsClient {
 
     func invalidateReceiveCheckpointForOutbound(cid: String, groupId: Data? = nil) {
         receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: groupId)
+    }
+
+    @discardableResult
+    func captureVerifiedLkgBackup(
+        cid: String,
+        group: Group,
+        cursor: MlsLkgCursorSnapshot?,
+        trigger: String
+    ) -> Bool {
+        guard let store = lkgBackupStore,
+              let checkpointStore = receiveCheckpointStore,
+              let path = activeProviderPath(for: group, cid: cid) else { return false }
+        let groupId = group.groupId()
+        guard let snapshotData = checkpointStore.exportGroupSnapshotData(providerPath: path, groupId: groupId) else {
+            return false
+        }
+        let fence = checkpointStore.currentOutboundFence(cid: cid, groupId: groupId)
+        let epoch = group.epoch()
+        let saved = store.saveVerifiedSnapshot(
+            cid: cid,
+            groupId: groupId,
+            providerPath: path,
+            epoch: epoch,
+            outboundFence: fence,
+            snapshotBytes: snapshotData,
+            cursor: cursor,
+            trigger: trigger
+        )
+        if saved {
+            log.info(
+                "mls_telemetry event=lkg_backup_saved trigger=\(trigger) cid=\(cid) epoch=\(epoch) bytes=\(snapshotData.count) outbound_fence=\(fence)",
+                subsystems: .mls
+            )
+        }
+        return saved
+    }
+
+    @discardableResult
+    func recoverScopeFromLkgBackup(
+        cid: String,
+        expectedGroupId: Data? = nil,
+        reason: String
+    ) -> MlsLkgRestoreResult {
+        guard let store = lkgBackupStore,
+              let checkpointStore = receiveCheckpointStore,
+              let owner = lkgOwnerFence else {
+            return MlsLkgRestoreResult(restored: false, decision: .noBackup, cursor: nil, epoch: nil, trigger: nil)
+        }
+        let resolvedGroupId = expectedGroupId ?? (try? loadGroup(with: cid).groupId())
+        let fence = checkpointStore.currentOutboundFence(cid: cid, groupId: resolvedGroupId)
+        let result = store.restoreIfSafe(
+            cid: cid,
+            owner: owner,
+            currentOutboundFence: fence,
+            expectedGroupId: resolvedGroupId
+        ) { providerPath, groupId, snapshotBytes in
+            checkpointStore.restoreGroupSnapshotData(providerPath: providerPath, groupId: groupId, payload: snapshotBytes)
+        }
+        if result.restored {
+            log.warning(
+                "mls_telemetry event=lkg_rollback_restored reason=\(reason) trigger=\(result.trigger ?? "unknown") cid=\(cid) epoch=\(result.epoch ?? 0)",
+                subsystems: .mls
+            )
+        } else {
+            log.warning(
+                "mls_telemetry event=lkg_rollback_skipped reason=\(reason) decision=\(result.decision.rawValue) cid=\(cid)",
+                subsystems: .mls
+            )
+        }
+        return result
     }
 
     func createGroup(cid: String, generation: UInt64, groupId: Data) throws -> Group {

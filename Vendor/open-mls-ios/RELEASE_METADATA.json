@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "package_version": "0.1.0-local-atomic-send-20261102",
+  "package_version": "0.2.0-local-def5-20261211",
   "openmls_source_repository": "immutable QA handoff source archive, see IOS_ATOMIC_SEND_PROVENANCE.json",
-  "openmls_source_revision": "2976e664a74d8dcb1d9896977339b25c0f9fce21",
+  "openmls_source_revision": "5dd32b839312116182e946e77e67c024ba2fc63e",
   "cargo_lock_sha256": "ce58625488f14f67b8391802e066191dd5ea2f4bed846a1f5cebecd6d46f6c0b",
   "minimum_ios_version": "15.0",
   "slices": [
@@ -66,5 +66,6 @@
   "verification_evidence": ".task-artifacts/qa/runs/20261102T030130Z-6d4de0c70768/physical-native-process-crash-evidence.json",
   "ios_atomic_send_run": "20261102T030130Z-6d4de0c70768",
   "uncommitted_producer_checkpoint": true,
-  "device_runtime_verification": "PASS_NATIVE_FIXTURE_ONLY"
+  "device_runtime_verification": "PASS_NATIVE_FIXTURE_ONLY",
+  "openmls_tracked_diff_sha256": "780942be6573af3b2c2e6e0d4738cb20f137dd4b3863c689f548e368d409b37a"
 }
