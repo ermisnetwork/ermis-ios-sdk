@@ -18,6 +18,8 @@ open class TopicListItemView: _View,
         public let currentUserId: UserId?
         /// The result of a search query.
         public let searchResult: SearchResult?
+        /// Whether this topic currently has a sync/recovery error badge.
+        public let hasSyncError: Bool
 
         /// The message part of a search result.
         var searchedMessage: ChatMessage? {
@@ -27,11 +29,13 @@ open class TopicListItemView: _View,
         public init(
             channel: Channel,
             currentUserId: UserId?,
-            searchResult: SearchResult? = nil
+            searchResult: SearchResult? = nil,
+            hasSyncError: Bool = false
         ) {
             self.channel = channel
             self.currentUserId = currentUserId
             self.searchResult = searchResult
+            self.hasSyncError = hasSyncError
         }
 
         /// The additional information as part of a search query.
@@ -260,6 +264,24 @@ open class TopicListItemView: _View,
         .withoutAutoresizingMaskConstraints
         .withAccessibilityIdentifier(identifier: "previewMessageDeliveryStatusView")
 
+    /// Circular red `!` error badge pinned to the bottom-right corner when E2EE sync/recovery fails.
+    open private(set) lazy var syncErrorBadgeView: UILabel = {
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.text = "!"
+        label.textAlignment = .center
+        label.font = .systemFont(ofSize: 10, weight: .bold)
+        label.textColor = .white
+        label.backgroundColor = UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 1.0)
+        label.layer.cornerRadius = 8
+        label.layer.masksToBounds = true
+        label.layer.borderWidth = 1.5
+        label.isHidden = true
+        label.isUserInteractionEnabled = false
+        label.accessibilityIdentifier = "channelSyncErrorBadge"
+        return label
+    }()
+
     override open func setUpTheme() {
         super.setUpTheme()
         backgroundColor = contentBackgroundColor
@@ -276,6 +298,13 @@ open class TopicListItemView: _View,
 
         timestampLabel.textColor = theme.colors.subtitleText
         timestampLabel.font = theme.fonts.footnote
+
+        syncErrorBadgeView.layer.borderColor = contentBackgroundColor.resolvedColor(with: traitCollection).cgColor
+    }
+
+    override open func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        syncErrorBadgeView.layer.borderColor = contentBackgroundColor.resolvedColor(with: traitCollection).cgColor
     }
 
     open override func setUp() {
@@ -334,7 +363,13 @@ open class TopicListItemView: _View,
         embed(mainContainer, insets: .init(top: 0, leading: 24, bottom: 0, trailing: 24))
         titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
-
+        addSubview(syncErrorBadgeView)
+        NSLayoutConstraint.activate([
+            syncErrorBadgeView.widthAnchor.constraint(equalToConstant: 16),
+            syncErrorBadgeView.heightAnchor.constraint(equalToConstant: 16),
+            syncErrorBadgeView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            syncErrorBadgeView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6)
+        ])
     }
 
     override open func contentDidChanged() {
@@ -383,6 +418,11 @@ open class TopicListItemView: _View,
             )
         }
         updateChannelStatusImageView()
+        setSyncErrorBadgeVisible(content?.hasSyncError ?? false)
+    }
+
+    open func setSyncErrorBadgeVisible(_ isVisible: Bool) {
+        syncErrorBadgeView.isHidden = !isVisible
     }
     // MARK: - Channel title rendering
 

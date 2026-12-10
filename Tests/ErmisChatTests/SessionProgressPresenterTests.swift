@@ -164,4 +164,39 @@ final class SessionProgressPresenterTests: XCTestCase {
         XCTAssertEqual(timers.count, 1)
         withExtendedLifetime(window) {}
     }
+
+    @MainActor func testCompletedReadyPopupDoesNotReplayAcrossChannelClicksOrHistoryPageTransitions() throws {
+        let p = SessionSyncProgress(), ui = presenter(p)
+        let (window, ch1, _) = host()
+        var timers: [() -> Void] = []
+        ui.scheduleCompletion = { timers.append($0) }
+        p.finishInventory(try XCTUnwrap(p.beginInventory()), channels: ["team:a": "team:a"], retry: {})
+        p.record(scope: "team:a", result: .ready, owner: p.owner)
+        let doneCycle = p.snapshot?.cycleId
+
+        // Show done popup once on ch1
+        ui.show(on: ch1, channelId: "team:a", isEncrypted: { true })
+        XCTAssertEqual(panels(ch1).count, 1)
+        XCTAssertEqual(timers.count, 1)
+
+        // Clicking into ch2 before the 3s timer expires must NOT replay "Synced · x/n channels ready"
+        ui.hide(from: ch1)
+        let ch2 = UIViewController(); window.rootViewController = ch2
+        ui.show(on: ch2, channelId: "topic:a-sub1", isEncrypted: { true })
+        XCTAssertEqual(panels(ch2).count, 0, "Navigating to another channel must not replay completed ready popup")
+
+        // A history page restore on ch2 finishing must NOT restore/replay the completed ready popup
+        let hist = try XCTUnwrap(p.beginHistoryPage(cid: "topic:a-sub1"))
+        ui.refresh(replayTerminal: true)
+        p.endHistoryPage(hist)
+        ui.refresh(replayTerminal: true)
+        XCTAssertEqual(panels(ch2).count, 0, "endHistoryPage must not replay completed ready popup")
+
+        // An inventory refresh adding an already-ready topic must keep the same cycleId and stay hidden
+        p.finishInventory(try XCTUnwrap(p.beginInventory()), channels: ["team:a": "team:a", "topic:a-sub1": "team:a"], retry: {})
+        XCTAssertEqual(p.snapshot?.cycleId, doneCycle)
+        ui.refresh(replayTerminal: true)
+        XCTAssertEqual(panels(ch2).count, 0)
+        withExtendedLifetime(window) {}
+    }
 }
