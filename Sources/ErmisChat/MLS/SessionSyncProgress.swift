@@ -117,14 +117,17 @@ public final class SessionSyncProgress {
         guard ticket.session == session, inventoryRequest == ticket else { lock.unlock(); return }
         let inventory = inventory.filter { !excludedDuringInventory.contains($0.key) }
         excludedDuringInventory.removeAll()
+        let wasDone = !inventoryFailed && channels != nil && ready == channels?.count
+        let inventoryChanged = channels != nil && channels != inventory
         inventoryRequest = nil; inventoryFailed = false; inventoryRetry = retry
-        if let previous = channels, previous != inventory { inventoryCycle = UUID(); started = ProcessInfo.processInfo.systemUptime }
         channels = inventory
         weights = inventory.reduce(into: [:]) { $0[$1.value, default: 0] += 1 }
         channelsByScope = inventory.reduce(into: [:]) { $0[$1.value, default: []].insert($1.key) }
         ready = 0; blocked = 0; failures = 0; settled = 0; standardSettled = 0
         standardCount = weights.keys.filter { $0.hasPrefix("standard|") }.count
         for (scope, weight) in weights { add(results[scope] ?? .pending, weight: weight, sign: 1, standard: scope.hasPrefix("standard|")) }
+        let isStillDone = ready == inventory.count
+        if inventoryChanged && !(wasDone && isStillDone) { inventoryCycle = UUID(); started = ProcessInfo.processInfo.systemUptime }
         historyPresentation = false
         update(); let owner = session; lock.unlock(); publish(owner)
     }
@@ -165,6 +168,13 @@ public final class SessionSyncProgress {
     var incompleteScopes: Set<String> {
         lock.lock(); defer { lock.unlock() }
         return Set(weights.keys.filter { results[$0] != .ready })
+    }
+
+    public func hasChannelSyncError(for cid: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let scope = channels?[cid] ?? cid
+        let result = results[scope]
+        return result == .blocked || result == .failed
     }
 
     func installInventoryRetry(owner: UUID, _ action: @escaping () -> Void) {

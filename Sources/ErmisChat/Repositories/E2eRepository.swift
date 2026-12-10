@@ -153,6 +153,7 @@ final class E2eeBootstrapQueue {
     private var preparedPointHead = 0
     private var syncing = Set<String>()
     private var fullSyncRequested = false
+    private var activePriorityCid: String?
 
     func enqueue(_ cid: ChannelId) -> Bool { enqueue([cid]) }
 
@@ -168,9 +169,11 @@ final class E2eeBootstrapQueue {
     /// Promote queued scope admission, never the active operation. Duplicate opens coalesce.
     func enqueuePriority(_ cid: ChannelId) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        activePriorityCid = cid.rawValue
         let added = pointReads.insert(cid.rawValue).inserted
         if preparedIds.contains(cid.rawValue) || syncing.contains(cid.rawValue) {
-            if added, preparedIds.contains(cid.rawValue), let ticket = admitted[cid.rawValue] {
+            if preparedIds.contains(cid.rawValue), let ticket = admitted[cid.rawValue],
+               added || !preparedPoints[preparedPointHead...].contains(where: { $0.cid == cid && $0.ticket == ticket }) {
                 preparedPoints.append(Entry(cid: cid, ticket: ticket))
             }
             return startIfNeeded()
@@ -204,6 +207,11 @@ final class E2eeBootstrapQueue {
         return foregroundInvitation?.cid == cid
     }
 
+    func isActiveBootstrap(_ cid: ChannelId) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return active?.cid == cid || foregroundInvitation?.cid == cid
+    }
+
     private func startIfNeeded() -> Bool {
         guard !isRunning, head < pending.count || urgentHead < urgent.count || preparedHead < prepared.count else { return false }
         isRunning = true; return true
@@ -225,7 +233,12 @@ final class E2eeBootstrapQueue {
             urgentHead += 1
         }
         let next: Entry
-        if urgentHead < urgent.count && (priorityStreak < 2 || head == pending.count) {
+        if let activeCid = activePriorityCid,
+           let idx = urgent[urgentHead...].firstIndex(where: {
+               $0.cid.rawValue == activeCid && admitted[$0.cid.rawValue] == $0.ticket && promoted.contains($0.ticket)
+           }) {
+            next = urgent.remove(at: idx); promoted.remove(next.ticket); priorityStreak += 1
+        } else if urgentHead < urgent.count && (priorityStreak < 2 || head == pending.count) {
             next = urgent[urgentHead]; urgentHead += 1; promoted.remove(next.ticket); priorityStreak += 1
         } else if head < pending.count {
             next = pending[head]; head += 1; priorityStreak = 0
@@ -246,6 +259,7 @@ final class E2eeBootstrapQueue {
             admitted.removeValue(forKey: cid.rawValue)
             foregroundInvitation = nil
         }
+        if activePriorityCid == cid.rawValue { activePriorityCid = nil }
         pointReads.remove(cid.rawValue)
         return deferredSync.remove(cid.rawValue) != nil
     }
@@ -267,13 +281,25 @@ final class E2eeBootstrapQueue {
         guard active == nil, foregroundInvitation == nil, syncing.isEmpty else { return [] }
         var result: [ChannelId] = []
         if pointOnly {
-            guard priorityStreak < 2 else { return [] }
-            while preparedPointHead < preparedPoints.count {
-                let entry = preparedPoints[preparedPointHead]; preparedPointHead += 1
-                if admitted[entry.cid.rawValue] == entry.ticket && pointReads.contains(entry.cid.rawValue) &&
-                    preparedIds.remove(entry.cid.rawValue) != nil {
-                    result = [entry.cid]; priorityStreak += 1; break
+            if let activeCid = activePriorityCid,
+               let idx = preparedPoints[preparedPointHead...].firstIndex(where: {
+                   $0.cid.rawValue == activeCid && admitted[$0.cid.rawValue] == $0.ticket &&
+                       pointReads.contains($0.cid.rawValue) && preparedIds.contains($0.cid.rawValue)
+               }) {
+                let entry = preparedPoints.remove(at: idx)
+                if preparedIds.remove(entry.cid.rawValue) != nil {
+                    result = [entry.cid]; priorityStreak += 1
                 }
+            } else if priorityStreak < 2 {
+                while preparedPointHead < preparedPoints.count {
+                    let entry = preparedPoints[preparedPointHead]; preparedPointHead += 1
+                    if admitted[entry.cid.rawValue] == entry.ticket && pointReads.contains(entry.cid.rawValue) &&
+                        preparedIds.remove(entry.cid.rawValue) != nil {
+                        result = [entry.cid]; priorityStreak += 1; break
+                    }
+                }
+            } else {
+                return []
             }
             if preparedPointHead == preparedPoints.count { preparedPoints.removeAll(keepingCapacity: true); preparedPointHead = 0 }
         } else {
@@ -292,6 +318,7 @@ final class E2eeBootstrapQueue {
         lock.lock(); defer { lock.unlock() }
         for cid in cids {
             syncing.remove(cid.rawValue); pointReads.remove(cid.rawValue)
+            if activePriorityCid == cid.rawValue { activePriorityCid = nil }
             if deferredSync.remove(cid.rawValue) != nil, let ticket = admitted[cid.rawValue] {
                 if preparedIds.insert(cid.rawValue).inserted { prepared.append(Entry(cid: cid, ticket: ticket)) }
             } else { admitted.removeValue(forKey: cid.rawValue) }
@@ -381,6 +408,7 @@ final class E2eeBootstrapQueue {
         prepared.removeAll(); preparedHead = 0; preparedIds.removeAll(); pointReads.removeAll(); syncing.removeAll()
         preparedPoints.removeAll(); preparedPointHead = 0
         fullSyncRequested = false
+        activePriorityCid = nil
     }
 }
 
@@ -861,7 +889,9 @@ class E2eRepository: EventsControllerDelegate {
     private var successfulSyncConnectionEpochs: [String: UInt64] = [:]
     private var activeSyncMembershipDates: [String: Date] = [:]
     private var successfulSyncScopes: Set<String> = []
+    private var publishedCompletedSyncScopes: Set<String> = []
     private var pendingSyncReadinessScopes: Set<String> = []
+    private var deferredSyncCursors: [String: ScopeSyncCursorPayload] = [:]
     private var activeSyncCompletions: [() -> Void] = []
     private var pendingFullSyncAfterCurrent = false
     private var fullSyncQueuedOnThrottle = false
@@ -945,6 +975,7 @@ class E2eRepository: EventsControllerDelegate {
     private var bootstrapStartedAt: [String: TimeInterval] = [:]
     private var lastBootstrapConnectionId: String?
     private var activeBootstrapCid: String?
+    private var prioritySyncRequestedCids: Set<String> = []
     private var foregroundProofs: Set<String> = []
     private var readinessCallbacks: [String: [(E2eeChannelReadiness) -> Void]] = [:]
 
@@ -2053,7 +2084,7 @@ class E2eRepository: EventsControllerDelegate {
             || pendingFullSyncAfterCurrent
             || realtimeGapScopes.contains(scopeCid)
             || pendingChannelSyncCids.contains(scopeCid)
-            || (isSyncing && (activeSyncCids.isEmpty || activeSyncCids.contains(scopeCid))) {
+            || (isSyncing && !publishedCompletedSyncScopes.contains(scopeCid) && (activeSyncCids.isEmpty || activeSyncCids.contains(scopeCid))) {
             return false
         }
         return true
@@ -2064,7 +2095,7 @@ class E2eRepository: EventsControllerDelegate {
         defer { syncLock.unlock() }
         return realtimeGapScopes.contains(scopeCid)
             || pendingChannelSyncCids.contains(scopeCid)
-            || (isSyncing && (activeSyncCids.isEmpty || activeSyncCids.contains(scopeCid)))
+            || (isSyncing && !publishedCompletedSyncScopes.contains(scopeCid) && (activeSyncCids.isEmpty || activeSyncCids.contains(scopeCid)))
     }
 
     private func hasPendingDurableInboxEvents(scopeCid: String) -> Bool {
@@ -2159,7 +2190,7 @@ class E2eRepository: EventsControllerDelegate {
         let blockedBySync = awaitingPostConnectSync
             || realtimeGapScopes.contains(scopeCid)
             || pendingChannelSyncCids.contains(scopeCid)
-            || (isSyncing && (activeSyncCids.isEmpty || activeSyncCids.contains(scopeCid)))
+            || (isSyncing && !publishedCompletedSyncScopes.contains(scopeCid) && (activeSyncCids.isEmpty || activeSyncCids.contains(scopeCid)))
         syncLock.unlock()
         guard hasDeferred, !blockedBySync else { return }
         guard !hasPendingDurableInboxEvents(scopeCid: scopeCid) else {
@@ -2800,6 +2831,8 @@ class E2eRepository: EventsControllerDelegate {
         self.activeSyncMembershipDates = membershipDates
         self.unverifiedLiveSyncScopes.formUnion(cursors.keys)
         self.successfulSyncScopes.removeAll()
+        self.publishedCompletedSyncScopes.removeAll()
+        self.deferredSyncCursors.removeAll()
         self.successfulSyncConnectionEpochs.removeAll()
         self.pendingSyncReadinessScopes.removeAll()
         self.syncLock.unlock()
@@ -3243,6 +3276,25 @@ class E2eRepository: EventsControllerDelegate {
     }
     #endif
 
+    /// Pure in-memory, non-blocking check matching Web's `hasSecureSessionIssue` semantics.
+    func hasChannelSyncError(for channel: Channel) -> Bool {
+        guard channel.isE2eeEnabled else { return false }
+        let cidString = channel.cid.rawValue
+        let scopeCid = channel.parentCid?.rawValue ?? cidString
+        if sessionProgress.hasChannelSyncError(for: cidString)
+            || sessionProgress.hasChannelSyncError(for: scopeCid) {
+            return true
+        }
+        guard let state = trackedReadiness(for: scopeCid) else { return false }
+        switch state {
+        case .needsRetry, .failed, .infrastructureRetryable,
+             .manualInterventionRequired, .clientUpgradeRequired, .waitingForRepair:
+            return true
+        default:
+            return false
+        }
+    }
+
     func readiness(for cid: ChannelId) -> E2eeChannelReadiness {
         let groupCid = mlsGroupCid(for: cid).rawValue
         if !recoveryControlAllowsReady(cid: groupCid) {
@@ -3265,6 +3317,52 @@ class E2eRepository: EventsControllerDelegate {
             && !mlsClient.hasNonOperationalGroup(cid: groupCid) ? .ready : .restoring
     }
 
+    private func activePrioritySyncCid(in candidates: Set<String>) -> String? {
+        readinessLock.lock()
+        let active = activeBootstrapCid
+        let requested = prioritySyncRequestedCids
+        readinessLock.unlock()
+        if let active, candidates.contains(active), requested.contains(active) {
+            return active
+        }
+        return requested.first(where: { candidates.contains($0) })
+    }
+
+    private enum ForegroundPostConnectSyncAction {
+        case alreadySynced
+        case prioritizeActiveRun
+        case triggerScopedSync
+    }
+
+    private func foregroundPostConnectSyncAction(for scopeCid: String) -> ForegroundPostConnectSyncAction {
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        if isSyncing && activeSyncCids.contains(scopeCid) && !publishedCompletedSyncScopes.contains(scopeCid) {
+            return .prioritizeActiveRun
+        }
+        if connectionSyncEpoch > 0 {
+            return (postConnectSyncedEpochByScope[scopeCid] ?? 0) < connectionSyncEpoch
+                ? .triggerScopedSync : .alreadySynced
+        }
+        return liveSyncCoverage[scopeCid] == nil ? .triggerScopedSync : .alreadySynced
+    }
+
+    private func triggerForegroundPostConnectSyncIfNeeded(for scopeCid: String) {
+        switch foregroundPostConnectSyncAction(for: scopeCid) {
+        case .alreadySynced:
+            return
+        case .prioritizeActiveRun:
+            readinessLock.lock()
+            prioritySyncRequestedCids.insert(scopeCid)
+            readinessLock.unlock()
+        case .triggerScopedSync:
+            readinessLock.lock()
+            prioritySyncRequestedCids.insert(scopeCid)
+            readinessLock.unlock()
+            runSync(forCidStrings: [scopeCid], completion: nil)
+        }
+    }
+
     func ensureE2eeReady(
         for cid: ChannelId,
         completion: @escaping (E2eeChannelReadiness) -> Void
@@ -3273,10 +3371,12 @@ class E2eRepository: EventsControllerDelegate {
         readinessLock.lock(); activeBootstrapCid = groupCid.rawValue; dormantBootstrapScopes.remove(groupCid.rawValue); readinessLock.unlock()
         let current = readiness(for: groupCid)
         if current == .ready || current == .recovered || current == .historyIncomplete {
+            triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
             completion(current)
             return
         }
         readinessLock.lock()
+        prioritySyncRequestedCids.insert(groupCid.rawValue)
         readinessCallbacks[groupCid.rawValue, default: []].append(completion)
         readinessLock.unlock()
         if bootstrapQueue.enqueuePriority(groupCid) { runNextBootstrap() }
@@ -3322,6 +3422,7 @@ class E2eRepository: EventsControllerDelegate {
             guard self.sessionProgress.owns(owner) else { self.readinessLock.unlock(); return }
             self.activeBootstrapCid = raw
             self.dormantBootstrapScopes.remove(raw)
+            self.prioritySyncRequestedCids.insert(raw)
             self.readinessCallbacks[raw, default: []].append { state in
                 guard (try? assertOwner()) != nil else { return }
                 completion(state)
@@ -3339,6 +3440,7 @@ class E2eRepository: EventsControllerDelegate {
                           (try? self.durableInboxStore.loadPendingPrefix(accountId: user, scopeCid: raw, limit: 1).isEmpty) == true,
                           self.canPublishReady(scope: raw, owner: owner, minimumEpoch: group.minimumEpoch) {
                     self.setReadiness(.ready, for: raw)
+                    self.triggerForegroundPostConnectSyncIfNeeded(for: raw)
                 }
 
                 self.readinessLock.lock()
@@ -3429,22 +3531,48 @@ class E2eRepository: EventsControllerDelegate {
                   state.groupGeneration == self.groupGeneration(for: cid),
                   state.capability.protocolVersion == MlsRebootstrapCapabilityPayload.currentProtocolVersion,
                   state.currentEpoch > Int(group.epoch()) else { completion(); return }
+            let epochZeroCursor = ScopeSyncCursorPayload(createdAt: "1970-01-01T00:00:00.000000Z", eventId: Self.zeroEventId)
+            let savedCursor: ScopeSyncCursorPayload? = self.mlsClient.userId.flatMap { accountId in
+                try? self.durableInboxStore.applyCursor(accountId: accountId, scopeCid: cid.rawValue)
+            }
+            let startCursor = (savedCursor != nil && savedCursor!.isStrictlyAfter(epochZeroCursor))
+                ? savedCursor!
+                : epochZeroCursor
+            let finishRecovery = { [weak self] in
+                guard let self else { return }
+                let localEpoch = (try? self.mlsClient.loadGroup(with: cid.rawValue).epoch()) ?? 0
+                guard self.hasRetainedReplayBlock(cid.rawValue), localEpoch < UInt64(state.currentEpoch) else {
+                    completion(); return
+                }
+                self.externalJoinChannel(cid: cid, requiresActiveMemberRecovery: true, replaceRetainedGroup: true) { error in
+                    if error == nil {
+                        self.setRetainedReplayBlock(cid.rawValue, blocked: false)
+                        self.scheduleDurableDrain(cid: cid, cidString: cid.rawValue, resetProtocolBlock: true)
+                        self.performE2eChannelSync(cids: [cid.rawValue]) {
+                            completion()
+                        }
+                        return
+                    }
+                    completion()
+                }
+            }
             self.replayRetainedCommits(cid: cid, generation: state.groupGeneration,
                 targetEpoch: state.currentEpoch,
-                cursor: .init(createdAt: "1970-01-01T00:00:00.000000Z", eventId: Self.zeroEventId),
-                pagesRemaining: 10) { [weak self] in
+                cursor: startCursor,
+                pagesRemaining: startCursor == epochZeroCursor ? 100 : 50) { [weak self] in
                     guard let self else { return }
                     let localEpoch = (try? self.mlsClient.loadGroup(with: cid.rawValue).epoch()) ?? 0
-                    guard self.hasRetainedReplayBlock(cid.rawValue), localEpoch < UInt64(state.currentEpoch) else {
-                        completion(); return
+                    if startCursor != epochZeroCursor,
+                       !self.hasRetainedReplayBlock(cid.rawValue),
+                       localEpoch < UInt64(state.currentEpoch) {
+                        self.replayRetainedCommits(cid: cid, generation: state.groupGeneration,
+                            targetEpoch: state.currentEpoch,
+                            cursor: epochZeroCursor,
+                            pagesRemaining: 100,
+                            completion: finishRecovery)
+                        return
                     }
-                    self.externalJoinChannel(cid: cid, requiresActiveMemberRecovery: true, replaceRetainedGroup: true) { error in
-                        if error == nil {
-                            self.setRetainedReplayBlock(cid.rawValue, blocked: false)
-                            self.scheduleDurableDrain(cid: cid, cidString: cid.rawValue, resetProtocolBlock: true)
-                        }
-                        completion()
-                    }
+                    finishRecovery()
                 }
         }
     }
@@ -4361,7 +4489,10 @@ class E2eRepository: EventsControllerDelegate {
             if pending { self.afterBootstrapDurableTurns(cid, completion: completion) }
             else { completion() }
         }
-        operation.queuePriority = .low
+        readinessLock.lock()
+        let isForeground = activeBootstrapCid == cid.rawValue
+        readinessLock.unlock()
+        operation.queuePriority = isForeground ? .high : .low
         enqueueGroupOperation(operation, cidStrings: [cid.rawValue])
     }
 
@@ -4483,11 +4614,16 @@ class E2eRepository: EventsControllerDelegate {
         }) ?? false
     }
 
-    private func setReadiness(_ requestedState: E2eeChannelReadiness, for cidString: String) {
+    private func setReadiness(
+        _ requestedState: E2eeChannelReadiness,
+        for cidString: String,
+        allowUnreadyDowngrade: Bool = true
+    ) {
         let owner = sessionProgress.owner
         let successStates: Set<E2eeChannelReadiness> = [.ready, .recovered, .historyIncomplete]
         var state = requestedState
         if successStates.contains(requestedState), !canPublishReady(scope: cidString, owner: owner) {
+            guard allowUnreadyDowngrade else { return }
             state = .needsRetry
         }
         guard sessionProgress.owns(owner) else { return }
@@ -4507,7 +4643,10 @@ class E2eRepository: EventsControllerDelegate {
         let callbacks = terminalStates.contains(state)
             ? readinessCallbacks.removeValue(forKey: cidString) ?? []
             : []
-        if terminalStates.contains(state) { foregroundProofs.remove(cidString) }
+        if terminalStates.contains(state) {
+            foregroundProofs.remove(cidString)
+            prioritySyncRequestedCids.remove(cidString)
+        }
         readinessLock.unlock()
         let progressResult: SessionSyncProgress.ScopeResult
         if successStates.contains(state) { progressResult = .ready }
@@ -4814,6 +4953,8 @@ class E2eRepository: EventsControllerDelegate {
         activeSyncCids = cidStrings
         unverifiedLiveSyncScopes.formUnion(cidStrings)
         successfulSyncScopes.removeAll()
+        publishedCompletedSyncScopes.removeAll()
+        deferredSyncCursors.removeAll()
         successfulSyncConnectionEpochs.removeAll()
         pendingSyncReadinessScopes.removeAll()
         if let completion { activeSyncCompletions = [completion] }
@@ -4866,12 +5007,36 @@ class E2eRepository: EventsControllerDelegate {
         }
         syncLock.lock()
         pendingInitialSyncCursorBatches.removeAll()
+        deferredSyncCursors.removeAll()
+        var firstBatch = cursors
+        if cursors.count > 1,
+           let priorityCid = activePrioritySyncCid(in: Set(cursors.keys)),
+           let priorityCursor = cursors[priorityCid] {
+            for (cid, cursor) in cursors where cid != priorityCid {
+                deferredSyncCursors[cid] = cursor
+            }
+            firstBatch = [priorityCid: priorityCursor]
+        }
         syncLock.unlock()
-        syncPage(cursors: cursors)
+        syncPage(cursors: firstBatch)
     }
 
     private func syncNextInitialBatchOrFinish() {
         syncLock.lock()
+        if !deferredSyncCursors.isEmpty {
+            let nextBatch: [String: ScopeSyncCursorPayload]
+            if deferredSyncCursors.count > 1,
+               let priorityCid = activePrioritySyncCid(in: Set(deferredSyncCursors.keys)),
+               let priorityCursor = deferredSyncCursors.removeValue(forKey: priorityCid) {
+                nextBatch = [priorityCid: priorityCursor]
+            } else {
+                nextBatch = deferredSyncCursors
+                deferredSyncCursors.removeAll()
+            }
+            syncLock.unlock()
+            syncPage(cursors: nextBatch)
+            return
+        }
         let next = pendingInitialSyncCursorBatches.isEmpty
             ? nil
             : pendingInitialSyncCursorBatches.removeFirst()
@@ -4956,12 +5121,52 @@ class E2eRepository: EventsControllerDelegate {
         self.readinessLock.unlock()
         let deletedScopes = Set((payload.removedChannels?.events ?? [])
             .filter { $0.removalType == "channel_deleted" }.map(\.cid))
-        var channels = payload.channels.filter { $0.key != active && !deletedScopes.contains($0.key) }
+        var remainingChannels: [(String, E2eSyncChannelPayload)] = payload.channels
+            .filter { $0.key != active && !deletedScopes.contains($0.key) }
             .map { ($0.key, $0.value) }
         if let active, !deletedScopes.contains(active), let foreground = payload.channels[active] {
-            channels.insert((active, foreground), at: 0)
+            remainingChannels.insert((active, foreground), at: 0)
         }
-        for (cidString, channelPayload) in channels {
+        var processedCids = Set<String>()
+        var preemptedBackground = false
+        while !remainingChannels.isEmpty {
+            // Dynamically check before EVERY entry: if the user clicked a channel that is still
+            // inside `remainingChannels`, jump it to the front immediately instead of processing
+            // unrelated background channels ahead of it.
+            let remainingKeys = Set(remainingChannels.map(\.0))
+            let entry: (String, E2eSyncChannelPayload)
+            if let priorityInResponse = activePrioritySyncCid(in: remainingKeys),
+               let idx = remainingChannels.firstIndex(where: { $0.0 == priorityInResponse }) {
+                entry = remainingChannels.remove(at: idx)
+            } else {
+                // If no active priority channel remains in this response, check whether a clicked
+                // channel already finished page 1 with `has_more` or is waiting outside this
+                // response; if so, pause remaining background channels at their original cursors
+                // so the priority channel gets the immediate next HTTP turn.
+                syncLock.lock()
+                let pendingNeedsSync = Set(pendingChannelSyncCids.filter {
+                    !successfulSyncScopes.contains($0) || successfulSyncDemand[$0] != (scopeSyncDemand[$0]?.id ?? owner)
+                })
+                let outsideCandidates = Set(nextCursors.keys.filter { payload.channels[$0]?.hasMore == true && !failedScopes.contains($0) })
+                    .union(deferredSyncCursors.keys)
+                    .union(pendingNeedsSync)
+                syncLock.unlock()
+                if activePrioritySyncCid(in: outsideCandidates) != nil {
+                    syncLock.lock()
+                    for (skippedCid, _) in remainingChannels {
+                        if let originalCursor = cursors[skippedCid] {
+                            deferredSyncCursors[skippedCid] = originalCursor
+                        }
+                    }
+                    syncLock.unlock()
+                    preemptedBackground = true
+                    break
+                }
+                entry = remainingChannels.removeFirst()
+            }
+            let cidString = entry.0
+            let channelPayload = entry.1
+            processedCids.insert(cidString)
             guard let cid = try? ChannelId(cid: cidString) else {
                 self.sessionProgress.markPartial()
                 failedScopes.insert(cidString)
@@ -5081,9 +5286,70 @@ class E2eRepository: EventsControllerDelegate {
 
         publishCompletedSyncScopes(owner: owner)
         var remaining = retryCursors
-        for (cid, ch) in payload.channels where ch.hasMore && !failedScopes.contains(cid) {
+        for (cid, ch) in payload.channels where processedCids.contains(cid) && ch.hasMore && !failedScopes.contains(cid) {
             if let next = nextCursors[cid] { remaining[cid] = next }
         }
+        // Check if an actively clicked priority scope needs an immediate dedicated HTTP turn
+        // from `remaining`, `deferredSyncCursors`, or `pendingChannelSyncCids`.
+        if retryCursors.isEmpty {
+            syncLock.lock()
+            let deferredKeys = Set(deferredSyncCursors.keys)
+            let pendingKeys = Set(pendingChannelSyncCids.filter {
+                !successfulSyncScopes.contains($0) || successfulSyncDemand[$0] != (scopeSyncDemand[$0]?.id ?? owner)
+            })
+            syncLock.unlock()
+            if remaining.count > 1,
+               let priorityCid = activePrioritySyncCid(in: Set(remaining.keys)),
+               let priorityCursor = remaining.removeValue(forKey: priorityCid) {
+                syncLock.lock()
+                for (cid, cursor) in remaining { deferredSyncCursors[cid] = cursor }
+                syncLock.unlock()
+                syncPage(cursors: [priorityCid: priorityCursor], materializationRetries: nextRetries)
+                return
+            }
+            if activePrioritySyncCid(in: Set(remaining.keys)) == nil,
+               let priorityDeferred = activePrioritySyncCid(in: deferredKeys) {
+                syncLock.lock()
+                for (cid, cursor) in remaining { deferredSyncCursors[cid] = cursor }
+                let priorityCursor = deferredSyncCursors.removeValue(forKey: priorityDeferred)
+                syncLock.unlock()
+                if let priorityCursor {
+                    syncPage(cursors: [priorityDeferred: priorityCursor], materializationRetries: nextRetries)
+                    return
+                }
+            }
+            if activePrioritySyncCid(in: Set(remaining.keys)) == nil,
+               let priorityPending = activePrioritySyncCid(in: pendingKeys) {
+                var resolvedCursor: ScopeSyncCursorPayload?
+                var resolvedMemberDate: Date?
+                let context = database.backgroundReadOnlyContext
+                let deviceLoginTime = loginTime
+                context.performAndWait {
+                    if let cid = try? ChannelId(cid: priorityPending),
+                       let dto = ChannelDTO.load(cid: cid, context: context) {
+                        resolvedCursor = self.resolveSyncCursor(
+                            cidString: priorityPending,
+                            mlsJoinedAt: dto.mlsGroupJoinedAt,
+                            memberCreatedAt: dto.membership?.memberCreatedAt,
+                            deviceLoginTime: self.bootstrapQueue.needsInvitationSync(cid) ? nil : deviceLoginTime
+                        )
+                        resolvedMemberDate = dto.membership?.memberCreatedAt?.bridgeDate
+                    }
+                }
+                if let resolvedCursor {
+                    syncLock.lock()
+                    pendingChannelSyncCids.remove(priorityPending)
+                    activeSyncCids.insert(priorityPending)
+                    unverifiedLiveSyncScopes.insert(priorityPending)
+                    if let resolvedMemberDate { activeSyncMembershipDates[priorityPending] = resolvedMemberDate }
+                    for (cid, cursor) in remaining { deferredSyncCursors[cid] = cursor }
+                    syncLock.unlock()
+                    syncPage(cursors: [priorityPending: resolvedCursor], materializationRetries: nextRetries)
+                    return
+                }
+            }
+        }
+        _ = preemptedBackground
         guard !remaining.isEmpty else {
             syncNextInitialBatchOrFinish()
             return
@@ -5321,10 +5587,31 @@ class E2eRepository: EventsControllerDelegate {
                 self.syncLock.lock()
                 let current = self.isSyncing && self.syncProgressTicket?.work == work
                     && self.successfulSyncScopes.contains(raw)
-                if current { self.unverifiedLiveSyncScopes.remove(raw) }
+                var shouldDrainRealtime = false
+                if current {
+                    self.unverifiedLiveSyncScopes.remove(raw)
+                    self.publishedCompletedSyncScopes.insert(raw)
+                    if let syncedEpoch = self.successfulSyncConnectionEpochs[raw], syncedEpoch > 0 {
+                        self.postConnectSyncedEpochByScope[raw] = max(
+                            self.postConnectSyncedEpochByScope[raw] ?? 0,
+                            syncedEpoch
+                        )
+                    }
+                    self.realtimeGapScopes.remove(raw)
+                    self.realtimeGapRetryAttempts.removeValue(forKey: raw)
+                    self.clearRealtimeMsgSeqAnchorsLocked(forScope: raw)
+                    shouldDrainRealtime = self.deferredRealtimeScopes.contains(raw)
+                }
                 self.syncLock.unlock()
-                guard current, self.bootstrapCompletionState(for: cid) == .ready else { return }
-                self.setReadiness(.ready, for: raw)
+                guard current else { return }
+                let inPreAdmissionInvitationSync = self.bootstrapQueue.isActiveBootstrap(cid)
+                    && self.bootstrapQueue.needsInvitationSync(cid)
+                if !inPreAdmissionInvitationSync, self.bootstrapCompletionState(for: cid) == .ready {
+                    self.setReadiness(.ready, for: raw, allowUnreadyDowngrade: false)
+                }
+                if shouldDrainRealtime {
+                    self.drainDeferredRealtimeScopeIfReady(raw)
+                }
             }
         }
     }
@@ -5350,6 +5637,8 @@ class E2eRepository: EventsControllerDelegate {
         successfulSyncConnectionEpochs.removeAll()
         unverifiedLiveSyncScopes.subtract(successfulSyncScopes)
         successfulSyncScopes.removeAll()
+        publishedCompletedSyncScopes.removeAll()
+        deferredSyncCursors.removeAll()
         pendingSyncReadinessScopes.removeAll()
         let progressTicket = syncProgressTicket
         syncProgressTicket = nil
@@ -5471,6 +5760,7 @@ class E2eRepository: EventsControllerDelegate {
             return
         }
         guard !pending.isEmpty else {
+            pendingCompletions.forEach { $0() }
             scheduleAutoHealIfNeeded(owner: owner)
             return
         }
@@ -5560,6 +5850,8 @@ class E2eRepository: EventsControllerDelegate {
         activeSyncCids.removeAll()
         activeSyncCompletions.removeAll()
         pendingInitialSyncCursorBatches.removeAll()
+        deferredSyncCursors.removeAll()
+        publishedCompletedSyncScopes.removeAll()
         pendingChannelSyncCids.removeAll()
         pendingSyncCompletions.removeAll()
         syncLock.unlock()
@@ -5698,7 +5990,10 @@ class E2eRepository: EventsControllerDelegate {
                 self.blockDurableScope(cidString, eventId: nil, error: error)
             }
         }
-        op.queuePriority = .low
+        readinessLock.lock()
+        let isForegroundDrain = activeBootstrapCid == cidString
+        readinessLock.unlock()
+        op.queuePriority = isForegroundDrain ? .high : .low
         enqueueGroupOperation(op, cidString: mlsGroupCid(for: cid).rawValue)
     }
 
@@ -6954,8 +7249,12 @@ class E2eRepository: EventsControllerDelegate {
                 )
             }
         }
-        op.queuePriority = .low
-        enqueueGroupOperation(op, cidString: mlsGroupCid(for: cid).rawValue)
+        let scopeRaw = mlsGroupCid(for: cid).rawValue
+        readinessLock.lock()
+        let isForegroundDrain = activeBootstrapCid == scopeRaw
+        readinessLock.unlock()
+        op.queuePriority = isForegroundDrain ? .high : .low
+        enqueueGroupOperation(op, cidString: scopeRaw)
     }
 
     /// Handles a websocket event received during E2EE sync by dispatching it
@@ -10105,7 +10404,7 @@ class E2eRepository: EventsControllerDelegate {
         do { try archiveRecovery?.stop() } catch { log.error("archive_recovery stage=logout_clear_failed", subsystems: .mls) }
         archiveRecovery = nil
         abortSync()
-        syncLock.lock(); unverifiedLiveSyncScopes.removeAll(); successfulSyncScopes.removeAll(); pendingSyncReadinessScopes.removeAll()
+        syncLock.lock(); unverifiedLiveSyncScopes.removeAll(); successfulSyncScopes.removeAll(); publishedCompletedSyncScopes.removeAll(); deferredSyncCursors.removeAll(); pendingSyncReadinessScopes.removeAll()
         liveSyncCoverage.removeAll(); scopeSyncDemand.removeAll(); successfulSyncDemand.removeAll(); successfulSyncConnectionEpochs.removeAll(); activeSyncMembershipDates.removeAll()
         connectionSyncEpoch = 0; postConnectSyncedEpochByScope.removeAll()
         realtimeContiguousMsgSeqByCid.removeAll(); realtimeObservedCidsByScope.removeAll()
@@ -10124,6 +10423,7 @@ class E2eRepository: EventsControllerDelegate {
         readinessCallbacks.removeAll()
         foregroundProofs.removeAll()
         activeBootstrapCid = nil
+        prioritySyncRequestedCids.removeAll()
         readinessLock.unlock()
         mutationExecutor.cancelAllAndWait()
         durableApplyLock.lock()

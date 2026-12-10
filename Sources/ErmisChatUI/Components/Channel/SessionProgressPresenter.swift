@@ -7,6 +7,7 @@ public final class SessionProgressPresenter {
     private weak var owner: SessionSyncProgress?
     private var cycle: UUID?
     private var dismissed: UUID?
+    private var presentedDoneCycle: UUID?
     private var panel: UIView?
     private weak var progressHost: UIViewController?
     private var completionTimer: DispatchWorkItem?
@@ -65,10 +66,19 @@ public final class SessionProgressPresenter {
         panel?.removeFromSuperview(); panel = nil; progressHost = nil; progressAnchor = nil; channelId = nil; isEncrypted = nil
     }
     func refresh(replayTerminal: Bool = true) {
-        guard let progress = currentProgress() else { panel?.removeFromSuperview(); panel = nil; owner = nil; cycle = nil; dismissed = nil; return }
-        if owner !== progress { panel?.removeFromSuperview(); panel = nil; owner = progress; cycle = nil; dismissed = nil }
+        guard let progress = currentProgress() else { panel?.removeFromSuperview(); panel = nil; owner = nil; cycle = nil; dismissed = nil; presentedDoneCycle = nil; return }
+        if owner !== progress { panel?.removeFromSuperview(); panel = nil; owner = progress; cycle = nil; dismissed = nil; presentedDoneCycle = nil }
         guard let state = progress.snapshot else { panel?.removeFromSuperview(); panel = nil; cycle = nil; dismissed = nil; return }
+        if state.historyCid != nil, let doneCycle = presentedDoneCycle {
+            dismissed = doneCycle
+        }
         if isEncrypted?() == false || (state.historyCid != nil && state.historyCid != channelId) {
+            panel?.removeFromSuperview(); panel = nil
+            return
+        }
+        if !replayTerminal && state.status == "done" && presentedDoneCycle == state.cycleId {
+            dismissed = state.cycleId
+            completionTimer?.cancel(); completionTimer = nil; timerCycle = nil; timerToken = UUID()
             panel?.removeFromSuperview(); panel = nil
             return
         }
@@ -133,6 +143,9 @@ public final class SessionProgressPresenter {
             spinner.stopAnimating()
             statusIcon.image = UIImage(systemName: state.status == "partial" ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
             statusIcon.tintColor = state.status == "partial" ? .systemOrange : .systemGreen
+        }
+        if state.status == "done", state.historyCid == nil {
+            presentedDoneCycle = state.cycleId
         }
         if state.status == "done", timerCycle != state.cycleId {
             let completedCycle = state.cycleId, completedOwner = owner, token = UUID()

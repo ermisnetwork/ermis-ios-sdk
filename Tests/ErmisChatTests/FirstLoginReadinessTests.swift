@@ -4414,6 +4414,307 @@ final class FirstLoginReadinessTests: XCTestCase {
         XCTAssertEqual(repairs.count, 1, "Expected exactly 1 repair issue recorded for the corrupt edit")
     }
 
+    func testActivePriorityChannelOverridesStreakCapAndLifoPreemptsPreparing() throws {
+        let ids = (0..<8).map { String(format: "team:project:prio-prep-%02d", $0) }
+        let f = try fixture(rows: ids.map { row($0) }, groups: ids)
+        f.api.holdScope = ids[0]
+        f.updater.update(channelListQuery: query(), userId: user)
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.scopeReply != nil }
+
+        // User rapidly clicks channel 4 -> 5 -> 7; channel 7 (latest active) must jump ahead of
+        // background channels 1..3 and even override the priorityStreak < 2 cap to settle .ready first.
+        let ready4 = expectation(description: "ch4 ready")
+        let ready5 = expectation(description: "ch5 ready")
+        let ready7 = expectation(description: "ch7 ready first among clicked")
+        var settledOrder: [String] = []
+        let orderLock = NSLock()
+        func record(_ cid: String) { orderLock.lock(); settledOrder.append(cid); orderLock.unlock() }
+
+        f.repo.ensureE2eeReady(for: try ChannelId(cid: ids[4])) { state in XCTAssertEqual(state, .ready); record(ids[4]); ready4.fulfill() }
+        f.repo.ensureE2eeReady(for: try ChannelId(cid: ids[5])) { state in XCTAssertEqual(state, .ready); record(ids[5]); ready5.fulfill() }
+        f.repo.ensureE2eeReady(for: try ChannelId(cid: ids[7])) { state in XCTAssertEqual(state, .ready); record(ids[7]); ready7.fulfill() }
+
+        releaseHead(f)
+        wait(for: [ready7, ready4, ready5], timeout: 10)
+        awaitState(f) { f.repo.sessionProgress.snapshot?.readyChannels == 8 }
+
+        XCTAssertEqual(settledOrder.first, ids[7], "Latest active channel must settle first (LIFO active preemption)")
+        XCTAssertTrue(f.api.synced.contains(Set([ids[7]])), "Clicked active channel must get dedicated point sync before background batch")
+    }
+
+    func testClickedChannelPreemptsInFlightMultiPageSyncAndResumesBackground() throws {
+        let ids = (0..<4).map { String(format: "team:project:prio-sync-%02d", $0) }
+        let target = ids[3]
+        let f = try fixture(rows: ids.map { row($0) }, groups: ids)
+        let saved = try payload(ids.map { row($0) })
+        try f.db.writeAndWait { session in
+            for item in saved.channels { _ = try session.saveChannel(payload: item, query: nil, cache: nil) }
+        }
+        // Observe recovery control matching f.api's default non-blocked response (`incident_id: null`).
+        let control = try JSONDecoder().decode(MlsRecoveryControl.self, from: JSONSerialization.data(withJSONObject: [
+            "incident_id": NSNull(), "recovery_action": "none",
+            "recovery_revision": "1", "repair_retry_until": NSNull()
+        ]))
+        let identity = try XCTUnwrap(f.client.identity)
+        let signer = SHA256.hash(data: identity.signaturePublicKey()).map { String(format: "%02x", $0) }.joined()
+        let deviceId = try XCTUnwrap(f.client.currentDeviceId)
+        for cid in ids {
+            let cp = MlsRecoveryControlCheckpoint(userId: user, deviceId: deviceId, signerSha256: signer,
+                                                  cid: cid, generation: 0, groupId: nil, control: control)
+            _ = try f.client.recoveryControlStore().observe(cp, assertCurrent: {})
+        }
+
+        var targetPage = 0
+        var bgPage = 0
+        f.api.holdSyncScope = ids[0]
+        f.api.holdSyncAfter = 0
+        f.api.syncPayload = { body in
+            var channels: [String: Any] = [:]
+            for (cid, _) in body.cursors {
+                if cid == target {
+                    targetPage += 1
+                    if targetPage == 1 {
+                        channels[cid] = ["events": [] as [[String: Any]], "has_more": true, "filtered_cursor_safe": true,
+                                         "next_cursor": ["created_at": "2026-11-19T00:01:00Z", "event_id": "00000000-0000-4000-8000-000000000001"]]
+                    } else {
+                        channels[cid] = ["events": [] as [[String: Any]], "has_more": false, "next_cursor": NSNull()]
+                    }
+                } else {
+                    bgPage += 1
+                    channels[cid] = ["events": [] as [[String: Any]], "has_more": false, "next_cursor": NSNull()]
+                }
+            }
+            return ["channels": channels]
+        }
+
+        // Start full multi-scope reconnect sync; hold the initial 4-channel HTTP page.
+        f.repo.performE2eSync(trigger: "fixture_reconnect")
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.syncReply != nil }
+
+        // User clicks `target` while the 4-channel page is in flight.
+        let targetReady = expectation(description: "Clicked channel finishes multi-page catchup via dedicated single-scope turn")
+        f.repo.prepareForegroundConversation(try ChannelId(cid: target)) { state in
+            XCTAssertEqual(state, .ready)
+            targetReady.fulfill()
+        }
+        awaitState(f) { f.repo.readiness(for: try! ChannelId(cid: target)) != .ready }
+
+        // Release page 1; target has `has_more = true`, so it must preempt remaining background channels
+        // and fetch a dedicated single-scope page 2 before deferred background channels resume!
+        f.api.lock.lock()
+        let firstReply = f.api.syncReply
+        f.api.syncReply = nil
+        f.api.holdSyncScope = nil
+        f.api.lock.unlock()
+        firstReply?()
+
+        wait(for: [targetReady], timeout: 8)
+        awaitState(f) { !f.repo.sessionProgress.hasPendingWork }
+
+        XCTAssertTrue(
+            f.api.synced.count >= 3 && f.api.synced[1] == Set([target]),
+            "Expected dedicated single-scope sync page for clicked channel \(target) immediately after page 1, got \(f.api.synced)"
+        )
+        XCTAssertEqual(f.api.synced.reduce(into: Set<String>()) { $0.formUnion($1) }, Set(ids),
+                       "All background channels must still be covered after priority preemption")
+    }
+
+    func testPerScopeRealtimeUnblocksImmediatelyForPrioritizedChannelWhileBackgroundSyncContinues() throws {
+        let bgCid = "team:project:prio-rt-bg"
+        let fgCid = "team:project:prio-rt-fg"
+        let peer = try Peer(fgCid)
+        let f = try fixture(rows: [row(bgCid), row(fgCid)], groups: [bgCid], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: "2026-11-19T00:00:01Z")
+            _ = try client.joinWithWelcome(cid: fgCid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let saved = try payload([row(bgCid), row(fgCid)])
+        try f.db.writeAndWait { session in
+            for item in saved.channels {
+                let dto = try session.saveChannel(payload: item, query: nil, cache: nil)
+                if dto.cid == fgCid {
+                    dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-11-19T00:00:01Z")?.bridgeDate
+                    dto.mlsFirstDecryptableEpoch = 1
+                }
+            }
+        }
+        let control = try JSONDecoder().decode(MlsRecoveryControl.self, from: JSONSerialization.data(withJSONObject: [
+            "incident_id": NSNull(), "recovery_action": "none",
+            "recovery_revision": "1", "repair_retry_until": NSNull()
+        ]))
+        let identity = try XCTUnwrap(f.client.identity)
+        let signer = SHA256.hash(data: identity.signaturePublicKey()).map { String(format: "%02x", $0) }.joined()
+        let deviceId = try XCTUnwrap(f.client.currentDeviceId)
+        for cid in [bgCid, fgCid] {
+            let cp = MlsRecoveryControlCheckpoint(userId: user, deviceId: deviceId, signerSha256: signer,
+                                                  cid: cid, generation: 0, groupId: nil, control: control)
+            _ = try f.client.recoveryControlStore().observe(cp, assertCurrent: {})
+        }
+
+        // Page 1 completes fgCid (`has_more=false`) while bgCid has `has_more=true`; hold bgCid page 2
+        // so global `isSyncing` stays true while fgCid is already caught up!
+        var bgCalls = 0
+        f.api.holdSyncScope = bgCid
+        f.api.holdSyncAfter = 1
+        f.api.syncPayload = { body in
+            var channels: [String: Any] = [:]
+            for (cid, _) in body.cursors {
+                if cid == bgCid {
+                    bgCalls += 1
+                    if bgCalls == 1 {
+                        channels[cid] = ["events": [] as [[String: Any]], "has_more": true, "filtered_cursor_safe": true,
+                                         "next_cursor": ["created_at": "2026-11-19T00:01:00Z", "event_id": "00000000-0000-4000-8000-000000000001"]]
+                    } else {
+                        channels[cid] = ["events": [] as [[String: Any]], "has_more": false, "next_cursor": NSNull()]
+                    }
+                } else {
+                    channels[cid] = ["events": [] as [[String: Any]], "has_more": false, "next_cursor": NSNull()]
+                }
+            }
+            return ["channels": channels]
+        }
+
+        let connDone = expectation(description: "connected processed")
+        f.center.process(ConnectionStatusUpdated(webSocketConnectionState: .connected(connectionId: "conn-prio-rt"))) {
+            connDone.fulfill()
+        }
+        wait(for: [connDone], timeout: 5)
+
+        // Wait until page 2 of bgCid is held in flight (page 1 already finished fgCid!).
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.syncReply != nil }
+        awaitState(f) { f.repo.readiness(for: try! ChannelId(cid: fgCid)) == .ready }
+
+        // Inject a live WebSocket message on fgCid while bgCid's sync HTTP is STILL HELD.
+        let rtId = "00000000-0000-4000-8000-000000000099"
+        let rtText = "live realtime while bg still syncing"
+        let rtEvent = try peer.message(rtId, at: "2026-11-19T00:02:00Z", text: rtText, msgSeq: 1)
+        try injectSocket(rtEvent, into: f)
+
+        // fgCid MUST decrypt realtime immediately without waiting for bgCid's held HTTP!
+        awaitState(f) { self.hasPlaintext(f, id: rtId, text: rtText) }
+        XCTAssertTrue(hasPlaintext(f, id: rtId, text: rtText))
+        f.api.lock.lock()
+        let bgStillHeld = f.api.syncReply != nil
+        let bgReply = f.api.syncReply
+        f.api.syncReply = nil
+        f.api.holdSyncScope = nil
+        f.api.lock.unlock()
+        XCTAssertTrue(bgStillHeld, "Background channel sync must still have been in flight when fgCid realtime decrypted")
+        bgReply?()
+        awaitState(f) { !f.repo.sessionProgress.hasPendingWork }
+    }
+
+    func testOpeningAlreadyJoinedChannelDuringPreparingTriggersImmediateSingleScopeOfflineSync() throws {
+        let bgCid = "team:project:t2-bg-unjoined"
+        let fgCid = "team:project:t2-fg-joined"
+        let fgId = try ChannelId(cid: fgCid)
+        let peer = try Peer(fgCid)
+        let f = try fixture(rows: [row(bgCid), row(fgCid)], groups: [], prepare: { client in
+            let (_, welcome, tree) = try peer.welcome(client, user: self.user, at: "2026-11-19T00:00:01Z")
+            _ = try client.joinWithWelcome(cid: fgCid, welcome: welcome, ratchetTree: tree, expectedEpoch: 1)
+        })
+        try persistInvitationAccount(in: f)
+        let saved = try payload([row(bgCid), row(fgCid)])
+        try f.db.writeAndWait { session in
+            for item in saved.channels {
+                let dto = try session.saveChannel(payload: item, query: nil, cache: nil)
+                if dto.cid == fgCid {
+                    dto.mlsGroupJoinedAt = ISO8601DateFormatter().date(from: "2026-11-19T00:00:01Z")?.bridgeDate
+                    dto.mlsFirstDecryptableEpoch = 1
+                }
+            }
+        }
+        let control = try JSONDecoder().decode(MlsRecoveryControl.self, from: JSONSerialization.data(withJSONObject: [
+            "incident_id": NSNull(), "recovery_action": "none",
+            "recovery_revision": "1", "repair_retry_until": NSNull()
+        ]))
+        let identity = try XCTUnwrap(f.client.identity)
+        let signer = SHA256.hash(data: identity.signaturePublicKey()).map { String(format: "%02x", $0) }.joined()
+        let deviceId = try XCTUnwrap(f.client.currentDeviceId)
+        let cp = MlsRecoveryControlCheckpoint(userId: user, deviceId: deviceId, signerSha256: signer,
+                                              cid: fgCid, generation: 0, groupId: nil, control: control)
+        _ = try f.client.recoveryControlStore().observe(cp, assertCurrent: {})
+
+        let offlineMsgId = "00000000-0000-4000-8000-000000000201"
+        let offlineText = "offline batch message decrypted while bg preparing"
+        let offlineEvent = try peer.message(offlineMsgId, at: "2026-11-19T00:01:00Z", text: offlineText, msgSeq: 1)
+        f.api.setEvents([offlineEvent], scope: fgCid)
+
+        // Hold background unjoined channel inside `Preparing...` (`GET mlsGeneration` held!).
+        f.api.holdScope = bgCid
+        f.repo.handleNewEncryptedChannels([try ChannelId(cid: bgCid)])
+        awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.scopeReply != nil }
+
+        // User opens already-joined `fgCid` while `bgCid` is STILL stuck in `Preparing...`.
+        let readyExp = expectation(description: "fg ready")
+        f.repo.prepareForegroundConversation(fgId) { state in
+            XCTAssertEqual(state, .ready)
+            readyExp.fulfill()
+        }
+        wait(for: [readyExp], timeout: 5)
+
+        // Single-scope `/e2e/sync` for `fgCid` MUST fire immediately and decrypt `offlineMsgId`
+        // while `bgCid` is STILL held in `Preparing...`!
+        let hasCachedPlaintext = { () -> Bool in
+            var found = false
+            f.db.backgroundReadOnlyContext.performAndWait {
+                found = MessageDecryptDTO.load(messageId: offlineMsgId, context: f.db.backgroundReadOnlyContext)?.text == offlineText
+            }
+            return found
+        }
+        awaitState(f) { hasCachedPlaintext() }
+        XCTAssertTrue(hasCachedPlaintext())
+        XCTAssertTrue(f.api.synced.contains(Set([fgCid])), "Expected single-scope sync for \(fgCid), got \(f.api.synced)")
+
+        f.api.lock.lock()
+        let bgStillHeld = f.api.scopeReply != nil
+        let bgReply = f.api.scopeReply
+        f.api.scopeReply = nil
+        f.api.holdScope = nil
+        f.api.lock.unlock()
+        XCTAssertTrue(bgStillHeld, "Background channel must still be held in Preparing when fgCid decrypted offline messages")
+        bgReply?()
+    }
+
+    func testSessionSyncProgressReportsChannelSyncErrorForBlockedOrFailedScopesAndTopics() {
+        let progress = SessionSyncProgress()
+        let owner = progress.owner
+        let ticket = progress.beginInventory()!
+        let parentScope = "team:project:scope-err"
+        let topicCid = "topic:project:topic-err"
+        let healthyCid = "messaging:project:healthy"
+        progress.finishInventory(
+            ticket,
+            channels: [
+                parentScope: parentScope,
+                topicCid: parentScope,
+                healthyCid: healthyCid
+            ],
+            retry: {}
+        )
+
+        XCTAssertFalse(progress.hasChannelSyncError(for: parentScope))
+        XCTAssertFalse(progress.hasChannelSyncError(for: topicCid))
+        XCTAssertFalse(progress.hasChannelSyncError(for: healthyCid))
+
+        progress.record(scope: parentScope, result: .blocked, owner: owner)
+        XCTAssertTrue(progress.hasChannelSyncError(for: parentScope))
+        XCTAssertTrue(progress.hasChannelSyncError(for: topicCid))
+        XCTAssertFalse(progress.hasChannelSyncError(for: healthyCid))
+
+        progress.record(scope: parentScope, result: .pending, owner: owner)
+        XCTAssertFalse(progress.hasChannelSyncError(for: parentScope))
+        XCTAssertFalse(progress.hasChannelSyncError(for: topicCid))
+
+        progress.record(scope: parentScope, result: .failed, owner: owner)
+        XCTAssertTrue(progress.hasChannelSyncError(for: parentScope))
+        XCTAssertTrue(progress.hasChannelSyncError(for: topicCid))
+
+        progress.record(scope: parentScope, result: .ready, owner: owner)
+        XCTAssertFalse(progress.hasChannelSyncError(for: parentScope))
+        XCTAssertFalse(progress.hasChannelSyncError(for: topicCid))
+    }
+
     private func repairIssues(in f: Fixture, scopeCid: String) -> [(category: String, details: String?)] {
         var rows: [(category: String, details: String?)] = []
         f.db.backgroundReadOnlyContext.performAndWait {

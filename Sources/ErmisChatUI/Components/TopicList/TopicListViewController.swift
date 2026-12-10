@@ -229,6 +229,14 @@ open class TopicListViewController: _ViewController,
                 self?.setOngoingCallViewHidden(true)
             }
             .store(in: &cancelBags)
+
+        NotificationCenter.default.publisher(for: SessionSyncProgress.changed, object: controller.client.sessionSyncProgress)
+            .merge(with: NotificationCenter.default.publisher(for: E2eeChannelReadiness.changed, object: controller.client.sessionSyncProgress))
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshVisibleSyncErrorBadges()
+            }
+            .store(in: &cancelBags)
     }
     
     override open func viewWillAppear(_ animated: Bool) {
@@ -429,7 +437,8 @@ open class TopicListViewController: _ViewController,
         cell.itemView.content = .init(
             channel: channel,
             currentUserId: controller.client.currentUserId,
-            searchResult: nil
+            searchResult: nil,
+            hasSyncError: controller.client.hasE2eeChannelSyncError(for: channel)
         )
 
         cell.swipeableView.delegate = self
@@ -439,6 +448,13 @@ open class TopicListViewController: _ViewController,
         }
 
         return cell
+    }
+
+    private func refreshVisibleSyncErrorBadges() {
+        for case let cell as TopicListCollectionViewCell in collectionView.visibleCells {
+            guard let channel = cell.itemView.content?.channel else { continue }
+            cell.itemView.setSyncErrorBadgeVisible(controller.client.hasE2eeChannelSyncError(for: channel))
+        }
     }
 
     /// Get supplimentaryView  of UICollectionView at indexPath

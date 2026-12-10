@@ -1079,6 +1079,11 @@ public class ErmisClient {
         e2eRepository.readiness(for: cid)
     }
 
+    /// Fast, non-blocking check indicating whether the channel currently has an E2EE sync/recovery error.
+    public func hasE2eeChannelSyncError(for channel: Channel) -> Bool {
+        e2eRepository.hasChannelSyncError(for: channel)
+    }
+
     /// Reads the installed local epoch asynchronously. This does not sync, join, or restore history.
     /// Completion is delivered on the main queue; nil means no readable current local group.
     public func localMlsEpoch(for cid: ChannelId, completion: @escaping (UInt64?) -> Void) {
