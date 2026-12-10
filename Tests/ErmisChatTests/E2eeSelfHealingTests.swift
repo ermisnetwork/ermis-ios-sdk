@@ -44,4 +44,19 @@ final class E2eeSelfHealingTests: XCTestCase {
         XCTAssertTrue(E2eeSelfHealingPolicy.shouldEscalateAutoHeal(attemptNumber: 2))
         XCTAssertTrue(E2eeSelfHealingPolicy.shouldEscalateAutoHeal(attemptNumber: 3))
     }
+
+    func testManualRetryEscalationPolicyRespectsManualInterventionAndUpgradeGates() {
+        XCTAssertTrue(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.needsRetry))
+        XCTAssertTrue(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.infrastructureRetryable))
+        XCTAssertTrue(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.failed))
+        XCTAssertTrue(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.waitingForRepair))
+        XCTAssertFalse(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.needsRetry, manualInterventionRequired: true))
+        XCTAssertFalse(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.manualInterventionRequired))
+        XCTAssertFalse(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.clientUpgradeRequired))
+        XCTAssertFalse(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.ready))
+        XCTAssertFalse(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.recovered))
+        XCTAssertFalse(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.historyIncomplete))
+        XCTAssertFalse(E2eeSelfHealingPolicy.shouldEscalateManualRetry(.syncing))
+        XCTAssertFalse(E2eeSelfHealingPolicy.shouldEscalateManualRetry(nil))
+    }
 }

@@ -1629,6 +1629,54 @@ final class E2eeDurableInboxStore {
         }
     }
 
+    /// Layer 4 Defense: Rewinds durable `applyCursor` & `fetchCursor` back to the verified LKG
+    /// checkpoint and reopens any inbox events strictly after that cursor so sequential replay
+    /// can decrypt all messages cleanly after an LKG provider rollback.
+    func rewindAfterLkgRestore(
+        accountId: String,
+        scopeCid: String,
+        cursor: MlsLkgCursorSnapshot
+    ) throws {
+        guard let createdAtRaw = cursor.createdAt,
+              !createdAtRaw.isEmpty,
+              let eventId = cursor.eventId,
+              !eventId.isEmpty else {
+            return
+        }
+        let targetCursor = ScopeSyncCursorPayload(createdAt: createdAtRaw, eventId: eventId)
+        try database.writeAndWait { context in
+            guard let context = context as? NSManagedObjectContext else {
+                throw ClientError.Unexpected("Core Data writer context is unavailable.")
+            }
+            let checkpoint = try E2eeSyncCheckpointDTO.loadOrCreate(
+                accountId: accountId,
+                scopeCid: scopeCid,
+                context: context
+            )
+            checkpoint.setApplyCursor(targetCursor)
+            checkpoint.setFetchCursor(targetCursor)
+
+            let request = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+            request.predicate = NSPredicate(
+                format: "accountId == %@ AND scopeCid == %@ AND appliedAt != nil",
+                accountId,
+                scopeCid
+            )
+            for row in try context.fetch(request) {
+                guard let envelope = try? JSONDecoder.default.decode(E2eSyncEventEnvelope.self, from: row.rawEnvelope) else {
+                    continue
+                }
+                let isStrictlyAfter = envelope.createdAtRaw > createdAtRaw
+                    || (envelope.createdAtRaw == createdAtRaw && envelope.eventId > eventId)
+                if isStrictlyAfter {
+                    row.appliedAt = nil
+                    row.failureCategory = nil
+                    row.applicationDisposition = nil
+                }
+            }
+        }
+    }
+
     func recordRepairIssue(
         accountId: String,
         scopeCid: String,

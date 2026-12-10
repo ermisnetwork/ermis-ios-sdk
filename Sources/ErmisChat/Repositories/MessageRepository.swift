@@ -252,7 +252,7 @@ class MessageRepository {
                         log.error("[MESSAGE_SEND] state=sending_state_persist_failed \(PrivacySafeLogMetadata.errorFields(error))")
                     }
                     self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
-                        completion(.failure(.failedToSendMessage(error)))
+                        completion(.failure((error as? MessageRepositoryError) ?? .failedToSendMessage(error)))
                     }
                     return
                 }
@@ -265,11 +265,11 @@ class MessageRepository {
 
                 var endpoint: Endpoint<MessagePayload.Boxed>
                 var wasReconcile = false
+                var usedReconcileFallback = false
                 do {
                     if let prepared = outgoingIntent {
-                        let reconcile = prepared.requiresReconcile
-                        wasReconcile = reconcile
-                        if !reconcile && !self.isNetworkAvailable() {
+                        let initialReconcile = prepared.requiresReconcile
+                        if !initialReconcile && !self.isNetworkAvailable() {
                             // Keep offline sealed intent in `.sealed` (requiresReconcile == false)
                             // and message in `.sending` so reconnect submits via POST /message
                             // instead of trapping it on the read-only /message/reconcile endpoint.
@@ -277,10 +277,40 @@ class MessageRepository {
                             completion(.failure(.failedToSendMessage(URLError(.notConnectedToInternet))))
                             return
                         }
-                        let dispatched = try self.e2eRepository.markOutgoingDispatch(prepared)
+                        var dispatched = try self.e2eRepository.markOutgoingDispatch(prepared)
+                        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                        var useReconcileRoute = initialReconcile
+                        if initialReconcile {
+                            if E2eeReconcile503Policy.shouldRetireCanceledAfterUnknown(dispatched, nowMs: nowMs) {
+                                try? self.e2eRepository.rejectUndeliveredOutgoingSend(dispatched)
+                                outgoingIntent = nil
+                                self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
+                                    completion(.failure(.failedToSendMessage(MlsSendIntentError.terminal)))
+                                }
+                                return
+                            }
+                            if E2eeReconcile503Policy.shouldRetireExhausted(dispatched, nowMs: nowMs) {
+                                try? self.e2eRepository.rejectUndeliveredOutgoingSend(dispatched)
+                                outgoingIntent = nil
+                                self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
+                                    completion(.failure(.failedToSendMessage(MlsSendIntentError.terminal)))
+                                }
+                                return
+                            }
+                            if E2eeReconcile503Policy.shouldAttemptIdempotentFallback(
+                                dispatched,
+                                nowMs: nowMs,
+                                isOnline: self.isNetworkAvailable()
+                            ) {
+                                dispatched = try self.e2eRepository.markOutgoingReconcileFallbackAttempted(dispatched)
+                                useReconcileRoute = false
+                                usedReconcileFallback = true
+                            }
+                        }
+                        wasReconcile = useReconcileRoute
                         outgoingIntent = dispatched
                         guard let envelope = dispatched.wireEnvelope else { throw MlsSendIntentError.invalid }
-                        endpoint = Endpoint(path: .mlsControl("v1/e2ee/channels/" + cid.apiPath + "/message" + (reconcile ? "/reconcile" : "")),
+                        endpoint = Endpoint(path: .mlsControl("v1/e2ee/channels/" + cid.apiPath + "/message" + (useReconcileRoute ? "/reconcile" : "")),
                             method: .post, body: envelope, needDeviceId: true)
                         let sessionFence = try self.e2eRepository.outgoingSessionFence(dispatched)
                         outgoingSessionFence = sessionFence
@@ -303,7 +333,7 @@ class MessageRepository {
                     }
                 } catch {
                     self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
-                        completion(.failure(.failedToSendMessage(error)))
+                        completion(.failure((error as? MessageRepositoryError) ?? .failedToSendMessage(error)))
                     }
                     return
                 }
@@ -348,7 +378,15 @@ class MessageRepository {
                             switch result {
                             case let .success(message):
                                 do {
-                                    if let intent = outgoingIntent { try self.e2eRepository.acceptOutgoingSend(intent) }
+                                    if let intent = outgoingIntent {
+                                        try self.e2eRepository.acceptOutgoingSend(intent)
+                                        if usedReconcileFallback {
+                                            log.info(
+                                                "mls_telemetry event=reconcile_fallback_healed scope=\(intent.cid) message_id=\(intent.uuid)",
+                                                subsystems: .mls
+                                            )
+                                        }
+                                    }
                                     completion(.success(message))
                                 } catch { completion(.failure(.failedToSendMessage(error))) }
                             case let .failure(error):
@@ -395,9 +433,18 @@ class MessageRepository {
                             }
                         } else {
                             if let dispatched = outgoingIntent {
-                                if !wasReconcile, error.isInternetOfflineError {
+                                if !wasReconcile, !usedReconcileFallback, error.isInternetOfflineError {
                                     try? self.e2eRepository.revertOfflineUndispatchedIntent(dispatched)
                                     outgoingIntent = nil
+                                } else if E2eeReconcile503Policy.isReconcileDeliveryUnknown503(error) {
+                                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                                    let updated = (try? self.e2eRepository.recordOutgoingReconcileUnknown(dispatched, nowMs: nowMs)) ?? dispatched
+                                    outgoingIntent = updated
+                                    if E2eeReconcile503Policy.shouldRetireCanceledAfterUnknown(updated, nowMs: nowMs)
+                                        || E2eeReconcile503Policy.shouldRetireExhausted(updated, nowMs: nowMs) {
+                                        try? self.e2eRepository.rejectUndeliveredOutgoingSend(updated)
+                                        outgoingIntent = nil
+                                    }
                                 } else if Self.isDeterministicServerNonAcceptance(error, wasReconcile: wasReconcile) {
                                     try? self.e2eRepository.rejectUndeliveredOutgoingSend(dispatched)
                                     outgoingIntent = nil
@@ -486,11 +533,35 @@ class MessageRepository {
                   let root = try JSONSerialization.jsonObject(with: record.originalEnvelope) as? [String: Any],
                   let message = root["message"] as? [String: Any], let raw = message["cid"] as? String else { throw MlsSendIntentError.invalid }
             let cid = try ChannelId(cid: raw), sessionFence = try e2eRepository.outgoingSessionFence(record)
-            var endpoint = Endpoint<MessagePayload.Boxed>(path: .mlsControl("v1/e2ee/channels/" + cid.apiPath + "/message/reconcile"), method: .post, body: wire, needDeviceId: true)
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if E2eeReconcile503Policy.shouldRetireCanceledAfterUnknown(record, nowMs: nowMs)
+                || E2eeReconcile503Policy.shouldRetireExhausted(record, nowMs: nowMs) {
+                try? self.e2eRepository.rejectUndeliveredOutgoingSend(record)
+                reconcileNext(rest)
+                return
+            }
+            var activeRecord = record
+            var useReconcileRoute = true
+            var usedFallback = false
+            if E2eeReconcile503Policy.shouldAttemptIdempotentFallback(
+                record,
+                nowMs: nowMs,
+                isOnline: isNetworkAvailable()
+            ) {
+                activeRecord = try e2eRepository.markOutgoingReconcileFallbackAttempted(record)
+                useReconcileRoute = false
+                usedFallback = true
+            }
+            var endpoint = Endpoint<MessagePayload.Boxed>(
+                path: .mlsControl("v1/e2ee/channels/" + cid.apiPath + "/message" + (useReconcileRoute ? "/reconcile" : "")),
+                method: .post,
+                body: wire,
+                needDeviceId: true
+            )
             endpoint.localMlsGuard = { [weak self] in
                 try sessionFence()
                 guard let self else { throw MlsSendIntentError.conflict }
-                try self.e2eRepository.assertOutgoingOwner(record)
+                try self.e2eRepository.assertOutgoingOwner(activeRecord)
             }
             endpoint.localMlsDeadline = Date().addingTimeInterval(15)
             endpoint.localMlsTimeoutReason = "mls_send_outcome_unknown"
@@ -499,14 +570,32 @@ class MessageRepository {
                 do {
                     try sessionFence()
                     let payload = try result.get()
-                    try self.e2eRepository.validateOutgoingAcceptance(record, message: payload.message, destination: cid)
+                    try self.e2eRepository.validateOutgoingAcceptance(activeRecord, message: payload.message, destination: cid)
                     self.saveSuccessfullySentMessage(cid: cid, message: payload.message, assertCurrent: sessionFence) { saved in
-                        if case .success = saved { try? self.e2eRepository.acceptOutgoingSend(record) }
+                        if case .success = saved {
+                            try? self.e2eRepository.acceptOutgoingSend(activeRecord)
+                            if usedFallback {
+                                log.info(
+                                    "mls_telemetry event=reconcile_fallback_healed scope=\(activeRecord.cid) message_id=\(activeRecord.uuid)",
+                                    subsystems: .mls
+                                )
+                            }
+                        }
                         self.reconcileNext(rest)
                     }
                 } catch {
-                    if Self.isDeterministicServerNonAcceptance(error, wasReconcile: true) {
-                        try? self.e2eRepository.rejectUndeliveredOutgoingSend(record)
+                    if E2eeReconcile503Policy.isReconcileDeliveryUnknown503(error) {
+                        let failNowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                        let updated = (try? self.e2eRepository.recordOutgoingReconcileUnknown(activeRecord, nowMs: failNowMs)) ?? activeRecord
+                        if E2eeReconcile503Policy.shouldRetireCanceledAfterUnknown(updated, nowMs: failNowMs)
+                            || E2eeReconcile503Policy.shouldRetireExhausted(updated, nowMs: failNowMs) {
+                            try? self.e2eRepository.rejectUndeliveredOutgoingSend(updated)
+                        }
+                    } else if Self.isDeterministicServerNonAcceptance(error, wasReconcile: useReconcileRoute) {
+                        try? self.e2eRepository.rejectUndeliveredOutgoingSend(activeRecord)
+                        if usedFallback && E2eeMessageEpochStaleRejection.parse(error) != nil {
+                            self.e2eRepository.performE2eChannelSync(cid: cid)
+                        }
                     }
                     self.reconcileNext(rest)
                 }

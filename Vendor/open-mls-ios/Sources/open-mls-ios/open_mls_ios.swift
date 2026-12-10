@@ -3362,6 +3362,18 @@ public enum MlsError {
 
     case AcceptanceMetadataInvalid(message: String)
 
+    case TooDistantInThePast(message: String)
+
+    case TooDistantInTheFuture(message: String)
+
+    case WrongEpoch(message: String)
+
+    case NoPastEpochData(message: String)
+
+    case CannotDecryptOwnMessage(message: String)
+
+    case AeadDecryptionError(message: String)
+
 }
 
 
@@ -3478,6 +3490,30 @@ public struct FfiConverterTypeMlsError: FfiConverterRustBuffer {
             message: try FfiConverterString.read(from: &buf)
         )
 
+        case 26: return .TooDistantInThePast(
+            message: try FfiConverterString.read(from: &buf)
+        )
+
+        case 27: return .TooDistantInTheFuture(
+            message: try FfiConverterString.read(from: &buf)
+        )
+
+        case 28: return .WrongEpoch(
+            message: try FfiConverterString.read(from: &buf)
+        )
+
+        case 29: return .NoPastEpochData(
+            message: try FfiConverterString.read(from: &buf)
+        )
+
+        case 30: return .CannotDecryptOwnMessage(
+            message: try FfiConverterString.read(from: &buf)
+        )
+
+        case 31: return .AeadDecryptionError(
+            message: try FfiConverterString.read(from: &buf)
+        )
+
 
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -3539,6 +3575,18 @@ public struct FfiConverterTypeMlsError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(24))
         case .AcceptanceMetadataInvalid(_ /* message is ignored*/):
             writeInt(&buf, Int32(25))
+        case .TooDistantInThePast(_ /* message is ignored*/):
+            writeInt(&buf, Int32(26))
+        case .TooDistantInTheFuture(_ /* message is ignored*/):
+            writeInt(&buf, Int32(27))
+        case .WrongEpoch(_ /* message is ignored*/):
+            writeInt(&buf, Int32(28))
+        case .NoPastEpochData(_ /* message is ignored*/):
+            writeInt(&buf, Int32(29))
+        case .CannotDecryptOwnMessage(_ /* message is ignored*/):
+            writeInt(&buf, Int32(30))
+        case .AeadDecryptionError(_ /* message is ignored*/):
+            writeInt(&buf, Int32(31))
 
 
         }
@@ -4030,7 +4078,7 @@ private enum InitializationResult {
 }
 // Use a global variable to perform the versioning checks. Swift ensures that
 // the code inside is only computed once.
-private var initializationResult: InitializationResult = {
+private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
     let bindings_contract_version = 26
     // Get the scaffolding contract version by calling the into the dylib
