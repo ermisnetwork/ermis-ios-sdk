@@ -122,10 +122,34 @@ public struct ConsumeKeyPackagesBatchRequestBody: Encodable {
     }
 }
 
+/// Per-member KeyPackage consume outcome returned by Bellboy.
+public struct MemberKeyPackageOutcomePayload: Decodable {
+    public let userId: String
+    public let outcome: String
+
+    enum CodingKeys: String, CodingKey {
+        case userId = "user_id"
+        case outcome
+    }
+}
+
 /// Response payload when consuming KeyPackages for multiple target users.
 public class ConsumeKeyPackagesPayload: Decodable {
     /// KeyPackages grouped per member.
     public let members: [MemberKeyPackages]
+    /// Optional per-member outcomes (present on Bellboy `/key_packages` and `/key_packages/batch`).
+    public let outcomes: [MemberKeyPackageOutcomePayload]?
+
+    enum CodingKeys: String, CodingKey {
+        case members
+        case outcomes
+    }
+
+    public required init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        members = try container.decode([MemberKeyPackages].self, forKey: .members)
+        outcomes = try container.decodeIfPresent([MemberKeyPackageOutcomePayload].self, forKey: .outcomes)
+    }
 }
 
 /// Response payload for GET /group_info.
