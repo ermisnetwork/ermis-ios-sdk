@@ -463,6 +463,8 @@ final class E2eeDurableInboxStore {
             receipt.updatedAt = now
             receipt.mergedAt = now
             channel.mlsFirstDecryptableEpoch = NSNumber(value: firstDecryptableEpoch)
+            channel.mlsFirstDecryptableCursorCreatedAt = nil
+            channel.mlsFirstDecryptableCursorEventId = nil
             channel.mlsGroupJoinedAt = now
         }
     }
@@ -1240,7 +1242,8 @@ final class E2eeDurableInboxStore {
         scopeCids: Set<String>,
         removalBoundaries: [String: ScopeSyncCursorPayload],
         nextCursor: RemovedSyncCursorPayload,
-        retiredGroups: [ChannelId: Date] = [:]
+        retiredGroups: [ChannelId: Date] = [:],
+        retiredBoundaries: [String: ScopeSyncCursorPayload] = [:]
     ) throws {
         guard Set(removalBoundaries.keys) == scopeCids else {
             throw E2eeDurableInboxError.invalidRemovedPagination
@@ -1268,6 +1271,38 @@ final class E2eeDurableInboxStore {
                     accountId, cid.rawValue, removedAt as NSDate
                 )
                 try context.fetch(stale).forEach(context.delete)
+
+                // Advance pre-removal cursors monotonically to the removal boundary so stale
+                // pre-removal pages are not replayed while any already-fetched successor Welcome
+                // at or after the boundary remains intact.
+                if let boundary = retiredBoundaries[cid.rawValue] {
+                    let checkpoint = try E2eeSyncCheckpointDTO.loadOrCreate(
+                        accountId: accountId,
+                        scopeCid: cid.rawValue,
+                        context: context
+                    )
+                    if let existingFetch = checkpoint.fetchCursor {
+                        if boundary.isStrictlyAfter(existingFetch) {
+                            checkpoint.setFetchCursor(boundary)
+                        }
+                    } else {
+                        checkpoint.setFetchCursor(boundary)
+                    }
+                    if let existingApply = checkpoint.applyCursor {
+                        if boundary.isStrictlyAfter(existingApply) {
+                            checkpoint.setApplyCursor(boundary)
+                        }
+                    } else {
+                        checkpoint.setApplyCursor(boundary)
+                    }
+                    let repairRequest = NSFetchRequest<E2eeRepairIssueDTO>(entityName: E2eeRepairIssueDTO.entityName)
+                    repairRequest.predicate = NSPredicate(
+                        format: "accountId == %@ AND scopeCid == %@",
+                        accountId,
+                        cid.rawValue
+                    )
+                    try context.fetch(repairRequest).forEach(context.delete)
+                }
             }
 
             if !scopeCids.isEmpty {
@@ -1496,6 +1531,44 @@ final class E2eeDurableInboxStore {
                 predicates.append(NSPredicate(format: "createdAt <= %@", date as NSDate))
             }
             request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+            for row in try context.fetch(request) {
+                let envelope = try JSONDecoder.default.decode(E2eSyncEventEnvelope.self, from: row.rawEnvelope)
+                if case .protocol(let data) = envelope.event, data.type == .welcome {
+                    context.delete(row)
+                }
+            }
+        }
+    }
+
+    func unappliedWelcomeEventIds(accountId: String, scopeCid: String) throws -> Set<String> {
+        try readAndWait { context in
+            let request = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+            request.predicate = NSPredicate(
+                format: "accountId == %@ AND scopeCid == %@ AND appliedAt == nil",
+                accountId, scopeCid
+            )
+            var ids = Set<String>()
+            for row in try context.fetch(request) {
+                let envelope = try JSONDecoder.default.decode(E2eSyncEventEnvelope.self, from: row.rawEnvelope)
+                if case .protocol(let data) = envelope.event, data.type == .welcome {
+                    ids.insert(row.eventId)
+                }
+            }
+            return ids
+        }
+    }
+
+    func discardUnappliedWelcomes(accountId: String, scopeCid: String, eventIds: Set<String>) throws {
+        guard !eventIds.isEmpty else { return }
+        try database.writeAndWait { session in
+            guard let context = session as? NSManagedObjectContext else {
+                throw ClientError.Unexpected("Core Data writer context is unavailable.")
+            }
+            let request = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+            request.predicate = NSPredicate(
+                format: "accountId == %@ AND scopeCid == %@ AND appliedAt == nil AND eventId IN %@",
+                accountId, scopeCid, Array(eventIds)
+            )
             for row in try context.fetch(request) {
                 let envelope = try JSONDecoder.default.decode(E2eSyncEventEnvelope.self, from: row.rawEnvelope)
                 if case .protocol(let data) = envelope.event, data.type == .welcome {

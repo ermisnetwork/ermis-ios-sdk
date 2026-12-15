@@ -509,6 +509,16 @@ struct E2eeInviteAcceptedSignalEvent: ChannelSpecificEvent {
     var parentCid: ChannelId? { nil }
 }
 
+/// A cache-independent signal for MLS rejection cleanup when local channel metadata
+/// was already evicted (for example, immediately upon local `rejectInvite` success).
+struct E2eeInviteRejectedSignalEvent: ChannelSpecificEvent {
+    let cid: ChannelId
+    let targetUserId: String
+    let topicCids: [ChannelId]
+    let createdAt: Date
+    var parentCid: ChannelId? { nil }
+}
+
 class NotificationInviteAcceptedEventDTO: EventDTO {
     let cid: ChannelId
     let mlsEnabled: Bool
@@ -601,17 +611,23 @@ class NotificationInviteRejectedEventDTO: EventDTO {
     }
 
     func toDomainEvent(session: DatabaseSession) -> Event? {
-        guard
-            let channelDTO = session.channel(cid: cid),
-            let memberDTO = session.member(userId: member.userId, cid: cid)
-        else { return nil }
-
-        return try? NotificationInviteRespondBackEvent(
+        if let channelDTO = session.channel(cid: cid),
+           let memberDTO = session.member(userId: member.userId, cid: cid),
+           let event = try? NotificationInviteRespondBackEvent(
+               topicCids: topicCids,
+               channel: channelDTO.asModel(),
+               mlsEnabled: mlsEnabled,
+               member: memberDTO.asModel(),
+               respondBackType: .reject,
+               createdAt: createdAt
+           ) {
+            return event
+        }
+        guard mlsEnabled else { return nil }
+        return E2eeInviteRejectedSignalEvent(
+            cid: cid,
+            targetUserId: member.userId,
             topicCids: topicCids,
-            channel: channelDTO.asModel(),
-            mlsEnabled: mlsEnabled,
-            member: memberDTO.asModel(),
-            respondBackType: .reject,
             createdAt: createdAt
         )
     }

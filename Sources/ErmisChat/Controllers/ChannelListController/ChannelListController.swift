@@ -442,6 +442,14 @@ extension ChannelListController: EventsControllerDelegate {
                   acceptedEvent.respondBackType == .accept,
                   acceptedEvent.member.userId == client.currentUserId {
             linkChannelIfNeeded(acceptedEvent.channel)
+        } else if let rejectedEvent = event as? NotificationInviteRespondBackEvent,
+                  rejectedEvent.respondBackType == .reject,
+                  rejectedEvent.member.userId == client.currentUserId {
+            _watchedLinkedCids.mutate { $0.remove(rejectedEvent.cid) }
+            worker.unlink(channel: rejectedEvent.channel, with: query)
+        } else if let rejectedSignal = event as? E2eeInviteRejectedSignalEvent,
+                  rejectedSignal.targetUserId == client.currentUserId {
+            _watchedLinkedCids.mutate { $0.remove(rejectedSignal.cid) }
         } else if let removedEvent = event as? MemberRemovedEvent,
                   removedEvent.member.userId == client.currentUserId {
             _watchedLinkedCids.mutate { $0.remove(removedEvent.cid) }
@@ -459,6 +467,10 @@ extension ChannelListController: EventsControllerDelegate {
             linkChannelIfNeeded(channel)
         }
             
+    }
+
+    func handleLocalInviteRejected(cid: ChannelId) {
+        _watchedLinkedCids.mutate { $0.remove(cid) }
     }
 
     /// Handles if a channel should be linked to the current query or not.

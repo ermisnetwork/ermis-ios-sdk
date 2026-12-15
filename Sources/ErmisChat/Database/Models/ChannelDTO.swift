@@ -192,7 +192,7 @@ class ChannelDTO: NSManagedObject {
     static func load(cids: [ChannelId], context: NSManagedObjectContext) -> [ChannelDTO] {
         guard !cids.isEmpty else { return [] }
         let request = NSFetchRequest<ChannelDTO>(entityName: ChannelDTO.entityName)
-        request.predicate = NSPredicate(format: "cid IN %@", cids)
+        request.predicate = NSPredicate(format: "cid IN %@", cids.map(\.rawValue))
         return load(by: request, context: context)
     }
 
