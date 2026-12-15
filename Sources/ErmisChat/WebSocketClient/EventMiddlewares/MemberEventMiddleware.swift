@@ -164,11 +164,13 @@ struct MemberEventMiddleware: EventMiddleware {
                     channel?.membership = member
                 }
             case let event as NotificationInviteRejectedEventDTO:
+                let currentUserId = session.currentUser?.user(of: event.cid.projectId)?.userId
                 let channel = try session.channel(cid: event.cid)
                 let member = try session.saveMember(payload: event.member, channelId: event.cid)
                 channel?.members.remove(member)
-                if channel?.membership?.user.userId == event.member.userId {
+                if currentUserId == event.member.userId || channel?.membership?.user.userId == event.member.userId {
                     channel?.membership = nil
+                    channel?.queries.removeAll()
                 }
                 member.queries.removeAll()
             case let event as NotificationInviteMessagingRejectedEventDTO:

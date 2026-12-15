@@ -1618,7 +1618,21 @@ public class ErmisClient {
     }
 
     public func rejectInvite(cid: ChannelId, completion: @escaping ((Error?) -> Void)) {
-        apiClient.request(endpoint: .rejectInvite(cid: cid)) { result in
+        let rejectContext = e2eRepository.beginLocalInviteReject(in: cid)
+        apiClient.request(endpoint: .rejectInvite(cid: cid)) { [weak self] result in
+            guard let self else {
+                completion(result.error)
+                return
+            }
+            if result.error == nil {
+                self.e2eRepository.completeLocalInviteReject(in: cid, context: rejectContext)
+                for controller in self.activeChannelControllers.allObjects where controller.cid == cid {
+                    controller.revokeLocalMembershipAccess()
+                }
+                for listController in self.activeChannelListControllers.allObjects {
+                    listController.handleLocalInviteRejected(cid: cid)
+                }
+            }
             completion(result.error)
         }
     }

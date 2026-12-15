@@ -819,12 +819,38 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         }
         
         updater.rejectInvite(cid: cid) { [weak self] error in
-            self?.callback {
+            guard let self else {
+                completion?(error)
+                return
+            }
+            if error == nil {
+                self.syncQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.pendingReconnectSync = false
+                    self.state = .initialized
+                    for listController in self.client.activeChannelListControllers.allObjects {
+                        listController.handleLocalInviteRejected(cid: cid)
+                    }
+                    self.callback {
+                        completion?(nil)
+                    }
+                }
+                return
+            }
+            self.callback {
                 completion?(error)
             }
         }
     }
     
+    func revokeLocalMembershipAccess() {
+        syncQueue.async { [weak self] in
+            guard let self else { return }
+            self.pendingReconnectSync = false
+            self.state = .initialized
+        }
+    }
+
     /// Accept Request
     /// - Parameters:
     ///   - cid: The channel identifier.
@@ -857,6 +883,7 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         
         guard
             !markingRead,
+            channel.membership?.isJoined == true,
             let currentUserId = client.currentUserId,
             let currentUserRead = channel.reads.first(where: { $0.user.userId == currentUserId }),
             let lastMessageAt = channel.lastMessageAt,
@@ -1769,6 +1796,19 @@ extension ChannelController: EventsControllerDelegate {
     public func eventsController(_ controller: EventsController, didReceiveEvent event: Event) {
         if let connectionEvent = event as? ConnectionStatusUpdated {
             refreshAfterConnectionUpdate(connectionEvent)
+        } else if let rejectedEvent = event as? NotificationInviteRespondBackEvent,
+                  rejectedEvent.respondBackType == .reject,
+                  rejectedEvent.cid == cid,
+                  rejectedEvent.member.userId == client.currentUserId {
+            revokeLocalMembershipAccess()
+        } else if let rejectedSignal = event as? E2eeInviteRejectedSignalEvent,
+                  rejectedSignal.cid == cid,
+                  rejectedSignal.targetUserId == client.currentUserId {
+            revokeLocalMembershipAccess()
+        } else if let removedEvent = event as? MemberRemovedEvent,
+                  removedEvent.cid == cid,
+                  removedEvent.member.userId == client.currentUserId {
+            revokeLocalMembershipAccess()
         }
     }
 }

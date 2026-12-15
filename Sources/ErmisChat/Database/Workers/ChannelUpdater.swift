@@ -630,8 +630,12 @@ class ChannelUpdater: Worker {
         cid: ChannelId,
         completion: ((Error?) -> Void)? = nil
     ) {
-        apiClient.request(endpoint: .rejectInvite(cid: cid)) {
-            completion?($0.error)
+        let rejectContext = e2eRepository.beginLocalInviteReject(in: cid)
+        apiClient.request(endpoint: .rejectInvite(cid: cid)) { [weak self] result in
+            if result.error == nil {
+                self?.e2eRepository.completeLocalInviteReject(in: cid, context: rejectContext)
+            }
+            completion?(result.error)
         }
     }
 
