@@ -55,6 +55,8 @@ open class MessageListViewController: _ViewController,
     private var fileDownloadPresentations: [AttachmentId: FileAttachmentDownloadPresentation] = [:]
     private var exportedFileURLs: [AttachmentId: URL] = [:]
     private lazy var fileAttachmentSaver = client.attachmentSaver(presentingFrom: self)
+    private var expandedMessageStages: [MessageId: MessageExpandStage] = [:]
+    private var stage0VisualOverflowSignatures: [MessageId: Int] = [:]
 
     /// A View used to display the messages.
     open private(set) lazy var listView: MessageListView = components
@@ -828,6 +830,11 @@ open class MessageListViewController: _ViewController,
 
         cell.messageContentView?.delegate = self
         cell.messageContentView?.channel = channel
+        cell.messageContentView?.availableListWidth = listView.bounds.width
+        cell.messageContentView?.expandStage = expandedMessageStages[message.id] ?? .collapsed
+        cell.messageContentView?.hadStage0VisualOverflow = (
+            stage0VisualOverflowSignatures[message.id] == fastTextSignature(for: message.textContent ?? "")
+        )
         cell.messageContentView?.content = message
         applyFileDownloadPresentations(to: cell, message: message)
 
@@ -850,10 +857,33 @@ open class MessageListViewController: _ViewController,
 
     open func tableView(_ tableView: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
         if let message = dataSource?.messageListVC(self, messageAt: indexPath) {
-            return cellHeightsCache[message.id] ?? UITableView.automaticDimension
+            if let cached = cellHeightsCache[message.id] {
+                return cached
+            }
+            let textLen = (message.textContent ?? "").utf16.count
+            if textLen > 240 {
+                let stage = expandedMessageStages[message.id] ?? .collapsed
+                switch stage {
+                case .collapsed:
+                    return 260
+                case .mid:
+                    return 720
+                case .full:
+                    return 1200
+                }
+            }
+            return 72
         }
 
         return UITableView.automaticDimension
+    }
+
+    private func fastTextSignature(for text: String) -> Int {
+        var hasher = Hasher()
+        hasher.combine(text.utf16.count)
+        hasher.combine(text.prefix(16))
+        hasher.combine(text.suffix(16))
+        return hasher.finalize()
     }
 
     open func tableView(_ tableView: UITableView, prefetchRowsAt indexPaths: [IndexPath]) {
@@ -1001,6 +1031,30 @@ open class MessageListViewController: _ViewController,
     /// - Parameter mentionedUser: The mentioned user that was tapped on.
     open func messageContentViewDidTapOnMentionedUser(_ mentionedUser: ChatUser) {
         router.showUser(mentionedUser)
+    }
+
+    open func messageContentViewDidChangeExpandStage(
+        _ indexPath: IndexPath?,
+        messageId: MessageId,
+        stage: MessageExpandStage
+    ) {
+        if stage == .collapsed {
+            expandedMessageStages.removeValue(forKey: messageId)
+        } else {
+            expandedMessageStages[messageId] = stage
+        }
+        cellHeightsCache.removeValue(forKey: messageId)
+        UIView.performWithoutAnimation {
+            listView.beginUpdates()
+            listView.endUpdates()
+        }
+    }
+
+    open func messageContentViewDidDetectStage0VisualOverflow(
+        _ messageId: MessageId,
+        textSignature: Int
+    ) {
+        stage0VisualOverflowSignatures[messageId] = textSignature
     }
 
     /// Gets called when use tapped at show message edit history button.

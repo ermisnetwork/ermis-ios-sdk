@@ -220,6 +220,10 @@ public enum L10n {
     public static var joinButton: String { L10n.tr("Localizable", "composer.join-button") }
     /// Join group to send message.
     public static var joinChannelTitle: String { L10n.tr("Localizable", "composer.join-channel-title") }
+    /// Message cannot exceed %@ characters.
+    public static func maxLengthExceededFormat(_ p1: Any) -> String {
+      return L10n.tr("Localizable", "composer.max-length-exceeded-format", String(describing: p1))
+    }
     public enum Checkmark {
       /// Also send as direct message
       public static var directMessageReply: String { L10n.tr("Localizable", "composer.checkmark.direct-message-reply") }

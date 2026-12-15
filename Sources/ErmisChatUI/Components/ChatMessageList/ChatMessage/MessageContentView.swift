@@ -47,11 +47,33 @@ public protocol MessageContentViewDelegate: AnyObject {
     /// - Parameter indexPath: The index path of the cell displaying the content view. Equals to `nil` when
     /// the content view is displayed outside the collection/table view.
     func messageContentViewDidTapAtShowEditedHistory(_ indexPath: IndexPath?)
+
+    /// Gets called when user taps See more / Show less on a collapsed long message.
+    func messageContentViewDidChangeExpandStage(
+        _ indexPath: IndexPath?,
+        messageId: MessageId,
+        stage: MessageExpandStage
+    )
+
+    /// Gets called when a message overflows Stage 0 visually due to narrow-screen line wrapping.
+    func messageContentViewDidDetectStage0VisualOverflow(
+        _ messageId: MessageId,
+        textSignature: Int
+    )
 }
 
 public extension MessageContentViewDelegate {
     func messageContentViewDidTapOnDeliveryStatusIndicator(_ indexPath: IndexPath?) {}
     func messageContentViewDidTapOnMentionedUser(_ mentionedUser: ChatUser) {}
+    func messageContentViewDidChangeExpandStage(
+        _ indexPath: IndexPath?,
+        messageId: MessageId,
+        stage: MessageExpandStage
+    ) {}
+    func messageContentViewDidDetectStage0VisualOverflow(
+        _ messageId: MessageId,
+        textSignature: Int
+    ) {}
 }
 
 /// A view that displays the message content.
@@ -89,6 +111,24 @@ open class MessageContentView: _View, UIProvider, UITextViewDelegate {
 
     /// The delegate responsible for action handling.
     public weak var delegate: MessageContentViewDelegate?
+
+    /// Progressive expand stage for long text messages (0 = 12 lines/600 chars, 1 = 48 lines/2500 chars, 2 = full).
+    public var expandStage: MessageExpandStage = .collapsed
+
+    /// Whether Stage 0 previously detected visual line-wrap overflow for the current message text.
+    public var hadStage0VisualOverflow: Bool = false
+
+    /// When true (e.g. long-press actions popup preview), always renders Stage 0 collapsed with toggle buttons hidden.
+    public var isCollapsePreviewMode: Bool = false
+
+    /// Available width of the hosting `UITableView` passed from `cellForRowAt` so progressive collapse
+    /// computes exact visual line cuts synchronously before `UITableView` measures cell height.
+    public var availableListWidth: CGFloat = 0
+
+    private var rawUncollapsedText: String = ""
+
+    private static let collapseSeeMoreURL = URL(string: "ermis-collapse://see-more")!
+    private static let collapseShowLessURL = URL(string: "ermis-collapse://show-less")!
 
     // TODO: Aggregate message and channel under one `struct Content` roof in v5
     /// The message this view displays.
@@ -770,52 +810,27 @@ open class MessageContentView: _View, UIProvider, UITextViewDelegate {
                     uuid: message.id, ciphertext: bytes)
             }
         }
-        if textView?.text != text {
-            let attributedText = NSAttributedString(
-                string: text,
-                attributes: [
-                    .foregroundColor: messageTextColor,
-                    .font: messageTextFont
-                ]
+        // Format and progressively collapse text in a single pass so long messages (e.g. 10,000 emojis)
+        // never push full uncollapsed text into UITextView or NSDataDetector during scrolling.
+        let showsPollNow = content?.poll != nil && content?.deletedAt == nil
+        let canCollapseText = !showsPollNow &&
+            content?.deletedAt == nil &&
+            content?.type != .system &&
+            textView?.isHidden == false &&
+            !text.isEmpty
+        rawUncollapsedText = text
+        if canCollapseText {
+            let stage0Plan = MessageCollapseHelper.computeTruncationPlan(for: text, stage: .collapsed)
+            if !isCollapsePreviewMode && expandStage != .collapsed && !stage0Plan.truncatedByText && !hadStage0VisualOverflow {
+                expandStage = .collapsed
+            }
+            applyFormattedAndCollapsedText(
+                rawText: text,
+                stage: isCollapsePreviewMode ? .collapsed : expandStage
             )
-            textView?.attributedText = attributedText
-        }
-
-        // Markdown
-        if isMarkdownEnabled, markdownFormatter.containsMarkdown(text) {
-            let markdownText = markdownFormatter.format(text)
-            textView?.attributedText = markdownText
-        }
-
-        // Link Detection (Must be after Markdown)
-        if let attributedText = textView?.attributedText {
-            let mutableAttributedText = NSMutableAttributedString(attributedString: attributedText)
-            linkDetector.links(in: mutableAttributedText.string).forEach { textLink in
-                mutableAttributedText.addAttribute(.link, value: textLink.url, range: textLink.range)
-                mutableAttributedText.addAttributes(
-                    [
-                        .foregroundColor: messageTextColor,
-                        .underlineStyle: NSUnderlineStyle.single.rawValue,
-                        .underlineColor: messageTextColor
-                    ],
-                    range: textLink.range
-                )
-            }
-            textView?.linkTextAttributes = [:]
-            textView?.attributedText = mutableAttributedText
-        }
-
-        // Mentions
-        if let mentionedUsers = content?.mentionedUsers, !mentionedUsers.isEmpty {
-            mentionedUsers.forEach {
-                textView?.highlightMentions($0,
-                                            isCurrentUser: $0.userId == channel?.membership?.userId,
-                                            isSendByCurrentUser: content?.isSentByCurrentUser ?? false)
-            }
-        }
-
-        if content?.mentionedAll == true {
-            textView?.highlightMentionAllUsers(isSendByCurrentUser: content?.isSentByCurrentUser ?? false)
+        } else {
+            resetProgressiveCollapseUI()
+            applyFormattedTextWithoutCollapse(text)
         }
 
         // Avatar
@@ -945,9 +960,323 @@ open class MessageContentView: _View, UIProvider, UITextViewDelegate {
     func prepareForReuse() {
         content = nil
         defer { customCellViewInjector?.contentViewDidPrepareForReuse() }
-        
+
+        expandStage = .collapsed
+        hadStage0VisualOverflow = false
+        resetProgressiveCollapseUI()
         delegate = nil
         indexPath = nil
+    }
+
+    private func resetProgressiveCollapseUI() {
+        rawUncollapsedText = ""
+        textView?.textContainer.maximumNumberOfLines = 0
+        textView?.textContainer.lineBreakMode = .byWordWrapping
+    }
+
+    private func buildFormattedAttributedText(for workingText: String) -> NSAttributedString {
+        var base: NSAttributedString
+        if isMarkdownEnabled, markdownFormatter.containsMarkdown(workingText) {
+            base = markdownFormatter.format(workingText)
+        } else {
+            base = NSAttributedString(
+                string: workingText,
+                attributes: [
+                    .foregroundColor: messageTextColor,
+                    .font: messageTextFont
+                ]
+            )
+        }
+
+        // Fast-path guard: skip expensive NSDataDetector when text contains no '.' or ':' (cannot contain URLs)
+        let mutable = NSMutableAttributedString(attributedString: base)
+        if workingText.contains(".") || workingText.contains(":") {
+            linkDetector.links(in: mutable.string).forEach { textLink in
+                mutable.addAttribute(.link, value: textLink.url, range: textLink.range)
+                mutable.addAttributes(
+                    [
+                        .foregroundColor: messageTextColor,
+                        .underlineStyle: NSUnderlineStyle.single.rawValue,
+                        .underlineColor: messageTextColor
+                    ],
+                    range: textLink.range
+                )
+            }
+        }
+
+        let hasMentions = (content?.mentionedUsers.isEmpty == false) || (content?.mentionedAll == true)
+        if hasMentions, let textView {
+            textView.linkTextAttributes = [:]
+            textView.attributedText = mutable
+            if let mentionedUsers = content?.mentionedUsers, !mentionedUsers.isEmpty {
+                mentionedUsers.forEach {
+                    textView.highlightMentions(
+                        $0,
+                        isCurrentUser: $0.userId == channel?.membership?.userId,
+                        isSendByCurrentUser: content?.isSentByCurrentUser ?? false
+                    )
+                }
+            }
+            if content?.mentionedAll == true {
+                textView.highlightMentionAllUsers(isSendByCurrentUser: content?.isSentByCurrentUser ?? false)
+            }
+            return textView.attributedText ?? mutable
+        }
+
+        return mutable
+    }
+
+    private func applyFormattedTextWithoutCollapse(_ text: String) {
+        guard let textView else { return }
+        textView.linkTextAttributes = [:]
+        textView.attributedText = buildFormattedAttributedText(for: text)
+    }
+
+    private func fastTextSignature(for text: String) -> Int {
+        var hasher = Hasher()
+        hasher.combine(text.utf16.count)
+        hasher.combine(text.prefix(16))
+        hasher.combine(text.suffix(16))
+        return hasher.finalize()
+    }
+
+    private func estimatedMaxTextWidth() -> CGFloat {
+        let containerWidth: CGFloat
+        if availableListWidth > 1 {
+            containerWidth = availableListWidth
+        } else if bounds.width > 1 {
+            containerWidth = bounds.width
+        } else {
+            containerWidth = UIScreen.main.bounds.width
+        }
+
+        var available = containerWidth * maxContentWidthMultiplier
+        available -= (mainContainer.layoutMargins.left + mainContainer.layoutMargins.right)
+
+        if let options = layoutOptions,
+           options.contains(.avatar) || options.contains(.avatarSizePadding) {
+            // ContainerStackView.Spacing.auto has rawValue == .infinity; guard with finite fallback (8pt)
+            let stackSpacing: CGFloat = mainContainer.spacing.rawValue.isFinite ? mainContainer.spacing.rawValue : 8
+            available -= (messageAuthorAvatarSize.width + stackSpacing)
+        }
+
+        let bubbleMargins = bubbleContentContainer.layoutMargins
+        let horizontalBubbleMargins = (bubbleMargins.left + bubbleMargins.right) > 0
+            ? (bubbleMargins.left + bubbleMargins.right)
+            : 32
+        available -= horizontalBubbleMargins
+
+        if let textView {
+            available -= (textView.textContainerInset.left + textView.textContainerInset.right)
+        }
+        return max(80, floor(available) - 2)
+    }
+
+    private func applyFormattedAndCollapsedText(
+        rawText: String,
+        stage: MessageExpandStage
+    ) {
+        guard let textView else { return }
+        textView.linkTextAttributes = [:]
+
+        let plan = MessageCollapseHelper.computeTruncationPlan(for: rawText, stage: stage)
+        // Pre-slice rawText BEFORE formatting so collapsed bubbles never format 10,000 chars on main thread
+        let workingText: String = plan.truncatedByText
+            ? (rawText as NSString).substring(to: plan.cutUtf16Length)
+            : rawText
+        let formattedSlice = buildFormattedAttributedText(for: workingText)
+
+        if isCollapsePreviewMode {
+            let previewAttr: NSAttributedString
+            if plan.truncatedByText {
+                let mutable = NSMutableAttributedString(attributedString: formattedSlice)
+                mutable.append(NSAttributedString(string: "…", attributes: [
+                    .foregroundColor: messageTextColor,
+                    .font: messageTextFont
+                ]))
+                previewAttr = mutable
+            } else {
+                previewAttr = formattedSlice
+            }
+            textView.textContainer.maximumNumberOfLines = MessageCollapseHelper.stage0MaxLines
+            textView.textContainer.lineBreakMode = .byTruncatingTail
+            textView.attributedText = previewAttr
+            textView.invalidateIntrinsicContentSize()
+            return
+        }
+
+        let sliceLen = formattedSlice.length
+
+        // Compute visual line-wrap fit synchronously BEFORE UITableView measures cell height
+        if stage != .full,
+           let limits = MessageCollapseHelper.limits(for: stage),
+           plan.truncatedByText || sliceLen > 60 {
+            let maxWidth = estimatedMaxTextWidth()
+            let overflowControls = MessageCollapseHelper.resolveCollapseControls(
+                stage: stage,
+                isOverflowingCurrentStage: true
+            )
+            let overflowSuffix = makeInlineCollapseSuffix(controls: overflowControls)
+            let isOwn = content?.isSentByCurrentUser == true
+            let textSig = fastTextSignature(for: rawText)
+            let cacheKey: String? = content.map {
+                "\($0.id)|\(stage.rawValue)|\(textSig)|\(Int(maxWidth))|\(isOwn ? 1 : 0)|\(Int(messageTextFont.pointSize * 10))"
+            }
+
+            let fit = MessageCollapseHelper.resolveVisualFit(
+                cacheKey: cacheKey,
+                attributedText: formattedSlice,
+                maxCutUtf16: sliceLen,
+                inlineSuffix: plan.truncatedByText ? overflowSuffix : NSAttributedString(),
+                maxLines: limits.maxLines,
+                width: maxWidth,
+                lineFragmentPadding: textView.textContainer.lineFragmentPadding
+            )
+
+            if fit.visuallyOverflowing {
+                if stage == .collapsed {
+                    hadStage0VisualOverflow = true
+                    if let messageId = content?.id {
+                        delegate?.messageContentViewDidDetectStage0VisualOverflow(
+                            messageId,
+                            textSignature: textSig
+                        )
+                    }
+                }
+                let finalCut: Int
+                if plan.truncatedByText {
+                    finalCut = fit.cutUtf16
+                } else {
+                    let wrappedCacheKey = cacheKey.map { "\($0)|wrap" }
+                    finalCut = MessageCollapseHelper.resolveVisualFit(
+                        cacheKey: wrappedCacheKey,
+                        attributedText: formattedSlice,
+                        maxCutUtf16: sliceLen,
+                        inlineSuffix: overflowSuffix,
+                        maxLines: limits.maxLines,
+                        width: maxWidth,
+                        lineFragmentPadding: textView.textContainer.lineFragmentPadding
+                    ).cutUtf16
+                }
+                renderInlineCollapsedText(
+                    formattedSlice: formattedSlice,
+                    cutUtf16Length: finalCut,
+                    controls: overflowControls
+                )
+                return
+            }
+        }
+
+        let controls = MessageCollapseHelper.resolveCollapseControls(
+            stage: stage,
+            isOverflowingCurrentStage: plan.truncatedByText
+        )
+        renderInlineCollapsedText(
+            formattedSlice: formattedSlice,
+            cutUtf16Length: sliceLen,
+            controls: controls
+        )
+    }
+
+    private func renderInlineCollapsedText(
+        formattedSlice: NSAttributedString,
+        cutUtf16Length: Int,
+        controls: MessageCollapseHelper.CollapseControls
+    ) {
+        guard let textView else { return }
+        textView.textContainer.maximumNumberOfLines = 0
+        textView.textContainer.lineBreakMode = .byWordWrapping
+
+        guard controls.showSeeMore || controls.showShowLess else {
+            textView.attributedText = formattedSlice
+            textView.invalidateIntrinsicContentSize()
+            return
+        }
+
+        let safeLen = min(max(0, cutUtf16Length), formattedSlice.length)
+        var trimmedLen = safeLen
+        if controls.showSeeMore {
+            let nsText = formattedSlice.string as NSString
+            while trimmedLen > 0 {
+                let ch = nsText.character(at: trimmedLen - 1)
+                if ch == 32 || ch == 9 || ch == 10 {
+                    trimmedLen -= 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        let mutable = NSMutableAttributedString(
+            attributedString: formattedSlice.attributedSubstring(
+                from: NSRange(location: 0, length: trimmedLen)
+            )
+        )
+        mutable.append(makeInlineCollapseSuffix(controls: controls))
+        textView.attributedText = mutable
+        textView.invalidateIntrinsicContentSize()
+    }
+
+    private func makeInlineCollapseSuffix(
+        controls: MessageCollapseHelper.CollapseControls
+    ) -> NSAttributedString {
+        let isOwn = content?.isSentByCurrentUser == true
+        let buttonColor: UIColor = isOwn ? messageTextColor : theme.colors.primary
+        let boldFont = UIFont.systemFont(ofSize: messageTextFont.pointSize, weight: .semibold)
+        let plainAttrs: [NSAttributedString.Key: Any] = [
+            .foregroundColor: messageTextColor,
+            .font: messageTextFont
+        ]
+
+        var seeMoreAttrs: [NSAttributedString.Key: Any] = [
+            .foregroundColor: buttonColor,
+            .font: boldFont,
+            .link: Self.collapseSeeMoreURL
+        ]
+        var showLessAttrs: [NSAttributedString.Key: Any] = [
+            .foregroundColor: buttonColor,
+            .font: boldFont,
+            .link: Self.collapseShowLessURL
+        ]
+        if isOwn {
+            seeMoreAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            showLessAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        }
+
+        let result = NSMutableAttributedString()
+        if controls.showSeeMore {
+            result.append(NSAttributedString(string: "...\u{00A0}", attributes: plainAttrs))
+            let seeMoreTitle = L10n.ui("message.see-more").replacingOccurrences(of: " ", with: "\u{00A0}")
+            result.append(NSAttributedString(string: seeMoreTitle, attributes: seeMoreAttrs))
+        }
+        if controls.showShowLess {
+            let sep = controls.showSeeMore ? "\u{00A0}·\u{00A0}" : "\u{00A0}\u{00A0}"
+            result.append(NSAttributedString(string: sep, attributes: plainAttrs))
+            let showLessTitle = L10n.ui("message.show-less").replacingOccurrences(of: " ", with: "\u{00A0}")
+            result.append(NSAttributedString(string: showLessTitle, attributes: showLessAttrs))
+        }
+        return result
+    }
+
+    @objc private func handleTapOnSeeMore() {
+        let nextStage: MessageExpandStage = (expandStage == .collapsed) ? .mid : .full
+        expandStage = nextStage
+        if !rawUncollapsedText.isEmpty {
+            applyFormattedAndCollapsedText(rawText: rawUncollapsedText, stage: nextStage)
+        }
+        if let messageId = content?.id {
+            delegate?.messageContentViewDidChangeExpandStage(indexPath?(), messageId: messageId, stage: nextStage)
+        }
+    }
+
+    @objc private func handleTapOnShowLess() {
+        expandStage = .collapsed
+        if !rawUncollapsedText.isEmpty {
+            applyFormattedAndCollapsedText(rawText: rawUncollapsedText, stage: .collapsed)
+        }
+        if let messageId = content?.id {
+            delegate?.messageContentViewDidChangeExpandStage(indexPath?(), messageId: messageId, stage: .collapsed)
+        }
     }
 
     // MARK: - Actions
@@ -985,6 +1314,14 @@ open class MessageContentView: _View, UIProvider, UITextViewDelegate {
     // MARK: - UITextViewDelegate
 
     open func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
+        if URL.scheme == "ermis-collapse" {
+            if URL.host == "see-more" {
+                handleTapOnSeeMore()
+            } else if URL.host == "show-less" {
+                handleTapOnShowLess()
+            }
+            return false
+        }
         if textView == timestampTextView {
             // Don't show edit history when encryption is enable.
             guard channel?.isE2eeEnabled != true else {

@@ -256,6 +256,7 @@ open class MessageActionsTransitionController: NSObject, UIViewControllerTransit
         let message = originalView.content
 
         let messageView = messageViewType.init()
+        messageView.isCollapsePreviewMode = true
         messageView.setUpUIIfNeeded(options: messageLayoutOptions, customCellViewInjectorType: messageAttachmentInjectorType)
         messageView.channel = originalView.channel
         messageView.content = message

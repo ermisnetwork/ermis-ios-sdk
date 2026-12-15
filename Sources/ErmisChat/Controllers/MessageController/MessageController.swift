@@ -258,6 +258,17 @@ public class MessageController: DataController, DelegateCallable, DataStoreProvi
         mentionedAll: Bool = false,
         completion: ((Error?) -> Void)? = nil
     ) {
+        let maxLength = ErmisClientConfig.resolveMaxMessageLength(
+            channelLimit: nil,
+            clientLimit: client.config.maxMessageLength
+        )
+        guard ErmisClientConfig.messageCharacterCount(text) <= maxLength else {
+            callback {
+                completion?(ClientError("Maximum \(maxLength) characters allowed per message."))
+            }
+            return
+        }
+
         messageUpdater.editMessage(
             messageId: messageId,
             text: text,
@@ -321,6 +332,17 @@ public class MessageController: DataController, DelegateCallable, DataStoreProvi
         guard userAttachmentCount <= maxAttachments else {
             callback {
                 completion?(.failure(ClientError("Maximum \(maxAttachments) attachments allowed per message.")))
+            }
+            return
+        }
+
+        let maxLength = ErmisClientConfig.resolveMaxMessageLength(
+            channelLimit: nil,
+            clientLimit: client.config.maxMessageLength
+        )
+        guard ErmisClientConfig.messageCharacterCount(text) <= maxLength else {
+            callback {
+                completion?(.failure(ClientError("Maximum \(maxLength) characters allowed per message.")))
             }
             return
         }

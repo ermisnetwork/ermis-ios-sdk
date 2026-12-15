@@ -296,6 +296,30 @@ public struct ErmisClientConfig {
     /// across both Standard and E2EE channels.
     public var maxAttachmentsPerMessage: Int = 50
 
+    /// Default maximum number of Unicode scalar characters permitted in a single message.
+    public static let defaultMaxMessageLength: Int = 10_000
+
+    /// Maximum number of Unicode scalar characters permitted in a single message
+    /// across both Standard and E2EE channels (aligned with Bellboy `chars().count()`).
+    public var maxMessageLength: Int = ErmisClientConfig.defaultMaxMessageLength
+
+    /// Resolves the effective max message length for a channel, honoring a positive channel config
+    /// override when provided and falling back to the client config limit (default 10,000).
+    public static func resolveMaxMessageLength(channelLimit: Int?, clientLimit: Int?) -> Int {
+        if let channelLimit, channelLimit > 0 {
+            return channelLimit
+        }
+        if let clientLimit, clientLimit > 0 {
+            return clientLimit
+        }
+        return defaultMaxMessageLength
+    }
+
+    /// Counts characters using Unicode scalar values to match Bellboy's Rust `text.chars().count()`.
+    public static func messageCharacterCount(_ text: String) -> Int {
+        text.unicodeScalars.count
+    }
+
     /// Allows to inject a custom API client for downloading attachments, if not specified, `ErmisDownloadClient` is used.
     /// If a custom `Downloader` is provided, the custom `DownloadClient` won't be used. You should use 1 of them only.
     public var customDownloadClient: DownloadClient?

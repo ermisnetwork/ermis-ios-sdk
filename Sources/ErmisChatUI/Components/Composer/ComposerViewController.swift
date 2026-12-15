@@ -693,6 +693,14 @@ open class ComposerViewController: _ViewController,
         )
     }
 
+    /// Maximum number of Unicode scalar characters permitted in a single message.
+    open var maxMessageLength: Int {
+        ErmisClientConfig.resolveMaxMessageLength(
+            channelLimit: channelController?.channel?.config?.maxMessageLength,
+            clientLimit: channelController?.client.config.maxMessageLength
+        )
+    }
+
     /// Number of user-selected attachments (excluding link previews) currently staged in the draft.
     open var userAttachmentCount: Int {
         ComposerAttachmentCountPolicy.userAttachmentCount(in: content.attachments)
@@ -1242,6 +1250,11 @@ open class ComposerViewController: _ViewController,
             }
             text = getMentionContent(from: content.text,
                                      tokens: mentionTokens)
+        }
+
+        if ErmisClientConfig.messageCharacterCount(text) > maxMessageLength {
+            showMessageExceedsMaxLengthAlert(limit: maxMessageLength)
+            return
         }
 
         if let editingMessage = content.editingMessage {
@@ -2448,6 +2461,12 @@ open class ComposerViewController: _ViewController,
     open func showAttachmentExceedsMaxCountAlert(limit: Int? = nil) {
         let effectiveLimit = max(1, limit ?? maxAttachmentsPerMessage)
         presentAlert(message: L10n.Attachment.maxCountExceededFormat(effectiveLimit))
+    }
+
+    /// Shows an alert saying that the message text exceeds the maximum character limit.
+    open func showMessageExceedsMaxLengthAlert(limit: Int? = nil) {
+        let effectiveLimit = max(1, limit ?? maxMessageLength)
+        presentAlert(message: L10n.Composer.maxLengthExceededFormat(effectiveLimit))
     }
 
     // MARK: - InputTextViewClipboardAttachmentDelegate

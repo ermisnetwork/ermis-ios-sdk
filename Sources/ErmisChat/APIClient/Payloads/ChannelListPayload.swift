@@ -294,7 +294,7 @@ public class ChannelConfig: Codable {
     public let pinEnabled: Bool
     /// A number of days or infinite. Infinite by default.
     public let messageRetention: String
-    /// The max message length. 5000 by default.
+    /// The max message length. 10000 by default.
     public let maxMessageLength: Int
     /// An array of commands
     public let commands: [Command]
@@ -341,7 +341,7 @@ public class ChannelConfig: Codable {
         urlEnrichmentEnabled: Bool = true,
         pinEnabled: Bool = true,
         messageRetention: String = "",
-        maxMessageLength: Int = 5000,
+        maxMessageLength: Int = ErmisClientConfig.defaultMaxMessageLength,
         commands: [Command] = [],
         createdAt: Date = .init(),
         updatedAt: Date = .init()
