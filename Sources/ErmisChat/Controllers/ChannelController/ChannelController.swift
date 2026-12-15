@@ -683,6 +683,17 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
             }
             return
         }
+
+        let maxLength = ErmisClientConfig.resolveMaxMessageLength(
+            channelLimit: channel?.config?.maxMessageLength,
+            clientLimit: client.config.maxMessageLength
+        )
+        guard ErmisClientConfig.messageCharacterCount(text) <= maxLength else {
+            callback {
+                completion?(.failure(ClientError("Maximum \(maxLength) characters allowed per message.")))
+            }
+            return
+        }
         
         /// Send stop typing event.
         eventSender.stopTyping(in: cid, parentMessageId: nil)

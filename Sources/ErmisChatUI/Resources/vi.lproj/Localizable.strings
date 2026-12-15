@@ -411,6 +411,8 @@
 "composer.links-disabled.subtitle" = "Thành viên trong nhóm không được gửi link.";
 /// Show as message in the popup shown when content contains blocked keywords.
 "composer.filterwords.content-contain-blocked-keywords" = "Nội dung bạn nhập có chứa từ khóa bị chặn";
+/// Shown when message text exceeds the configured character limit.
+"composer.max-length-exceeded-format" = "Tin nhắn không được vượt quá %@ ký tự.";
 /// Shown while quoting a message that contains a photo attachment.
 "composer.quoted-message.photo" = "Ảnh";
 /// Shown as a title in the commands suggestions header.
@@ -583,5 +585,7 @@
 "channel-attachments.download.decrypting" = "Đang giải mã tệp";
 "channel-attachments.download.progress-with-percentage" = "Đã tải %@ / %@ · %d%%";
 "message.edit-history" = "Lịch sử chỉnh sửa";
+"message.see-more" = "Xem thêm";
+"message.show-less" = "Thu gọn";
 
 "ui.unsupported-message-type" = "Loại tin nhắn chưa được hỗ trợ";
