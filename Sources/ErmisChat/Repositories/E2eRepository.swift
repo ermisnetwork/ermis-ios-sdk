@@ -1329,6 +1329,8 @@ class E2eRepository: EventsControllerDelegate {
             handleGroupInfoUploaded(event)
         } else if let event = event as? MemberRemovedEvent {
             handleNotificationMemberRemoveEvent(event)
+        } else if let event = event as? ChannelUpdatedEvent {
+            handleChannelUpdatedEvent(event)
         } else if let event = event as? ChannelDeletedEvent {
             retireInventoryChannel(event.cid, topics: event.topicCids)
         } else if let event = event as? NotificationInviteRespondBackEvent {
@@ -1347,6 +1349,33 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
     
+    static func shouldSyncOnLiveE2eeUpgrade(
+        mlsEnabled: Bool,
+        deletedAt: Date?,
+        channelType: ChannelType,
+        isJoinedMember: Bool
+    ) -> Bool {
+        mlsEnabled && deletedAt == nil && channelType != .topic && isJoinedMember
+    }
+
+    private func handleChannelUpdatedEvent(_ event: ChannelUpdatedEvent) {
+        let isJoinedMember = event.channel.membership.map {
+            $0.isJoined && !$0.isBannedFromChannel && !$0.isBlockedFromChannel
+        } ?? false
+        guard Self.shouldSyncOnLiveE2eeUpgrade(
+            mlsEnabled: event.channel.mlsEnabled,
+            deletedAt: event.channel.deletedAt,
+            channelType: event.cid.type,
+            isJoinedMember: isJoinedMember
+        ) else { return }
+        let scope = mlsGroupCid(for: event.cid)
+        if isRealtimeAwaitingPostConnectSync(scope.rawValue) || !mlsClient.isGroupLoaded(cid: scope.rawValue) {
+            if shouldTriggerPostConnectScopedSync(scopeCid: scope.rawValue) {
+                performE2eChannelSync(cid: scope)
+            }
+        }
+    }
+
     private func handleNotificationInviteAcceptedEvent(_ event: NotificationInviteRespondBackEvent) {
         guard event.mlsEnabled else { return }
         let trace = E2eeJoinTrace.Context(cid: event.cid.rawValue)
@@ -8955,15 +8984,34 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
     
-    func consumeKeyPackages(in cid: ChannelId, targetUserIds: [String], completion: @escaping (Result<[KeyPackage], Error>) -> Void) {
+    func consumeKeyPackages(
+        in cid: ChannelId,
+        targetUserIds: [String],
+        requiredRecipientIds: [String]? = nil,
+        completion: @escaping (Result<[KeyPackage], Error>) -> Void
+    ) {
+        let currentUserId = mlsClient.userId
+        let selfSet = Set([currentUserId].compactMap { $0 })
+        let explicitRequiredRecipients = Set(requiredRecipientIds ?? targetUserIds).subtracting(selfSet)
         apiClient.request(endpoint: .consumeKeyPackages(cid: cid, targetUserIds: targetUserIds), completion: { result in
             switch result {
             case .success(let payload):
+                let coveredRecipients = Set(payload.members.filter { !$0.keyPackages.isEmpty }.map(\.userId))
+                let outcomeRequiredRecipients = Set((payload.outcomes ?? []).map(\.userId)).subtracting(selfSet)
+                let requiredRecipients = explicitRequiredRecipients.union(outcomeRequiredRecipients)
+                guard requiredRecipients.isSubset(of: coveredRecipients) else {
+                    completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
+                    return
+                }
                 let memberKeyPackages = payload.members.reduce(into: [[UInt8]]()) { result, memberPackage in
                     let keyPackages = memberPackage.keyPackages.map({ $0.keyPackage})
                     result.append(contentsOf: keyPackages)
                 }
-                
+                guard !memberKeyPackages.isEmpty || requiredRecipients.isEmpty else {
+                    completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
+                    return
+                }
+
                 do {
                     let keyPackages = try memberKeyPackages.map { bytes in
                         try KeyPackage.fromBytes(data: Data(bytes))

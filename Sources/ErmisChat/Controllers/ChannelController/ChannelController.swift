@@ -730,7 +730,7 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         updater.addMembers(
             currentUserId: client.currentUserId,
             cid: cid,
-            isMlsEnabled: channel?.mlsEnabled ?? false,
+            isMlsEnabled: isE2eeEnabled,
             userIds: userIds
         ) { [weak self] error in
             self?.callback {
@@ -760,7 +760,7 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         updater.removeMembers(
             currentUserId: client.currentUserId,
             cid: cid,
-            isMlsEnabled: channel?.mlsEnabled ?? false,
+            isMlsEnabled: isE2eeEnabled,
             userIds: userIds,
             isSelfLeave: isSelfLeave
         ) { [weak self] error in
@@ -1265,7 +1265,7 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
                                                                searchTerm: term,
                                                                limit: limit,
                                                                offset: offset)
-        if channel?.mlsEnabled == true {
+        if isE2eeEnabled {
             updater.searchLocal(payload: searchRequestPayload, completion: completion)
         } else {
             updater.search(payload: searchRequestPayload, completion: completion)

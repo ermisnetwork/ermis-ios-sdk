@@ -980,7 +980,7 @@ extension NSManagedObjectContext: MessageDatabaseSession {
                     || existingDecrypt.ciphertextHash == Data(SHA256.hash(data: encryptedData)) {
                     dto.decryptedMessage = existingDecrypt
                 }
-            } else if channelDTO.mlsEnabled, dto.type == MessageType.regular.rawValue {
+            } else if channelDTO.isE2eeEnabled, dto.type == MessageType.regular.rawValue {
                 dto.decryptedMessage = existingDecrypt
             }
         }

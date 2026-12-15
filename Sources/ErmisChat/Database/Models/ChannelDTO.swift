@@ -288,6 +288,29 @@ extension ChannelDTO {
         }
         return ChannelDTO.load(cid: parentCid, context: context)?.mlsEnabled ?? false
     }
+
+    /// Touches non-gated child topics when their parent transitions `mlsEnabled: false -> true`
+    /// so any open `ChannelController` observing a child topic refreshes its `isE2eeEnabled`
+    /// snapshot live without mutating the topic's own `mlsEnabled` flag.
+    func notifyInheritedTopicsOfParentMlsEnabled(enabledAt: DBDate?) {
+        guard mlsEnabled, let context = managedObjectContext else { return }
+        var candidates = topics ?? []
+        let request = NSFetchRequest<ChannelDTO>(entityName: ChannelDTO.entityName)
+        request.predicate = NSPredicate(format: "parentcid == %@", cid)
+        if let fetched = try? context.fetch(request) {
+            candidates.formUnion(fetched)
+        }
+        let touchDate = enabledAt ?? updatedAt
+        for topic in candidates where topic.mlsGroupCid == cid {
+            if topic.parent == nil {
+                topic.parent = self
+            }
+            if let enabledAt, topic.mlsEnabledAt == nil {
+                topic.mlsEnabledAt = enabledAt
+            }
+            topic.updatedAt = touchDate
+        }
+    }
 }
 
 // MARK: Saving and loading the data
@@ -432,6 +455,7 @@ extension NSManagedObjectContext {
             queryDTO.channels.insert(dto)
         }
 
+        let didEnableMls = !dto.mlsEnabled && payload.mlsEnabled
         dto.mlsEnabled = payload.mlsEnabled
         if let mlsEnabledAt = payload.mlsEnabledAt {
             dto.mlsEnabledAt = mlsEnabledAt.bridgeDate
@@ -439,6 +463,10 @@ extension NSManagedObjectContext {
 
         if let mlsEpoch = payload.mlsEpoch {
             dto.mlsEpoch = mlsEpoch
+        }
+
+        if didEnableMls {
+            dto.notifyInheritedTopicsOfParentMlsEnabled(enabledAt: dto.mlsEnabledAt)
         }
 
         return dto

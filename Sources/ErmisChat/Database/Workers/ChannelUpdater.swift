@@ -218,9 +218,13 @@ class ChannelUpdater: Worker {
                                 return
                             }
                             switch result {
-                            case .success:
+                            case .success(let payload):
                                 do {
-                                    try e2eRepository.mergePendingCommit(in: cid)
+                                    if payload.channel.mlsEnabled {
+                                        try e2eRepository.mergePendingCommit(in: cid)
+                                    } else {
+                                        try? e2eRepository.clearPendingCommit(in: cid)
+                                    }
                                     completion(result)
                                 } catch {
                                     completion(.failure(error))
@@ -965,59 +969,104 @@ class ChannelUpdater: Worker {
     }
 
     func enableEncryption(in cid: ChannelId, completion: ((Error?) -> Void)? = nil) {
-        e2eRepository.consumeKeyPackages(in: cid, targetUserIds: [], completion: { [weak self] result in
-            guard let self else {
+        var precheckError: Error?
+        var requiredRecipientIds: [String] = []
+        database.viewContext.performAndWait {
+            guard let dto = ChannelDTO.load(cid: cid, context: self.database.viewContext) else {
                 return
             }
-            switch result {
-            case .success(let keyPackages):
-                do {
-                    let (commitBundle, ratchetTree, groupInfo, epoch) = try e2eRepository.addMember(to: cid, memberKeypackages: keyPackages)
-                    // Enable e2e
-                    let body = EnableEncryptionRequestBody(commit: commitBundle.commit,
-                                                           welcome: commitBundle.welcome ?? Data(),
-                                                           ratchetTree: ratchetTree.toBytes(),
-                                                           epoch: 0,
-                                                           groupInfo: groupInfo)
-                    channelRepository.enableEncryption(cid: cid, body: body) { [weak self] result in
-                        guard let self else {
-                            return
-                        }
-                        switch result {
-                        case .success:
-                            do {
-                                try e2eRepository.mergePendingCommit(in: cid)
-                                self.database.write { (session) in
-                                    if let channel = session.channel(cid: cid) {
-                                        channel.mlsEnabled = true
-                                        channel.mlsEnabledAt = Date().bridgeDate
-                                        channel.mlsEpoch = 1
+            if dto.mlsEnabled {
+                precheckError = ClientError.Unexpected("E2EE is already enabled on this channel.")
+                return
+            }
+            if dto.membership?.isBlocked == true {
+                precheckError = ClientError.Unexpected("Unblock this conversation before enabling E2EE.")
+                return
+            }
+            if let roleRaw = dto.membership?.channelRoleRaw,
+               roleRaw != MemberRole.owner.rawValue && roleRaw != MemberRole.admin.rawValue {
+                precheckError = ClientError.Unexpected("Only channel owners can enable E2EE.")
+                return
+            }
+            if dto.members.contains(where: { !$0.isJoined }) {
+                precheckError = ClientError.Unexpected("All members must accept their invites before enabling E2EE.")
+                return
+            }
+            requiredRecipientIds = dto.members.map(\.user.userId)
+        }
+        if let precheckError {
+            completion?(precheckError)
+            return
+        }
+
+        e2eRepository.consumeKeyPackages(
+            in: cid,
+            targetUserIds: [],
+            requiredRecipientIds: requiredRecipientIds.isEmpty ? nil : requiredRecipientIds,
+            completion: { [weak self] result in
+                guard let self else {
+                    return
+                }
+                switch result {
+                case .success(let keyPackages):
+                    do {
+                        let (commitBundle, ratchetTree, groupInfo, epoch) = try e2eRepository.addMember(to: cid, memberKeypackages: keyPackages)
+                        // Enable e2e
+                        let body = EnableEncryptionRequestBody(commit: commitBundle.commit,
+                                                               welcome: commitBundle.welcome ?? Data(),
+                                                               ratchetTree: ratchetTree.toBytes(),
+                                                               epoch: epoch,
+                                                               groupInfo: groupInfo)
+                        channelRepository.enableEncryption(cid: cid, body: body) { [weak self] result in
+                            guard let self else {
+                                return
+                            }
+                            switch result {
+                            case .success:
+                                do {
+                                    try e2eRepository.mergePendingCommit(in: cid)
+                                    let now = Date().bridgeDate
+                                    self.database.write { (session) in
+                                        if let channel = session.channel(cid: cid) {
+                                            channel.mlsEnabled = true
+                                            channel.mlsEnabledAt = now
+                                            channel.mlsEpoch = 1
+                                            if channel.mlsGroupJoinedAt == nil {
+                                                channel.mlsGroupJoinedAt = now
+                                            }
+                                            if channel.mlsFirstDecryptableEpoch == nil {
+                                                channel.mlsFirstDecryptableEpoch = NSNumber(value: 1)
+                                            }
+                                            channel.notifyInheritedTopicsOfParentMlsEnabled(enabledAt: now)
+                                        }
+                                    } completion: { [weak self] writeError in
+                                        if writeError == nil {
+                                            self?.e2eRepository.performE2eChannelSync(cid: cid)
+                                        }
+                                        completion?(writeError)
                                     }
-                                } completion: { error in
-                                    completion?(nil)
+                                } catch {
+                                    completion?(error)
                                 }
-                                completion?(nil)
-                            } catch {
-                                completion?(error)
-                            }
-                        case .failure(let error):
-                            do {
-                                try e2eRepository.clearPendingCommit(in: cid)
-                                completion?(error)
-                            } catch {
+                            case .failure(let error):
+                                do {
+                                    try e2eRepository.clearPendingCommit(in: cid)
+                                } catch let clearError {
+                                    log.error("Failed to clear pending commit after enableEncryption failure: \(clearError)", subsystems: .mls)
+                                }
                                 completion?(error)
                             }
                         }
+                    } catch let error {
+                        log.error("Failed to add member to group", subsystems: .mls)
+                        completion?(error)
                     }
-                } catch let error {
-                    log.error("Failed to add member to group", subsystems: .mls)
+                case .failure(let error):
+                    log.error("Consume channel's keypackage failed: \(error)", subsystems: .mls)
                     completion?(error)
                 }
-            case .failure(let error):
-                log.error("Consume channel's keypackage failed: \(error)", subsystems: .mls)
-                completion?(error)
             }
-        })
+        )
     }
 
     // MARK: - private
