@@ -1242,7 +1242,7 @@ actor E2eeAttachmentOriginalDownloadCoordinator {
         return OpaqueAssetReference(attachmentId: components[0], assetId: components[1])
     }
 
-    private static func preferredExtension(for asset: E2eeAttachmentManifestAssetV1) -> String {
+    static func preferredExtension(for asset: E2eeAttachmentManifestAssetV1) -> String {
         if let name = asset.display?["name"]?.stringValue {
             let value = URL(fileURLWithPath: name).pathExtension.lowercased()
             if !value.isEmpty, value.count <= 8 { return value }
@@ -1252,6 +1252,9 @@ actor E2eeAttachmentOriginalDownloadCoordinator {
         case "video/x-m4v": return "m4v"
         case "image/jpeg": return "jpg"
         case "image/png": return "png"
+        case "image/gif": return "gif"
+        case "image/webp": return "webp"
+        case "image/bmp": return "bmp"
         case "image/heic", "image/heif": return "heic"
         case "audio/aac": return "aac"
         case "audio/mp4", "audio/x-m4a": return "m4a"

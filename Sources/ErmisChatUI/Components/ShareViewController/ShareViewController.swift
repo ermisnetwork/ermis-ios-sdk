@@ -3,6 +3,7 @@
 //
 
 import Foundation
+import ImageIO
 import UIKit
 import Social
 import ErmisChat
@@ -647,45 +648,114 @@ class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
         completeOnce(.failure(ClientError("Unsupported type")))
     }
 
+    private func preferredImageTypeIdentifier() -> String {
+        let concreteTypes = provider.registeredTypeIdentifiers.filter { identifier in
+            identifier != UTType.image.identifier
+                && identifier != "com.apple.uikit.image"
+                && UTType(identifier)?.conforms(to: .image) == true
+        }
+        if let first = concreteTypes.first, UTType(first)?.conforms(to: .gif) == true {
+            return first
+        }
+        let preferred: [UTType] = [.jpeg, .png, .webP]
+        for target in preferred {
+            if let match = concreteTypes.first(where: { UTType($0)?.conforms(to: target) == true }) {
+                return match
+            }
+        }
+        return concreteTypes.first ?? UTType.image.identifier
+    }
+
     private func loadImageItem() {
         // Stream-copy via loadFileRepresentation to avoid loading multi-megabyte photos into Share Extension RAM.
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] url, _ in
+        // Always validate the materialized file via ImageIO: when a third-party app shares an in-memory `UIImage`
+        // under `public.image`, Foundation writes an `NSKeyedArchiver` binary plist (`bplist00`) named `image`
+        // instead of failing into `loadItem`. Rejecting non-image files forces a clean fallback to `UIImage`.
+        let preferredType = preferredImageTypeIdentifier()
+        provider.loadFileRepresentation(forTypeIdentifier: preferredType) { [weak self] url, _ in
             guard let self else { return }
             if let url {
                 do {
-                    let stagedURL = try self.stageFileToSharedContainer(from: url, fallbackExtension: "jpeg")
+                    let stagedURL = try self.stageValidatedImageFile(from: url)
                     let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
                     self.completeOnce(.success((nil, attachment)))
                     return
                 } catch {
-                    // Fall through to loadItem fallback below
+                    // Fall through to loadItem / UIImage object fallback below.
                 }
             }
 
-            self.provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { [weak self] item, error in
-                guard let self else { return }
-                do {
-                    if let url = item as? URL {
-                        let stagedURL = try self.stageFileToSharedContainer(from: url, fallbackExtension: "jpeg")
+            self.loadImageItemFallback()
+        }
+    }
+
+    private func loadImageItemFallback() {
+        provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { [weak self] item, error in
+            guard let self else { return }
+            var fallbackWebURL: URL?
+            var lastError: Error? = error
+
+            do {
+                if let url = item as? URL {
+                    if url.isFileURL {
+                        let stagedURL = try self.stageValidatedImageFile(from: url)
                         let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
                         self.completeOnce(.success((nil, attachment)))
-                    } else if let data = item as? Data {
-                        let name = self.sanitizedSuggestedName(fallbackExtension: "jpeg")
-                        let stagedURL = try self.stageDataToSharedContainer(data, fileName: name)
-                        let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
-                        self.completeOnce(.success((nil, attachment)))
-                    } else if let image = item as? UIImage, let jpegData = image.jpegData(compressionQuality: 0.9) {
-                        let name = self.sanitizedSuggestedName(fallbackExtension: "jpeg")
-                        let stagedURL = try self.stageDataToSharedContainer(jpegData, fileName: name)
-                        let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
-                        self.completeOnce(.success((nil, attachment)))
+                        return
                     } else {
-                        self.completeOnce(.failure(error ?? ClientError.AttachmentURLNotFound()))
+                        fallbackWebURL = url
                     }
-                } catch {
-                    self.completeOnce(.failure(error))
+                } else if let image = item as? UIImage {
+                    let stagedURL = try self.stageUIImageToSharedContainer(image)
+                    let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
+                    self.completeOnce(.success((nil, attachment)))
+                    return
+                } else if let data = item as? Data {
+                    let stagedURL = try self.stageValidatedImageData(data)
+                    let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
+                    self.completeOnce(.success((nil, attachment)))
+                    return
+                }
+            } catch {
+                lastError = error
+            }
+
+            self.loadImageObjectFallback(fallbackWebURL: fallbackWebURL, fallbackError: lastError)
+        }
+    }
+
+    private func loadImageObjectFallback(fallbackWebURL: URL?, fallbackError: Error?) {
+        if provider.canLoadObject(ofClass: UIImage.self) {
+            _ = provider.loadObject(ofClass: UIImage.self) { [weak self] object, error in
+                guard let self else { return }
+                if let image = object as? UIImage {
+                    do {
+                        let stagedURL = try self.stageUIImageToSharedContainer(image)
+                        let attachment = try self.getAttachment(from: stagedURL, type: .image, info: [:])
+                        self.completeOnce(.success((nil, attachment)))
+                        return
+                    } catch {
+                        if let fallbackWebURL {
+                            self.completeOnce(.success((fallbackWebURL.absoluteString, nil)))
+                        } else {
+                            self.completeOnce(.failure(error))
+                        }
+                        return
+                    }
+                }
+                if let fallbackWebURL {
+                    self.completeOnce(.success((fallbackWebURL.absoluteString, nil)))
+                } else {
+                    self.completeOnce(.failure(error ?? fallbackError ?? ClientError.AttachmentURLNotFound()))
                 }
             }
+            return
+        }
+
+        if let fallbackWebURL {
+            completeOnce(.success((fallbackWebURL.absoluteString, nil)))
+        } else {
+            completeOnce(.failure(fallbackError ?? ClientError.AttachmentURLNotFound()))
         }
     }
 
@@ -744,8 +814,16 @@ class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
     }
 
     private func stageFileToSharedContainer(from sourceURL: URL, fallbackExtension: String) throws -> URL {
+        guard sourceURL.isFileURL else {
+            throw ClientError.AttachmentURLNotFound()
+        }
         let didStartAccess = sourceURL.startAccessingSecurityScopedResource()
+        let resolvedURL = sourceURL.resolvingSymlinksInPath()
+        let didStartResolvedAccess = resolvedURL != sourceURL && resolvedURL.startAccessingSecurityScopedResource()
         defer {
+            if didStartResolvedAccess {
+                resolvedURL.stopAccessingSecurityScopedResource()
+            }
             if didStartAccess {
                 sourceURL.stopAccessingSecurityScopedResource()
             }
@@ -762,8 +840,190 @@ class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
         if FileManager.default.fileExists(atPath: destURL.path) {
             try FileManager.default.removeItem(at: destURL)
         }
-        try FileManager.default.copyItem(at: sourceURL, to: destURL)
+        try FileManager.default.copyItem(at: resolvedURL, to: destURL)
         return destURL
+    }
+
+    private func stageValidatedImageFile(from sourceURL: URL) throws -> URL {
+        guard sourceURL.isFileURL else {
+            throw ClientError.AttachmentURLNotFound()
+        }
+        let didStartAccess = sourceURL.startAccessingSecurityScopedResource()
+        let resolvedURL = sourceURL.resolvingSymlinksInPath()
+        let didStartResolvedAccess = resolvedURL != sourceURL && resolvedURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStartResolvedAccess {
+                resolvedURL.stopAccessingSecurityScopedResource()
+            }
+            if didStartAccess {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        guard let imageSource = CGImageSourceCreateWithURL(resolvedURL as CFURL, nil),
+              CGImageSourceGetCount(imageSource) > 0,
+              let rawType = CGImageSourceGetType(imageSource) as String?,
+              let detectedType = UTType(rawType),
+              detectedType.conforms(to: .image) else {
+            throw ClientError("Invalid image representation")
+        }
+
+        let baseDir = stagingDirectory ?? FileManager.default.temporaryDirectory
+        let itemDir = baseDir.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
+
+        if let directExtension = Self.webSafeImageExtension(for: detectedType) {
+            let fileName = sanitizedImageFileName(
+                preferredName: sourceURL.lastPathComponent,
+                requiredExtension: directExtension
+            )
+            let destURL = itemDir.appendingPathComponent(fileName)
+            if FileManager.default.fileExists(atPath: destURL.path) {
+                try FileManager.default.removeItem(at: destURL)
+            }
+            try FileManager.default.copyItem(at: resolvedURL, to: destURL)
+            return destURL
+        }
+
+        // Normalize non-web formats (e.g. HEIC/HEIF/TIFF/AVIF/BMP) to JPEG via ImageIO
+        // so iOS, Android, and Web viewers can all decode the original and E2EE preview cleanly.
+        let fileName = sanitizedImageFileName(
+            preferredName: sourceURL.lastPathComponent,
+            requiredExtension: "jpg"
+        )
+        let destURL = itemDir.appendingPathComponent(fileName)
+        if try transcodeImageSourceToJPEG(imageSource, to: destURL) {
+            return destURL
+        }
+        if let image = UIImage(contentsOfFile: resolvedURL.path),
+           let jpegData = image.jpegData(compressionQuality: 0.9) {
+            try jpegData.write(to: destURL, options: .atomic)
+            return destURL
+        }
+        throw ClientError("Unable to normalize shared image")
+    }
+
+    private func stageValidatedImageData(_ data: Data) throws -> URL {
+        if let imageSource = CGImageSourceCreateWithData(data as CFData, nil),
+           CGImageSourceGetCount(imageSource) > 0,
+           let rawType = CGImageSourceGetType(imageSource) as String?,
+           let detectedType = UTType(rawType),
+           detectedType.conforms(to: .image) {
+            if let directExtension = Self.webSafeImageExtension(for: detectedType) {
+                let fileName = sanitizedImageFileName(
+                    preferredName: provider.suggestedName,
+                    requiredExtension: directExtension
+                )
+                return try stageDataToSharedContainer(data, fileName: fileName)
+            }
+
+            let baseDir = stagingDirectory ?? FileManager.default.temporaryDirectory
+            let itemDir = baseDir.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+            try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
+            let fileName = sanitizedImageFileName(
+                preferredName: provider.suggestedName,
+                requiredExtension: "jpg"
+            )
+            let destURL = itemDir.appendingPathComponent(fileName)
+            if try transcodeImageSourceToJPEG(imageSource, to: destURL) {
+                return destURL
+            }
+        }
+
+        // Some providers hand back NSKeyedArchiver-encoded UIImage bytes as `Data`.
+        if let archivedImage = try? NSKeyedUnarchiver.unarchivedObject(ofClass: UIImage.self, from: data) {
+            return try stageUIImageToSharedContainer(archivedImage)
+        }
+
+        throw ClientError("Invalid image data")
+    }
+
+    private func stageUIImageToSharedContainer(_ image: UIImage) throws -> URL {
+        if Self.imageHasAlphaChannel(image), let pngData = image.pngData() {
+            let fileName = sanitizedImageFileName(
+                preferredName: provider.suggestedName,
+                requiredExtension: "png"
+            )
+            return try stageDataToSharedContainer(pngData, fileName: fileName)
+        }
+        if let jpegData = image.jpegData(compressionQuality: 0.9) {
+            let fileName = sanitizedImageFileName(
+                preferredName: provider.suggestedName,
+                requiredExtension: "jpg"
+            )
+            return try stageDataToSharedContainer(jpegData, fileName: fileName)
+        }
+        if let pngData = image.pngData() {
+            let fileName = sanitizedImageFileName(
+                preferredName: provider.suggestedName,
+                requiredExtension: "png"
+            )
+            return try stageDataToSharedContainer(pngData, fileName: fileName)
+        }
+        throw ClientError.AttachmentURLNotFound()
+    }
+
+    private func transcodeImageSourceToJPEG(_ imageSource: CGImageSource, to destURL: URL) throws -> Bool {
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            try FileManager.default.removeItem(at: destURL)
+        }
+        guard let destination = CGImageDestinationCreateWithURL(
+            destURL as CFURL,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return false
+        }
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.9
+        ]
+        CGImageDestinationAddImageFromSource(destination, imageSource, 0, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path),
+              let fileSize = attrs[.size] as? NSNumber,
+              fileSize.intValue > 0 else {
+            try? FileManager.default.removeItem(at: destURL)
+            return false
+        }
+        return true
+    }
+
+    private static func webSafeImageExtension(for type: UTType) -> String? {
+        if type.conforms(to: .jpeg) { return "jpg" }
+        if type.conforms(to: .png) { return "png" }
+        if type.conforms(to: .gif) { return "gif" }
+        if type.conforms(to: .webP) { return "webp" }
+        return nil
+    }
+
+    private static func imageHasAlphaChannel(_ image: UIImage) -> Bool {
+        guard let alphaInfo = image.cgImage?.alphaInfo else { return false }
+        switch alphaInfo {
+        case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func sanitizedImageFileName(preferredName: String?, requiredExtension: String) -> String {
+        let candidate = (preferredName ?? provider.suggestedName ?? "")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else {
+            return "\(UUID().uuidString.lowercased()).\(requiredExtension)"
+        }
+        let nsCandidate = candidate as NSString
+        let currentExt = nsCandidate.pathExtension.lowercased()
+        if currentExt == requiredExtension.lowercased()
+            || (requiredExtension == "jpg" && currentExt == "jpeg") {
+            return candidate
+        }
+        let baseName = currentExt.isEmpty ? candidate : nsCandidate.deletingPathExtension
+        let safeBase = baseName.isEmpty ? UUID().uuidString.lowercased() : baseName
+        return "\(safeBase).\(requiredExtension)"
     }
 
     private func stageDataToSharedContainer(_ data: Data, fileName: String) throws -> URL {
@@ -777,7 +1037,9 @@ class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
 
     private func sanitizedSuggestedName(fallbackExtension: String) -> String {
         if let suggested = provider.suggestedName, !suggested.isEmpty {
-            let cleaned = suggested.replacingOccurrences(of: "/", with: "_")
+            let cleaned = suggested
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: ":", with: "_")
             if (cleaned as NSString).pathExtension.isEmpty {
                 return "\(cleaned).\(fallbackExtension)"
             }
@@ -806,6 +1068,18 @@ class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
         var localMetadata = AnyAttachmentLocalMetadata()
         localMetadata.fileSize = Int(fileSize)
 
+        if type == .image {
+            if let size = imageSize(from: url), size.width > 0, size.height > 0 {
+                localMetadata.originalResolution = (
+                    width: Double(size.width),
+                    height: Double(size.height)
+                )
+            }
+            if let mimeType = detectedImageMimeType(at: url) {
+                localMetadata.mimeType = mimeType
+            }
+        }
+
         let attachment = try AnyAttachmentPayload(
             localFileURL: url,
             attachmentType: type,
@@ -819,6 +1093,14 @@ class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
         isFinished = true
     }
 
+    private func detectedImageMimeType(at url: URL) -> String? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let rawType = CGImageSourceGetType(source) as String? else {
+            return nil
+        }
+        return UTType(rawType)?.preferredMIMEType
+    }
+
     func imageSize(from url: URL) -> CGSize? {
         guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             return nil
@@ -827,6 +1109,11 @@ class AttachmentLoadOperation: Foundation.Operation, @unchecked Sendable {
         if let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
            let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
            let height = properties[kCGImagePropertyPixelHeight] as? CGFloat {
+            let orientation = (properties[kCGImagePropertyOrientation] as? UInt32)
+                ?? ((properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFOrientation] as? UInt32)
+            if let orientation, (5...8).contains(orientation) {
+                return CGSize(width: height, height: width)
+            }
             return CGSize(width: width, height: height)
         }
 

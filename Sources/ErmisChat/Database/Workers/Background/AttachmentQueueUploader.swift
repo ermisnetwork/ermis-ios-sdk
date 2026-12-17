@@ -1181,7 +1181,7 @@ final class AttachmentStorage {
         // The file name should be composed by the id of the attachment so that it is unique.
         let fileExtension = temporaryURL.pathExtension
         let attachmentId = [id.cid.rawValue, id.messageId, String(id.index)].joined(separator: "-")
-        let fileId = "\(attachmentId).\(fileExtension)"
+        let fileId = fileExtension.isEmpty ? attachmentId : "\(attachmentId).\(fileExtension)"
         let sandboxedURL = baseURL.appendingPathComponent(fileId)
         if !fileExists(at: sandboxedURL), baseURL != legacyBaseURL {
             let legacyURL = legacyBaseURL.appendingPathComponent(fileId)
