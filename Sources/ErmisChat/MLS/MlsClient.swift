@@ -1309,6 +1309,21 @@ public class MlsClient {
         return commitBunddle
     }
 
+    /// Stages a solo self-update commit (used when creating an E2EE channel with 0 recipient KeyPackages
+    /// so the creator commits epoch `0 -> 1` with valid `ratchet_tree` + `group_info` for deferred External Join).
+    func selfUpdate(in group: Group) throws -> CommitBundle {
+        assertMutationExecutor()
+        receiveCheckpointStore?.invalidateForOutbound(groupId: group.groupId())
+        let (provider, identity) = try generationContext(for: group)
+
+        if group.hasPendingCommit() {
+            throw ClientError.Unexpected("MLS mutation pending; reconcile server ACK before retry")
+        }
+        let commitBundle = try group.selfUpdate(provider: provider, sender: identity)
+        try group.saveState(provider: provider)
+        return commitBundle
+    }
+
     func removeMember(_ userId: String, in group: Group) throws -> CommitBundle {
         assertMutationExecutor()
         receiveCheckpointStore?.invalidateForOutbound(groupId: group.groupId())

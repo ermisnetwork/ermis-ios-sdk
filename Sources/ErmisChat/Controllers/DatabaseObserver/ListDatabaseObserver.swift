@@ -297,6 +297,12 @@ class ListDatabaseObserver<Item, DTO: NSManagedObject> {
             onChange = nil
         }
     }
+
+    func refreshItems() {
+        _items.reset()
+        let changes = items.enumerated().map { ListChange.update($1, index: IndexPath(item: $0, section: 0)) }
+        onChange?(changes)
+    }
 }
 
 /// When this object is set as `NSFetchedResultsControllerDelegate`, it aggregates the callbacks from the fetched results

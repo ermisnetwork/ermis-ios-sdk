@@ -920,9 +920,21 @@ open class ChannelViewController: _ViewController,
     ) {
         guard channelController.channel?.canSendTypingEvents == true else { return }
 
+        let cidRaw = channelController.cid?.rawValue ?? ""
+        let blockedUserIds = client.blockedUserIds
+        let currentUserId = client.currentUserId
         let typingUsersWithoutCurrentUser = typingUsers
             .sorted { $0.id < $1.id }
-            .filter { $0.id != self.client.currentUserId }
+            .filter {
+                $0.id != currentUserId
+                    && !BlockedUserFilter.isHiddenBlockedGroupMessage(
+                        cid: cidRaw,
+                        senderId: $0.id,
+                        typeRaw: nil,
+                        blockedUserIds: blockedUserIds,
+                        currentUserId: currentUserId
+                    )
+            }
 
         if typingUsersWithoutCurrentUser.isEmpty {
             messageListVC.hideTypingIndicator()

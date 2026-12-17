@@ -279,13 +279,20 @@ class MessageDTO: NSManagedObject {
     }
 
     /// Returns predicate for the channel preview message.
-    private static func previewMessagePredicate(cid: String, includeShadowedMessages: Bool) -> NSPredicate {
+    private static func previewMessagePredicate(
+        cid: String,
+        includeShadowedMessages: Bool,
+        blockedUserIds: Set<String> = [],
+        currentUserId: String? = nil
+    ) -> NSPredicate {
         NSCompoundPredicate(andPredicateWithSubpredicates: [
             channelMessagesPredicate(
                 for: cid,
                 deletedMessagesVisibility: .alwaysHidden,
                 shouldShowShadowedMessages: includeShadowedMessages,
-                filterNewerMessages: false
+                filterNewerMessages: false,
+                blockedUserIds: blockedUserIds,
+                currentUserId: currentUserId
             ),
             .init(format: "type != %@", MessageType.ephemeral.rawValue),
             .init(format: "type != %@", MessageType.error.rawValue)
@@ -297,7 +304,9 @@ class MessageDTO: NSManagedObject {
         for cid: String,
         deletedMessagesVisibility: ErmisClientConfig.DeletedMessageVisibility,
         shouldShowShadowedMessages: Bool,
-        filterNewerMessages: Bool = true
+        filterNewerMessages: Bool = true,
+        blockedUserIds: Set<String> = [],
+        currentUserId: String? = nil
     ) -> NSCompoundPredicate {
         let channelMessagePredicate = NSCompoundPredicate(orPredicateWithSubpredicates: [
             .init(format: "parentMessageId == nil")
@@ -360,6 +369,14 @@ class MessageDTO: NSManagedObject {
             subpredicates.append(ignoreShadowedMessages)
         }
 
+        if let blockedPredicate = BlockedUserFilter.blockedUsersPredicate(
+            for: cid,
+            blockedUserIds: blockedUserIds,
+            currentUserId: currentUserId
+        ) {
+            subpredicates.append(blockedPredicate)
+        }
+
         return .init(andPredicateWithSubpredicates: subpredicates)
     }
 
@@ -367,7 +384,10 @@ class MessageDTO: NSManagedObject {
     static func threadRepliesPredicate(
         for messageId: MessageId,
         deletedMessagesVisibility: ErmisClientConfig.DeletedMessageVisibility,
-        shouldShowShadowedMessages: Bool
+        shouldShowShadowedMessages: Bool,
+        cid: String? = nil,
+        blockedUserIds: Set<String> = [],
+        currentUserId: String? = nil
     ) -> NSCompoundPredicate {
         let replyMessage = NSPredicate(format: "parentMessageId == %@", messageId)
         let shouldShowInsideThread = NSPredicate(format: "showInsideThread == YES")
@@ -391,6 +411,14 @@ class MessageDTO: NSManagedObject {
             subpredicates.append(ignoreShadowedMessages)
         }
 
+        if let cid, let blockedPredicate = BlockedUserFilter.blockedUsersPredicate(
+            for: cid,
+            blockedUserIds: blockedUserIds,
+            currentUserId: currentUserId
+        ) {
+            subpredicates.append(blockedPredicate)
+        }
+
         return .init(andPredicateWithSubpredicates: subpredicates)
     }
 
@@ -409,14 +437,18 @@ class MessageDTO: NSManagedObject {
         pageSize: Int,
         sortAscending: Bool = false,
         deletedMessagesVisibility: ErmisClientConfig.DeletedMessageVisibility,
-        shouldShowShadowedMessages: Bool
+        shouldShowShadowedMessages: Bool,
+        blockedUserIds: Set<String> = [],
+        currentUserId: String? = nil
     ) -> NSFetchRequest<MessageDTO> {
         let request = NSFetchRequest<MessageDTO>(entityName: MessageDTO.entityName)
         request.sortDescriptors = [NSSortDescriptor(keyPath: \MessageDTO.defaultSortingKey, ascending: sortAscending)]
         request.predicate = channelMessagesPredicate(
             for: cid.rawValue,
             deletedMessagesVisibility: deletedMessagesVisibility,
-            shouldShowShadowedMessages: shouldShowShadowedMessages
+            shouldShowShadowedMessages: shouldShowShadowedMessages,
+            blockedUserIds: blockedUserIds,
+            currentUserId: currentUserId
         )
         request.fetchLimit = pageSize
         request.fetchBatchSize = pageSize
@@ -429,26 +461,45 @@ class MessageDTO: NSManagedObject {
         pageSize: Int,
         sortAscending: Bool = false,
         deletedMessagesVisibility: ErmisClientConfig.DeletedMessageVisibility,
-        shouldShowShadowedMessages: Bool
+        shouldShowShadowedMessages: Bool,
+        cid: ChannelId? = nil,
+        blockedUserIds: Set<String> = [],
+        currentUserId: String? = nil
     ) -> NSFetchRequest<MessageDTO> {
         let request = NSFetchRequest<MessageDTO>(entityName: MessageDTO.entityName)
         request.sortDescriptors = [NSSortDescriptor(keyPath: \MessageDTO.defaultSortingKey, ascending: sortAscending)]
         request.predicate = threadRepliesPredicate(
             for: messageId,
             deletedMessagesVisibility: deletedMessagesVisibility,
-            shouldShowShadowedMessages: shouldShowShadowedMessages
+            shouldShowShadowedMessages: shouldShowShadowedMessages,
+            cid: cid?.rawValue,
+            blockedUserIds: blockedUserIds,
+            currentUserId: currentUserId
         )
         request.fetchLimit = pageSize
         request.fetchBatchSize = pageSize
         return request
     }
 
-    static func messagesFetchRequest(for query: MessageSearchQuery) -> NSFetchRequest<MessageDTO> {
+    static func messagesFetchRequest(
+        for query: MessageSearchQuery,
+        blockedUserIds: Set<String> = [],
+        currentUserId: String? = nil,
+        projectId: String? = nil
+    ) -> NSFetchRequest<MessageDTO> {
         let request = NSFetchRequest<MessageDTO>(entityName: MessageDTO.entityName)
-        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+        var predicates: [NSPredicate] = [
             NSPredicate(format: "ANY searches.filterHash == %@", query.filterHash),
             NSPredicate(format: "isHardDeleted == NO")
-        ])
+        ]
+        if let blockedPredicate = BlockedUserFilter.blockedUsersSearchPredicate(
+            blockedUserIds: blockedUserIds,
+            currentUserId: currentUserId,
+            projectId: projectId
+        ) {
+            predicates.append(blockedPredicate)
+        }
+        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
         let sortDescriptors = query.sort.compactMap { $0.key.sortDescriptor(isAscending: $0.isAscending) }
         request.sortDescriptors = sortDescriptors.isEmpty ? [MessageSearchSortingKey.defaultSortDescriptor] : sortDescriptors
         return request
@@ -460,6 +511,11 @@ class MessageDTO: NSManagedObject {
         request.sortDescriptors = [NSSortDescriptor(keyPath: \MessageDTO.defaultSortingKey, ascending: false)]
         request.predicate = NSPredicate(format: "id == %@", messageId)
         return request
+    }
+
+    private static func currentUserId(for cid: String, in context: NSManagedObjectContext) -> String? {
+        guard let parsedCid = try? ChannelId(cid: cid) else { return nil }
+        return context.currentUser?.user(of: parsedCid.projectId)?.userId
     }
 
     static func load(
@@ -474,7 +530,9 @@ class MessageDTO: NSManagedObject {
         request.predicate = channelMessagesPredicate(
             for: cid,
             deletedMessagesVisibility: deletedMessagesVisibility,
-            shouldShowShadowedMessages: shouldShowShadowedMessages
+            shouldShowShadowedMessages: shouldShowShadowedMessages,
+            blockedUserIds: context.blockedUserIds,
+            currentUserId: currentUserId(for: cid, in: context)
         )
         request.sortDescriptors = [NSSortDescriptor(keyPath: \MessageDTO.createdAt, ascending: false)]
         request.fetchLimit = limit
@@ -486,7 +544,9 @@ class MessageDTO: NSManagedObject {
         let request = NSFetchRequest<MessageDTO>(entityName: entityName)
         request.predicate = previewMessagePredicate(
             cid: cid,
-            includeShadowedMessages: context.shouldShowShadowedMessages ?? false
+            includeShadowedMessages: context.shouldShowShadowedMessages ?? false,
+            blockedUserIds: context.blockedUserIds,
+            currentUserId: currentUserId(for: cid, in: context)
         )
         request.sortDescriptors = [NSSortDescriptor(keyPath: \MessageDTO.defaultSortingKey, ascending: false)]
         request.fetchOffset = 0
@@ -513,7 +573,9 @@ class MessageDTO: NSManagedObject {
     ) -> Bool {
         previewMessagePredicate(
             cid: cid,
-            includeShadowedMessages: context.shouldShowShadowedMessages ?? false
+            includeShadowedMessages: context.shouldShowShadowedMessages ?? false,
+            blockedUserIds: context.blockedUserIds,
+            currentUserId: currentUserId(for: cid, in: context)
         ).evaluate(with: message)
     }
 

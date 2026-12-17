@@ -10564,23 +10564,20 @@ class E2eRepository: EventsControllerDelegate {
         })
     }
     
+    /// Consumes available KeyPackages for `targetUserIds` under Option B2 (uhm-021):
+    /// missing KeyPackages for some or all targets are NOT an error; those recipients
+    /// remain pending invites and join via External Join (`GET /group_info`) once they
+    /// sign in and accept. Strict KP coverage remains enforced by `consumeKeyPackages(in:...)`
+    /// for `enableEncryption`.
     func consumeKeyPackagesBatch(targetUserIds: [String], completion: @escaping (Result<[KeyPackage], Error>) -> Void) {
-        // Other creator devices are optional; they cannot substitute for a
-        // required recipient. Preserve this check before staging any Commit.
-        let requiredRecipients = Set(targetUserIds).subtracting([mlsClient.userId].compactMap { $0 })
         apiClient.request(endpoint: .consumeKeyPackagesBatch(userIds: targetUserIds), completion: { result in
             switch result {
             case .success(let payload):
-                let coveredRecipients = Set(payload.members.filter { !$0.keyPackages.isEmpty }.map(\.userId))
-                guard requiredRecipients.isSubset(of: coveredRecipients) else {
-                    completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
-                    return
-                }
                 let memberKeyPackages = payload.members.reduce(into: [[UInt8]]()) { result, memberPackage in
-                    let keyPackages = memberPackage.keyPackages.map({ $0.keyPackage})
+                    let keyPackages = memberPackage.keyPackages.map({ $0.keyPackage })
                     result.append(contentsOf: keyPackages)
                 }
-                
+
                 do {
                     let keyPackages = try memberKeyPackages.map { bytes in
                         try KeyPackage.fromBytes(data: Data(bytes))
@@ -10597,6 +10594,37 @@ class E2eRepository: EventsControllerDelegate {
                 completion(.failure(error))
             }
         })
+    }
+
+    /// Creates the initial epoch-0 MLS bundle for E2EE channel creation (Option B2):
+    /// - When `memberKeypackages` is non-empty, commits `addMembers` producing a real `welcome`.
+    /// - When `memberKeypackages` is empty (0 recipient KPs), stages a solo `selfUpdate` commit
+    ///   (`epoch 0 -> 1` on merge) with non-empty `ratchet_tree` + `group_info` and no `welcome`
+    ///   so 0-KP invitees can External Join after signing in and accepting.
+    func createChannelMlsBundle(
+        for cid: ChannelId,
+        memberKeypackages: [KeyPackage]
+    ) throws -> (CommitBundle, RatchetTree, Data, Int) {
+        try performMlsMutation(cidString: cid.rawValue) {
+            let group = try self.mlsClient.loadOrCreateGroup(with: cid.rawValue)
+            let commitBundle: CommitBundle
+            if memberKeypackages.isEmpty {
+                commitBundle = try self.mlsClient.selfUpdate(in: group)
+            } else {
+                commitBundle = try self.mlsClient.addMember(
+                    to: group,
+                    memberKeyPackages: memberKeypackages
+                )
+            }
+
+            let ratchetTree = group.exportRatchetTree()
+
+            guard let groupInfo = commitBundle.groupInfo, !groupInfo.isEmpty else {
+                throw ClientError("[MLS] create channel failed, no group info in commit bundle")
+            }
+            let epoch = Int(group.epoch())
+            return (commitBundle, ratchetTree, groupInfo, epoch)
+        }
     }
     
     func addMember(to cid: ChannelId, memberKeypackages: [KeyPackage]) throws -> (CommitBundle, RatchetTree, Data, Int) {

@@ -23,10 +23,11 @@ class DatabaseContainer: NSPersistentContainer {
         let context = newBackgroundContext()
         context.automaticallyMergesChangesFromParent = true
         context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-        context.perform { [localCachingSettings, deletedMessageVisibility, shouldShowShadowedMessages] in
+        context.perform { [localCachingSettings, deletedMessageVisibility, shouldShowShadowedMessages, blockedUserStore] in
             context.localCachingSettings = localCachingSettings
             context.deletedMessagesVisibility = deletedMessageVisibility
             context.shouldShowShadowedMessages = shouldShowShadowedMessages
+            context.blockedUserStore = blockedUserStore
         }
         return context
     }()
@@ -43,10 +44,11 @@ class DatabaseContainer: NSPersistentContainer {
         let context = newBackgroundContext()
         context.automaticallyMergesChangesFromParent = true
         context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-        context.perform { [localCachingSettings, deletedMessageVisibility, shouldShowShadowedMessages] in
+        context.perform { [localCachingSettings, deletedMessageVisibility, shouldShowShadowedMessages, blockedUserStore] in
             context.localCachingSettings = localCachingSettings
             context.deletedMessagesVisibility = deletedMessageVisibility
             context.shouldShowShadowedMessages = shouldShowShadowedMessages
+            context.blockedUserStore = blockedUserStore
         }
         return context
     }()
@@ -55,6 +57,7 @@ class DatabaseContainer: NSPersistentContainer {
     private let localCachingSettings: ErmisClientConfig.LocalCaching?
     private let deletedMessageVisibility: ErmisClientConfig.DeletedMessageVisibility?
     private let shouldShowShadowedMessages: Bool?
+    let blockedUserStore = BlockedUserStore()
 
     static var cachedModel: NSManagedObjectModel?
 
@@ -162,11 +165,13 @@ class DatabaseContainer: NSPersistentContainer {
             viewContext.localCachingSettings = localCachingSettings
             viewContext.deletedMessagesVisibility = deletedMessagesVisibility
             viewContext.shouldShowShadowedMessages = shouldShowShadowedMessages
+            viewContext.blockedUserStore = blockedUserStore
         } else {
-            viewContext.perform { [viewContext, localCachingSettings, deletedMessagesVisibility, shouldShowShadowedMessages] in
+            viewContext.perform { [viewContext, localCachingSettings, deletedMessagesVisibility, shouldShowShadowedMessages, blockedUserStore] in
                 viewContext.localCachingSettings = localCachingSettings
                 viewContext.deletedMessagesVisibility = deletedMessagesVisibility
                 viewContext.shouldShowShadowedMessages = shouldShowShadowedMessages
+                viewContext.blockedUserStore = blockedUserStore
             }
         }
 
@@ -198,6 +203,89 @@ class DatabaseContainer: NSPersistentContainer {
         description.setOption(true as NSNumber, forKey: NSInferMappingModelAutomaticallyOption)
 
         persistentStoreDescriptions = [description]
+    }
+
+    /// Configures shared App Group snapshot persistence for NSE and seeds the store if changed.
+    func configureBlockedUsersPersistence(
+        appGroupIdentifier: String?,
+        namespace: String?,
+        userId: String?,
+        recomputePreviews: Bool = false
+    ) {
+        if blockedUserStore.configurePersistence(
+            appGroupIdentifier: appGroupIdentifier,
+            namespace: namespace,
+            userId: userId
+        ) {
+            handleBlockedUsersChanged(recomputePreviews: recomputePreviews)
+        }
+    }
+
+    /// Updates the blocked user ID set and refreshes group channel previews & observers when changed.
+    func updateBlockedUserIds(
+        _ ids: Set<UserId>,
+        authoritative: Bool = true,
+        recomputePreviews: Bool = true
+    ) {
+        guard blockedUserStore.replace(with: ids, authoritative: authoritative) else { return }
+        handleBlockedUsersChanged(recomputePreviews: recomputePreviews)
+    }
+
+    func setUserBlocked(_ blocked: Bool, userId: UserId, recomputePreviews: Bool = true) {
+        guard blockedUserStore.setBlocked(blocked, for: userId) else { return }
+        handleBlockedUsersChanged(recomputePreviews: recomputePreviews)
+    }
+
+    func clearBlockedUsers(clearPersistedSnapshot: Bool = false) {
+        guard blockedUserStore.clear(clearPersistedSnapshot: clearPersistedSnapshot) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NotificationCenter.default.post(name: .ermisBlockedUsersDidChange, object: self)
+        }
+    }
+
+    func syncBlockedUsersFromDatabase(currentUserId: String?, recomputePreviews: Bool = true) {
+        guard let currentUserId, !currentUserId.isEmpty else { return }
+        backgroundReadOnlyContext.perform { [weak self] in
+            guard let self else { return }
+            let dbBlocked = BlockedUserFilter.resolveBlockedUserIdsFromDatabase(
+                in: self.backgroundReadOnlyContext,
+                currentUserId: currentUserId
+            )
+            if self.blockedUserStore.mergeSeedIfNotAuthoritative(dbBlocked) {
+                self.handleBlockedUsersChanged(recomputePreviews: recomputePreviews)
+            }
+        }
+    }
+
+    private func handleBlockedUsersChanged(recomputePreviews: Bool) {
+        let notify = { [weak self] in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .ermisBlockedUsersDidChange, object: self)
+            }
+        }
+        guard recomputePreviews else {
+            notify()
+            return
+        }
+        write({ session in
+            guard let context = session as? NSManagedObjectContext else { return }
+            let request = NSFetchRequest<ChannelDTO>(entityName: ChannelDTO.entityName)
+            request.predicate = NSPredicate(format: "typeRawValue != %@", ChannelType.messaging.rawValue)
+            guard let channels = try? context.fetch(request) else { return }
+            for channel in channels {
+                let recomputed = MessageDTO.preview(for: channel.cid, context: context)
+                if channel.previewMessage?.id != recomputed?.id {
+                    channel.previewMessage = recomputed
+                    if let previewDate = recomputed?.createdAt {
+                        channel.lastMessageAt = previewDate
+                    }
+                }
+            }
+        }, completion: { _ in
+            notify()
+        })
     }
 
     /// Use this method to safely mutate the content of the database. This method is asynchronous.

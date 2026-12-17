@@ -588,8 +588,22 @@ extension DatabaseSession {
                 }
                 if isEligiblePreview {
                     channelDTO.previewMessage = incomingMessage
+                    channelDTO.lastMessageAt = incomingCreatedAt.bridgeDate
+                } else {
+                    let isHiddenBlocked = (self as? NSManagedObjectContext).map { context in
+                        let currentUserId = context.currentUser?.user(of: cid.projectId)?.userId
+                        return BlockedUserFilter.isHiddenBlockedGroupMessage(
+                            cid: cid.rawValue,
+                            senderId: incomingMessage.user.userId,
+                            typeRaw: incomingMessage.type,
+                            blockedUserIds: context.blockedUserIds,
+                            currentUserId: currentUserId
+                        )
+                    } ?? false
+                    if !isHiddenBlocked {
+                        channelDTO.lastMessageAt = incomingCreatedAt.bridgeDate
+                    }
                 }
-                channelDTO.lastMessageAt = incomingCreatedAt.bridgeDate
             }
         case .messageUpdated:
             channelDTO.previewMessage = preview(for: cid)

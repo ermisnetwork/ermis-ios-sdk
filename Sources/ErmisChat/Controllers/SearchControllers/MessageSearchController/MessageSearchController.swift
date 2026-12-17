@@ -30,9 +30,20 @@ public class MessageSearchController: DataController, DelegateCallable, DataStor
         super.init()
 
         setMessagesObserver()
+
+        blockedUsersObserver = NotificationCenter.default.addObserver(
+            forName: .ermisBlockedUsersDidChange,
+            object: client.databaseContainer,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleBlockedUsersDidChange()
+        }
     }
 
     deinit {
+        if let blockedUsersObserver {
+            NotificationCenter.default.removeObserver(blockedUsersObserver)
+        }
         let query = self.query
         client.databaseContainer.write { session in
             session.deleteQuery(query)
@@ -75,6 +86,7 @@ public class MessageSearchController: DataController, DelegateCallable, DataStor
 
     /// Used for observing the database for changes.
     private var messagesObserver: ListDatabaseObserverWrapper<ChatMessage, MessageDTO>?
+    private var blockedUsersObserver: NSObjectProtocol?
 
     private func startObserversIfNeeded() {
         guard state == .initialized else { return }
@@ -88,12 +100,31 @@ public class MessageSearchController: DataController, DelegateCallable, DataStor
         }
     }
 
+    private func handleBlockedUsersDidChange() {
+        guard state != .initialized else { return }
+        setMessagesObserver()
+        do {
+            try messagesObserver?.startObserving()
+            if messagesObserver?.isBackground == false {
+                delegateCallback { [weak self] in
+                    guard let self else { return }
+                    $0.controller(self, didChangeMessages: [])
+                }
+            }
+        } catch {
+            log.error("Failed to reload message search observer after blocked users change: \(error)")
+        }
+    }
+
     private func setMessagesObserver() {
         let observer = ListDatabaseObserverWrapper(
             isBackground: ErmisRuntimeCheck.isBackgroundMappingEnabled,
             database: client.databaseContainer,
             fetchRequest: MessageDTO.messagesFetchRequest(
-                for: lastQuery ?? query
+                for: lastQuery ?? query,
+                blockedUserIds: client.blockedUserIds,
+                currentUserId: client.currentUserId,
+                projectId: client.projectId
             ),
             itemCreator: { try $0.asModel() as ChatMessage }
         )

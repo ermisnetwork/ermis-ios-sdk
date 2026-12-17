@@ -245,6 +245,20 @@ struct ChannelReadUpdaterMiddleware: EventMiddleware {
             return .messageIsOwn
         }
 
+        if let context = channelRead.managedObjectContext,
+           let projectId = channelRead.channel.projectId {
+            let currentUserId = currentUser.user(of: projectId)?.userId
+            if BlockedUserFilter.isHiddenBlockedGroupMessage(
+                cid: channelRead.channel.cid,
+                senderId: message.user.id,
+                typeRaw: message.type.rawValue,
+                blockedUserIds: context.blockedUserIds,
+                currentUserId: currentUserId
+            ) {
+                return .authorIsBlocked
+            }
+        }
+
         if currentUser.mutedUsers.contains(where: { message.user.id == $0.id }) {
             return .authorIsMuted
         }
@@ -268,6 +282,7 @@ struct ChannelReadUpdaterMiddleware: EventMiddleware {
 private enum UnreadSkippingReason: CustomStringConvertible {
     case channelIsMuted
     case authorIsMuted
+    case authorIsBlocked
     case messageIsOwn
     case messageIsSilent
     case messageIsThreadReply
@@ -283,6 +298,8 @@ private enum UnreadSkippingReason: CustomStringConvertible {
             return "Own messages do not affect unread counts"
         case .authorIsMuted:
             return "Message author is muted"
+        case .authorIsBlocked:
+            return "Message author is blocked"
         case .messageIsSilent:
             return "Silent messages do not affect unread counts"
         case .messageIsThreadReply:

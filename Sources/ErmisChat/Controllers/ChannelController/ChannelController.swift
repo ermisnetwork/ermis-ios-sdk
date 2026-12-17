@@ -203,6 +203,7 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
     private var messagesObserver: ListDatabaseObserverWrapper<ChatMessage, MessageDTO>?
     
     private var eventObservers: [EventObserver] = []
+    private var blockedUsersObserver: NSObjectProtocol?
     internal let connectionEventsController: EventsController
     private let syncQueue = DispatchQueue(label: "network.ermis.channel-sync")
     private var latestSyncInFlight = false
@@ -262,6 +263,14 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         setChannelObserver()
         setTopicObserver()
         setMessagesObserver()
+
+        blockedUsersObserver = NotificationCenter.default.addObserver(
+            forName: .ermisBlockedUsersDidChange,
+            object: client.databaseContainer,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleBlockedUsersDidChange()
+        }
         
         client.trackChannelController(self)
     }
@@ -1311,6 +1320,9 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
     }
     
     deinit {
+        if let blockedUsersObserver {
+            NotificationCenter.default.removeObserver(blockedUsersObserver)
+        }
         guard self.isJumpingToMessage, let cid = self.cid else { return }
         // When other active controllers for the same CID exist, only reset the
         // pagination boundaries so their message predicates are not incorrectly
@@ -1701,7 +1713,28 @@ private extension ChannelController {
         }()
     }
     
-    private func setMessagesObserver() {
+    private func handleBlockedUsersDidChange() {
+        guard state != .initialized, let cid = self.cid else { return }
+        guard BlockedUserFilter.isGroupChannelCid(cid.rawValue) else { return }
+
+        channelObserver?.refreshItem()
+        topicObserver?.refreshItems {}
+
+        setMessagesObserver(emitEmptyChangesOnInitialLoad: true)
+        do {
+            try messagesObserver?.startObserving()
+            if messagesObserver?.isBackground == false {
+                delegateCallback { [weak self] in
+                    guard let self else { return }
+                    $0.channelController(self, didUpdateMessages: [])
+                }
+            }
+        } catch {
+            log.error("Failed to reload messages observer after blocked users change: \(error)")
+        }
+    }
+
+    private func setMessagesObserver(emitEmptyChangesOnInitialLoad: Bool = false) {
         messagesObserver = { [weak self] in
             guard let self = self else {
                 log.warning("Callback called while self is nil")
@@ -1729,16 +1762,26 @@ private extension ChannelController {
                     pageSize: pageSize,
                     sortAscending: sortAscending,
                     deletedMessagesVisibility: deletedMessageVisibility ?? .alwaysHidden,
-                    shouldShowShadowedMessages: shouldShowShadowedMessages ?? false
+                    shouldShowShadowedMessages: shouldShowShadowedMessages ?? false,
+                    blockedUserIds: client.blockedUserIds,
+                    currentUserId: client.currentUserId
                 ),
                 itemCreator: { try $0.asModel() as ChatMessage }
             )
+            var suppressInitialInsertChanges = emitEmptyChangesOnInitialLoad
             observer.onDidChange = { [weak self] changes in
+                let effectiveChanges: [ListChange<ChatMessage>]
+                if suppressInitialInsertChanges {
+                    suppressInitialInsertChanges = false
+                    effectiveChanges = []
+                } else {
+                    effectiveChanges = changes
+                }
                 self?.delegateCallback {
                     guard let self = self else { return }
-                    log.debug("didUpdateMessages: \(changes.map(\.debugDescription))")
+                    log.debug("didUpdateMessages: \(effectiveChanges.map(\.debugDescription))")
                     
-                    $0.channelController(self, didUpdateMessages: changes)
+                    $0.channelController(self, didUpdateMessages: effectiveChanges)
                 }
             }
             return observer
