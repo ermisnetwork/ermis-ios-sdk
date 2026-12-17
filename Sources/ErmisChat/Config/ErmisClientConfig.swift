@@ -53,11 +53,27 @@ public struct E2eeMlsRolloutMetricObservation: Codable, Equatable, Sendable {
 }
 
 public struct E2eeMlsRolloutControls {
+    public static let defaultMaxDecryptWorkers: Int = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount - 1))
+
+    public static func clampedMaxDecryptWorkers(_ requested: Int) -> Int {
+        min(4, max(1, requested))
+    }
+
     public var historicalReplayEnabled: Bool
     public var partialWelcomeFallbackEnabled: Bool
     public var groupInfoRepairEnabled: Bool
     public var clientTelemetryEnabled: Bool
     public var epochArchiveEnabled: Bool
+    /// Bounded worker pool size for Wave 2 parallel multi-scope offline decryption (`1...4`).
+    /// Set to `1` as an instant runtime kill-switch back to strict single-worker serial decryption.
+    public var maxDecryptWorkers: Int {
+        didSet {
+            let clamped = Self.clampedMaxDecryptWorkers(maxDecryptWorkers)
+            if maxDecryptWorkers != clamped {
+                maxDecryptWorkers = clamped
+            }
+        }
+    }
     public var metricObserver: ((E2eeMlsRolloutMetricObservation) -> Void)?
 
     public init(
@@ -66,7 +82,8 @@ public struct E2eeMlsRolloutControls {
         groupInfoRepairEnabled: Bool = true,
         clientTelemetryEnabled: Bool = true,
         epochArchiveEnabled: Bool = false,
-        metricObserver: ((E2eeMlsRolloutMetricObservation) -> Void)? = nil
+        metricObserver: ((E2eeMlsRolloutMetricObservation) -> Void)? = nil,
+        maxDecryptWorkers: Int = E2eeMlsRolloutControls.defaultMaxDecryptWorkers
     ) {
         self.historicalReplayEnabled = historicalReplayEnabled
         self.partialWelcomeFallbackEnabled = partialWelcomeFallbackEnabled
@@ -74,6 +91,7 @@ public struct E2eeMlsRolloutControls {
         self.clientTelemetryEnabled = clientTelemetryEnabled
         self.epochArchiveEnabled = epochArchiveEnabled
         self.metricObserver = metricObserver
+        self.maxDecryptWorkers = Self.clampedMaxDecryptWorkers(maxDecryptWorkers)
     }
 }
 

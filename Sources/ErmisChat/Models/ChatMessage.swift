@@ -25,10 +25,16 @@ public struct ChatMessage {
 
     var encryptedMessageStateStore: EncryptedMessageStateStore? = nil
     var encryptedMessageStateKey: EncryptedMessageStateStore.Key? = nil
+    var persistedE2eeTerminalState: E2eeMessageTerminalState = .normal
 
     /// State is cipher-bound and transient; plaintext remains authoritative for display.
+    /// Option A terminal unavailability persisted on `MessageDTO` survives cold restarts
+    /// even when the in-memory `EncryptedMessageStateStore` is empty.
     public var encryptedMessageState: EncryptedMessageState? {
         guard isEncrypted else { return nil }
+        if persistedE2eeTerminalState == .terminalUnavailable {
+            return .unavailable
+        }
         guard let store = encryptedMessageStateStore, let key = encryptedMessageStateKey,
               let cid, let encryptedData,
               key == EncryptedMessageStateStore.Key(cid: cid.rawValue, id: id, ciphertext: encryptedData) else { return .encrypted }

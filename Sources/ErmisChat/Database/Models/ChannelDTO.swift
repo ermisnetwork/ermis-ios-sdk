@@ -3,6 +3,7 @@
 //
 
 import CoreData
+import CryptoKit
 import Foundation
 import ErmisShared
 
@@ -501,7 +502,16 @@ extension NSManagedObjectContext {
         // the incoming window (even if one or more newer realtime messages overlap the page).
         // Detaching the stale pre-gap window lets upward pagination backfill the missing
         // middle contiguously from the server without dropping older-page pagination results.
-        if dto.saveMessage, payload.messages.count > 1,
+        //
+        // No-Blank-Timeline Guard: if the incoming page consists solely of pending undecrypted
+        // E2EE ciphertexts while this channel already holds visible decrypted rows, keep the
+        // existing decrypted messages attached and do not advance `oldestMessageAt` past them
+        // before `scope_sync` commits the new plaintexts.
+        let preserveDecryptedTimeline = shouldPreserveExistingDecryptedMessages(
+            in: dto,
+            for: payload.messages
+        )
+        if dto.saveMessage, payload.messages.count > 1, !preserveDecryptedTimeline,
            let payloadOldest = payload.messages.min(by: { $0.createdAt < $1.createdAt }) {
             let existingRemote = dto.messages.filter { !$0.isLocalOnly }
             if !existingRemote.isEmpty {
@@ -559,7 +569,19 @@ extension NSManagedObjectContext {
             }
         }
 
-        dto.updateOldestMessageAt(payload: payload)
+        if preserveDecryptedTimeline {
+            let preservedOldest = dto.messages
+                .filter { !$0.isLocalOnly && $0.decryptedMessage != nil && !$0.isHardDeleted && $0.deletedAt == nil }
+                .map { $0.createdAt.bridgeDate }
+                .min()
+            let payloadOldest = payload.messages.map(\.createdAt).min()
+            let candidates = [dto.oldestMessageAt?.bridgeDate, preservedOldest, payloadOldest].compactMap { $0 }
+            if let floorOldest = candidates.min() {
+                dto.oldestMessageAt = floorOldest.bridgeDate
+            }
+        } else {
+            dto.updateOldestMessageAt(payload: payload)
+        }
         if shouldSavePinnedMessage {
             dto.pinnedMessages.removeAll()
             try (payload.pinnedMessages ?? []).forEach {
@@ -649,6 +671,59 @@ extension NSManagedObjectContext {
         let channel = ChannelDTO.load(cid: cid, context: self)
         channel?.composerUnsentContent = content?.asDTO(context: self,
                                                         projectId: cid.projectId)
+    }
+
+    /// No-Blank-Timeline Guard: returns `true` when `channelDTO` already holds visible decrypted
+    /// messages while every incoming message in `incomingMessages` is a pending undecrypted E2EE
+    /// ciphertext (hidden under Option A until `scope_sync` commits plaintext).
+    func shouldPreserveExistingDecryptedMessages(
+        in channelDTO: ChannelDTO,
+        for incomingMessages: [MessagePayload]
+    ) -> Bool {
+        guard !incomingMessages.isEmpty else { return false }
+        let hasExistingDecrypted = channelDTO.messages.contains {
+            !$0.isLocalOnly
+                && $0.decryptedMessage != nil
+                && !$0.isHardDeleted
+                && $0.deletedAt == nil
+        }
+        guard hasExistingDecrypted else { return false }
+
+        let encryptedPayloads = incomingMessages.filter {
+            $0.encryptedData != nil
+                && $0.deletedAt == nil
+                && $0.type != .deleted
+                && $0.type != .system
+        }
+        guard encryptedPayloads.count == incomingMessages.count else { return false }
+
+        let incomingIds = Set(encryptedPayloads.map(\.id))
+        let existingById: [String: MessageDTO] = channelDTO.messages
+            .filter { incomingIds.contains($0.id) }
+            .reduce(into: [:]) { result, dto in
+                result[dto.id] = dto
+            }
+        let existingDecrypts = (try? MessageDecryptDTO.load(messageIds: incomingIds, context: self)) ?? [:]
+
+        for message in encryptedPayloads {
+            if let existing = existingById[message.id] {
+                if existing.e2eeTerminalState == .terminalUnavailable {
+                    return false
+                }
+                if existing.decryptedMessage != nil {
+                    return false
+                }
+            }
+            if let cipherBytes = message.encryptedData,
+               let decrypt = existingDecrypts[message.id] {
+                let hash = Data(SHA256.hash(data: Data(cipherBytes)))
+                if decrypt.ciphertextHash == nil || decrypt.ciphertextHash == hash {
+                    return false
+                }
+            }
+        }
+
+        return true
     }
 }
 

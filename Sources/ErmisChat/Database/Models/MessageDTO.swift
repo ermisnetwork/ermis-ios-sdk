@@ -18,6 +18,18 @@ extension ReactionString {
     }
 }
 
+/// Persisted Option A E2EE display-state classifier on `MessageDTO`.
+///
+/// - `normal` (`0`): Plaintext, already decrypted, or pending undecrypted E2EE ciphertext
+///   (hidden by `NSFetchedResultsController` while `encryptedData != nil && decryptedMessage == nil`).
+/// - `terminalUnavailable` (`1`): Deterministically unrecoverable E2EE message (pre-join history,
+///   past-epoch beyond retention, or forward-secrecy consumed) shown by FRC as unavailable even
+///   across cold restarts.
+enum E2eeMessageTerminalState: Int16 {
+    case normal = 0
+    case terminalUnavailable = 1
+}
+
 @objc(MessageDTO)
 class MessageDTO: NSManagedObject {
     @NSManaged fileprivate var localMessageStateRaw: String?
@@ -26,6 +38,7 @@ class MessageDTO: NSManagedObject {
     @NSManaged var cid: String?
     @NSManaged var text: String
     @NSManaged var encryptedData: Data?
+    @NSManaged var e2eeTerminalStateRaw: Int16
     @NSManaged var mlsEpoch: Int64
     @NSManaged var mlsGroupGeneration: Int64
     @NSManaged var standardEventSequence: String?
@@ -129,7 +142,7 @@ class MessageDTO: NSManagedObject {
     }
 
     /// Makes sure the `defaultSortingKey` value is computed and set.
-    fileprivate func prepareDefaultSortKeyIfNeeded() {
+    func prepareDefaultSortKeyIfNeeded() {
         let newSortingKey = locallyCreatedAt ?? createdAt
         if defaultSortingKey != newSortingKey {
             defaultSortingKey = newSortingKey
@@ -254,6 +267,17 @@ class MessageDTO: NSManagedObject {
         ])
     }
 
+    /// Option A visibility gate: hides pending undecrypted E2EE rows while showing plaintext,
+    /// decrypted E2EE messages, terminally unavailable E2EE messages (`e2eeTerminalStateRaw == 1`),
+    /// deleted/system messages, and local pending-send messages.
+    private static func visibleE2eeMessagesPredicate() -> NSPredicate {
+        NSPredicate(
+            format: "encryptedData == nil OR decryptedMessage != nil OR e2eeTerminalStateRaw == 1 OR deletedAt != nil OR type == %@ OR type == %@ OR localMessageStateRaw != nil",
+            MessageType.deleted.rawValue,
+            MessageType.system.rawValue
+        )
+    }
+
     /// Returns predicate for the channel preview message.
     private static func previewMessagePredicate(cid: String, includeShadowedMessages: Bool) -> NSPredicate {
         NSCompoundPredicate(andPredicateWithSubpredicates: [
@@ -317,7 +341,8 @@ class MessageDTO: NSManagedObject {
             nonTruncatedMessagesPredicate(),
             ignoreOlderMessagesPredicate,
             ignoreNotEndedCallMessagesPredicate,
-            deletedMessagesPredicate(deletedMessagesVisibility: deletedMessagesVisibility)
+            deletedMessagesPredicate(deletedMessagesVisibility: deletedMessagesVisibility),
+            visibleE2eeMessagesPredicate()
         ]
 
         if filterNewerMessages {
@@ -357,7 +382,8 @@ class MessageDTO: NSManagedObject {
             shouldShowInsideThread,
             ignoreNewerRepliesPredicate,
             deletedMessagesPredicate(deletedMessagesVisibility: deletedMessagesVisibility),
-            nonTruncatedMessagesPredicate()
+            nonTruncatedMessagesPredicate(),
+            visibleE2eeMessagesPredicate()
         ]
 
         if !shouldShowShadowedMessages {
@@ -495,6 +521,16 @@ class MessageDTO: NSManagedObject {
         load(by: id, context: context).first
     }
 
+    /// Fetches multiple `MessageDTO` rows in a single Core Data `IN %@` query.
+    static func load(ids: Set<String>, context: NSManagedObjectContext) throws -> [String: MessageDTO] {
+        guard !ids.isEmpty else { return [:] }
+        let request = NSFetchRequest<MessageDTO>(entityName: MessageDTO.entityName)
+        request.predicate = NSPredicate(format: "id IN %@", Array(ids))
+        return try context.fetch(request).reduce(into: [:]) { result, dto in
+            result[dto.id] = dto
+        }
+    }
+
     static func loadOrCreate(id: String, context: NSManagedObjectContext, cache: PreWarmedCache?) -> MessageDTO {
         if let cachedObject = cache?.model(for: id, context: context, type: MessageDTO.self) {
             return cachedObject
@@ -619,6 +655,23 @@ extension MessageDTO {
     var localMessageState: LocalMessageState? {
         get { localMessageStateRaw.flatMap(LocalMessageState.init(rawValue:)) }
         set { localMessageStateRaw = newValue?.rawValue }
+    }
+
+    /// Typed Option A E2EE terminal display state persisted in Core Data Model v10.
+    var e2eeTerminalState: E2eeMessageTerminalState {
+        get { E2eeMessageTerminalState(rawValue: e2eeTerminalStateRaw) ?? .normal }
+        set { e2eeTerminalStateRaw = newValue.rawValue }
+    }
+
+    /// True while this row is a received E2EE ciphertext waiting for decryption (hidden by Option A).
+    var isPendingEncryptedE2ee: Bool {
+        encryptedData != nil
+            && decryptedMessage == nil
+            && e2eeTerminalState != .terminalUnavailable
+            && deletedAt == nil
+            && type != MessageType.deleted.rawValue
+            && type != MessageType.system.rawValue
+            && localMessageStateRaw == nil
     }
 
     /// Invalidates the exact MLS network intent when the user creates another edit generation.
@@ -781,12 +834,17 @@ extension NSManagedObjectContext: MessageDatabaseSession {
         dto.text = payload.text
         if payload.encryptedData == nil, let sequence = payload.canonicalEventSequence { dto.standardEventSequence = String(sequence) }
         if let encryptedData = payload.encryptedData {
-            dto.encryptedData = Data(encryptedData)
+            let incomingCiphertext = Data(encryptedData)
+            if dto.encryptedData != incomingCiphertext {
+                dto.e2eeTerminalStateRaw = E2eeMessageTerminalState.normal.rawValue
+            }
+            dto.encryptedData = incomingCiphertext
             dto.mlsEpoch = Int64(payload.mlsEpoch ?? 0)
             dto.mlsGroupGeneration = Int64(payload.groupGeneration)
         } else if dto.encryptedData == nil {
             // A partial projection can update presentation metadata without replacing
             // the ciphertext. Its missing MLS fields must not reset the bound epoch.
+            dto.e2eeTerminalStateRaw = E2eeMessageTerminalState.normal.rawValue
             dto.mlsEpoch = Int64(payload.mlsEpoch ?? 0)
             dto.mlsGroupGeneration = Int64(payload.groupGeneration)
         }
@@ -795,6 +853,11 @@ extension NSManagedObjectContext: MessageDatabaseSession {
            let existingDecrypt = MessageDecryptDTO.load(messageId: payload.id, context: self),
            existingDecrypt.ciphertextHash == Data(SHA256.hash(data: ciphertext)) {
             existingDecrypt.message = dto
+            dto.decryptedMessage = existingDecrypt
+            dto.e2eeTerminalStateRaw = E2eeMessageTerminalState.normal.rawValue
+            if dto.text.isEmpty {
+                dto.text = existingDecrypt.text
+            }
         }
         dto.createdAt = payload.createdAt.bridgeDate
         dto.updatedAt = payload.updatedAt.bridgeDate
@@ -979,9 +1042,19 @@ extension NSManagedObjectContext: MessageDatabaseSession {
                 if existingDecrypt.ciphertextHash == nil
                     || existingDecrypt.ciphertextHash == Data(SHA256.hash(data: encryptedData)) {
                     dto.decryptedMessage = existingDecrypt
+                    existingDecrypt.message = dto
+                    dto.e2eeTerminalStateRaw = E2eeMessageTerminalState.normal.rawValue
+                    if dto.text.isEmpty {
+                        dto.text = existingDecrypt.text
+                    }
                 }
             } else if channelDTO.isE2eeEnabled, dto.type == MessageType.regular.rawValue {
                 dto.decryptedMessage = existingDecrypt
+                existingDecrypt.message = dto
+                dto.e2eeTerminalStateRaw = E2eeMessageTerminalState.normal.rawValue
+                if dto.text.isEmpty {
+                    dto.text = existingDecrypt.text
+                }
             }
         }
 
@@ -1300,6 +1373,7 @@ private extension ChatMessage {
         cid = try? dto.cid.map { try ChannelId(cid: $0) }
         text = dto.text
         encryptedData = dto.encryptedData
+        persistedE2eeTerminalState = dto.e2eeTerminalState
         if let ciphertext = dto.encryptedData, let routeCid = dto.cid,
            let coordinator = dto.managedObjectContext?.persistentStoreCoordinator {
             encryptedMessageStateStore = coordinator.encryptedMessageStates

@@ -576,7 +576,19 @@ extension DatabaseSession {
             let incomingCreatedAt = incomingMessage?.createdAt.bridgeDate ?? .distantPast
             let currentPreviewCreatedAt = channelDTO.previewMessage?.createdAt.bridgeDate ?? .distantPast
             if incomingCreatedAt > currentPreviewCreatedAt, let incomingMessage {
-                channelDTO.previewMessage = incomingMessage
+                let isEligiblePreview: Bool
+                if let context = self as? NSManagedObjectContext {
+                    isEligiblePreview = MessageDTO.isEligibleChannelPreview(
+                        incomingMessage,
+                        cid: cid.rawValue,
+                        context: context
+                    )
+                } else {
+                    isEligiblePreview = !incomingMessage.isPendingEncryptedE2ee
+                }
+                if isEligiblePreview {
+                    channelDTO.previewMessage = incomingMessage
+                }
                 channelDTO.lastMessageAt = incomingCreatedAt.bridgeDate
             }
         case .messageUpdated:

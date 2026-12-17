@@ -133,8 +133,15 @@ class ChannelUpdater: Worker {
                 onChannelCreated?(payload.channel.cid)
 
                 database?.write { session in
+                    var preserveDecryptedTimeline = false
                     if let channelDTO = session.channel(cid: payload.channel.cid) {
-                        if didJumpToMessage || didLoadFirstPage {
+                        if didLoadFirstPage && !didJumpToMessage {
+                            preserveDecryptedTimeline = (session as? NSManagedObjectContext)?
+                                .shouldPreserveExistingDecryptedMessages(in: channelDTO, for: payload.messages) ?? false
+                            if !preserveDecryptedTimeline {
+                                channelDTO.cleanAllMessagesExcludingLocalOnly()
+                            }
+                        } else if didJumpToMessage || didLoadFirstPage {
                             channelDTO.cleanAllMessagesExcludingLocalOnly()
                         }
                     }
@@ -143,7 +150,20 @@ class ChannelUpdater: Worker {
                                                                  query: nil,
                                                                  cache: nil,
                                                                  shouldSavePinnedMessage: true)
-                    updatedChannel.oldestMessageAt = self.paginationState.oldestMessageAt?.bridgeDate
+                    if preserveDecryptedTimeline {
+                        let preservedOldest = updatedChannel.messages
+                            .filter { !$0.isLocalOnly && $0.decryptedMessage != nil && !$0.isHardDeleted && $0.deletedAt == nil }
+                            .map { $0.createdAt.bridgeDate }
+                            .min()
+                        let candidates = [
+                            updatedChannel.oldestMessageAt?.bridgeDate,
+                            preservedOldest,
+                            self.paginationState.oldestMessageAt
+                        ].compactMap { $0 }
+                        updatedChannel.oldestMessageAt = candidates.min()?.bridgeDate
+                    } else {
+                        updatedChannel.oldestMessageAt = self.paginationState.oldestMessageAt?.bridgeDate
+                    }
                     updatedChannel.newestMessageAt = self.paginationState.newestMessageAt?.bridgeDate
 
                 } completion: { error in

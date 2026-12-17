@@ -132,11 +132,6 @@ final class MlsLkgBackupStore {
             } else {
                 try FileManager.default.moveItem(at: stagingURL, to: targetURL)
             }
-
-            guard let promoted = parseAndVerify(at: targetURL),
-                  promoted.snapshotSha256 == checksum else {
-                return false
-            }
             return true
         } catch {
             return false

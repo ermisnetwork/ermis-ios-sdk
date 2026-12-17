@@ -50,6 +50,44 @@ final class E2eeInboxEventDTO: NSManagedObject {
         return try context.fetch(request).first
     }
 
+    static func load(
+        accountId: String,
+        scopeCid: String,
+        eventIds: [String],
+        context: NSManagedObjectContext
+    ) throws -> [String: E2eeInboxEventDTO] {
+        guard !eventIds.isEmpty else { return [:] }
+        let request = NSFetchRequest<E2eeInboxEventDTO>(entityName: entityName)
+        request.predicate = NSPredicate(
+            format: "accountId == %@ AND scopeCid == %@ AND eventId IN %@",
+            accountId,
+            scopeCid,
+            eventIds
+        )
+        return try context.fetch(request).reduce(into: [:]) { result, dto in
+            result[dto.eventId] = dto
+        }
+    }
+
+    @discardableResult
+    static func insertNew(
+        accountId: String,
+        scopeCid: String,
+        envelope: E2eSyncEventEnvelope,
+        context: NSManagedObjectContext
+    ) -> E2eeInboxEventDTO {
+        let event = NSEntityDescription.insertNewObject(forEntityName: entityName, into: context) as! E2eeInboxEventDTO
+        event.accountId = accountId
+        event.scopeCid = scopeCid
+        event.eventId = envelope.eventId
+        event.createdAt = envelope.createdAt.bridgeDate
+        event.rawEnvelope = envelope.rawEnvelope
+        event.plaintextPersisted = false
+        event.mlsStatePersisted = false
+        event.protocolTargetEpoch = -1
+        return event
+    }
+
     static func loadPending(
         accountId: String,
         scopeCid: String,
