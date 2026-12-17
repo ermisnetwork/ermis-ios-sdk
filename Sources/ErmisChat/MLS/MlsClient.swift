@@ -61,8 +61,25 @@ public class MlsClient {
 
     var archiveCaptureHandler: ((String, UInt64, Group, String) -> Void)?
     private var archiveScopesByGroupId: [Data: (String, UInt64)] = [:]
+    private var groupEpochCache: [String: UInt64] = [:]
+    private let providerStateLock = NSRecursiveLock()
+
+    private func recordGroupEpoch(cid: String, epoch: UInt64) {
+        providerStateLock.lock()
+        groupEpochCache[cid] = epoch
+        providerStateLock.unlock()
+    }
+
+    private func invalidateGroupEpoch(cid: String) {
+        providerStateLock.lock()
+        groupEpochCache.removeValue(forKey: cid)
+        providerStateLock.unlock()
+    }
     private func captureArchive(_ group: Group, role: String = "primary") {
-        guard let scope = archiveScopesByGroupId[group.groupId()] else { return }
+        providerStateLock.lock()
+        let scope = archiveScopesByGroupId[group.groupId()]
+        providerStateLock.unlock()
+        guard let scope else { return }
         archiveCaptureHandler?(scope.0, scope.1, group, role)
     }
 
@@ -278,10 +295,14 @@ public class MlsClient {
         lkgOwnerFence = nil
         providerDatabaseCleanupURLs = []
         currentProviderMigrationMarkerKey = nil
+        providerStateLock.lock()
         generationProviders = [:]
         generationIdentities = [:]
         providerContextByGroupId = [:]
         externalJoinCandidateContexts = [:]
+        archiveScopesByGroupId = [:]
+        groupEpochCache = [:]
+        providerStateLock.unlock()
         providerScopeLeases = []
     }
 
@@ -304,10 +325,13 @@ public class MlsClient {
                 identity = nil
                 self.userId = nil
                 providerDatabaseURL = nil
+                providerStateLock.lock()
                 generationProviders = [:]
                 generationIdentities = [:]
                 providerContextByGroupId = [:]
                 externalJoinCandidateContexts = [:]
+                archiveScopesByGroupId = [:]
+                providerStateLock.unlock()
                 providerScopeLeases = []
                 hasSetup = false
             }
@@ -323,10 +347,14 @@ public class MlsClient {
         lkgOwnerFence = nil
         providerDatabaseCleanupURLs = []
         currentProviderMigrationMarkerKey = nil
+        providerStateLock.lock()
         generationProviders = [:]
         generationIdentities = [:]
         providerContextByGroupId = [:]
         externalJoinCandidateContexts = [:]
+        archiveScopesByGroupId = [:]
+        groupEpochCache = [:]
+        providerStateLock.unlock()
 
         self.userId = userId
         guard let storageRoot = storageFolderURL ?? Self.defaultStorageFolderURL() else {
@@ -518,10 +546,14 @@ public class MlsClient {
         lkgOwnerFence = nil
         providerDatabaseCleanupURLs = []
         currentProviderMigrationMarkerKey = nil
+        providerStateLock.lock()
         generationProviders = [:]
         generationIdentities = [:]
         providerContextByGroupId = [:]
         externalJoinCandidateContexts = [:]
+        archiveScopesByGroupId = [:]
+        groupEpochCache = [:]
+        providerStateLock.unlock()
 
         for databaseURL in databaseURLs {
             for suffix in ["", "-wal", "-shm"] {
@@ -638,13 +670,17 @@ public class MlsClient {
         }
 
         let group = try Group.createWithCid(provider: provider, founder: identity, cid: cid)
+        providerStateLock.lock()
         archiveScopesByGroupId[group.groupId()] = (cid, 0)
+        providerStateLock.unlock()
         return group
     }
 
     private func generationContext(
         for marker: GroupGenerationMarker?
     ) throws -> (provider: Provider, identity: Identity) {
+        providerStateLock.lock()
+        defer { providerStateLock.unlock() }
         guard let providerPath = marker?.providerPath else {
             guard let provider else { throw ClientError.MlsNoProviderError() }
             guard let identity else { throw ClientError.MlsNoIdentityError() }
@@ -665,6 +701,8 @@ public class MlsClient {
     }
 
     private func generationProvider(for marker: GroupGenerationMarker?) throws -> Provider {
+        providerStateLock.lock()
+        defer { providerStateLock.unlock() }
         guard let providerPath = marker?.providerPath else {
             guard let provider else { throw ClientError.MlsNoProviderError() }
             return provider
@@ -678,6 +716,8 @@ public class MlsClient {
     }
 
     private func generationContext(for group: Group) throws -> (provider: Provider, identity: Identity) {
+        providerStateLock.lock()
+        defer { providerStateLock.unlock() }
         if let context = externalJoinCandidateContexts.values.first(where: { $0.group === group }) { return (context.provider, context.identity) }
         if let providerPath = providerContextByGroupId[group.groupId()] {
             return try generationContext(
@@ -696,6 +736,8 @@ public class MlsClient {
     }
 
     private func generationProvider(for group: Group) throws -> Provider {
+        providerStateLock.lock()
+        defer { providerStateLock.unlock() }
         if let context = externalJoinCandidateContexts.values.first(where: { $0.group === group }) { return context.provider }
         if let providerPath = providerContextByGroupId[group.groupId()] {
             return try generationProvider(
@@ -714,8 +756,11 @@ public class MlsClient {
     }
 
     private func activeProviderPath(for group: Group, cid: String) -> String? {
-        if let path = providerContextByGroupId[group.groupId()] {
-            return path
+        providerStateLock.lock()
+        let cachedPath = providerContextByGroupId[group.groupId()]
+        providerStateLock.unlock()
+        if let cachedPath {
+            return cachedPath
         }
         if let path = loadGenerationMarker(cid: cid)?.providerPath {
             return path
@@ -745,7 +790,9 @@ public class MlsClient {
     func rollbackReceiveCheckpointIfSafe(cid: String, group: Group) -> Bool {
         guard let store = receiveCheckpointStore,
               let path = activeProviderPath(for: group, cid: cid) else { return false }
-        return store.rollbackIfSafe(cid: cid, expectedGroupId: group.groupId(), expectedProviderPath: path)
+        let rolledBack = store.rollbackIfSafe(cid: cid, expectedGroupId: group.groupId(), expectedProviderPath: path)
+        if rolledBack { invalidateGroupEpoch(cid: cid) }
+        return rolledBack
     }
 
     @discardableResult
@@ -758,6 +805,7 @@ public class MlsClient {
             expectedGroupId: pending.groupId,
             expectedProviderPath: activePath
         )
+        if rolledBack { invalidateGroupEpoch(cid: cid) }
         if rolledBack {
             log.warning(
                 "mls_receive_checkpoint stage=crash_recovery rolled_back=true epoch=\(pending.epoch)",
@@ -832,6 +880,7 @@ public class MlsClient {
             checkpointStore.restoreGroupSnapshotData(providerPath: providerPath, groupId: groupId, payload: snapshotBytes)
         }
         if result.restored {
+            invalidateGroupEpoch(cid: cid)
             log.warning(
                 "mls_telemetry event=lkg_rollback_restored reason=\(reason) trigger=\(result.trigger ?? "unknown") cid=\(cid) epoch=\(result.epoch ?? 0)",
                 subsystems: .mls
@@ -854,7 +903,9 @@ public class MlsClient {
         guard let provider else { throw ClientError.MlsNoProviderError() }
         guard let identity else { throw ClientError.MlsNoIdentityError() }
         let group = try Group.createWithGroupId(provider: provider, founder: identity, groupId: groupId)
+        providerStateLock.lock()
         archiveScopesByGroupId[group.groupId()] = (cid, generation)
+        providerStateLock.unlock()
         return group
     }
 
@@ -933,9 +984,11 @@ public class MlsClient {
               candidateURL.deletingLastPathComponent().lastPathComponent == "rebootstrap" else {
             throw ClientError.Unexpected("Refusing to remove an untrusted candidate path.")
         }
+        providerStateLock.lock()
         generationProviders.removeValue(forKey: providerPath)
         generationIdentities.removeValue(forKey: providerPath)
         providerContextByGroupId = providerContextByGroupId.filter { $0.value != providerPath }
+        providerStateLock.unlock()
         for suffix in ["", "-wal", "-shm"] {
             let url = URL(fileURLWithPath: candidateURL.path + suffix)
             if FileManager.default.fileExists(atPath: url.path) {
@@ -982,7 +1035,9 @@ public class MlsClient {
         guard group.epoch() == candidate.epoch, group.isOperational() else {
             throw ClientError.Unexpected("Activated MLS rebootstrap candidate is not usable.")
         }
+        providerStateLock.lock()
         providerContextByGroupId[candidate.groupId] = candidate.providerPath
+        providerStateLock.unlock()
         try saveGenerationMarker(marker)
     }
 
@@ -996,18 +1051,19 @@ public class MlsClient {
         let group: Group
         if let marker, marker.generation > 0, let groupId = marker.groupId {
             group = try Group.loadFromStorageWithGroupId(provider: context.provider, groupId: groupId)
-            if let providerPath = marker.providerPath {
-                providerContextByGroupId[groupId] = providerPath
-            }
         } else {
             group = try Group.loadFromStorage(provider: context.provider, cid: cid)
         }
+        let groupId = group.groupId()
+        providerStateLock.lock()
         if let providerPath = marker?.providerPath {
-            providerContextByGroupId[group.groupId()] = providerPath
+            providerContextByGroupId[groupId] = providerPath
         } else {
-            providerContextByGroupId.removeValue(forKey: group.groupId())
+            providerContextByGroupId.removeValue(forKey: groupId)
         }
-        archiveScopesByGroupId[group.groupId()] = (cid, marker?.generation ?? 0)
+        archiveScopesByGroupId[groupId] = (cid, marker?.generation ?? 0)
+        groupEpochCache[cid] = group.epoch()
+        providerStateLock.unlock()
         return group
     }
 
@@ -1020,7 +1076,9 @@ public class MlsClient {
         let context = try generationContext(for: marker)
         let group = try Group.loadFromStorageWithGroupId(provider: context.provider, groupId: groupId)
         if let providerPath = marker.providerPath {
+            providerStateLock.lock()
             providerContextByGroupId[groupId] = providerPath
+            providerStateLock.unlock()
         }
         return group
     }
@@ -1092,7 +1150,14 @@ public class MlsClient {
         try writeRecoveryCheckpoint(encoded, key: historicalKey)
         try writeRecoveryCheckpoint(encoded, key: key)
         userDefaults.set(encoded, forKey: key); userDefaults.set(encoded, forKey: historicalKey)
-        if let groupId = marker.groupId { archiveScopesByGroupId[groupId] = (marker.cid, marker.generation) }
+        if let groupId = marker.groupId {
+            providerStateLock.lock()
+            archiveScopesByGroupId[groupId] = (marker.cid, marker.generation)
+            groupEpochCache.removeValue(forKey: marker.cid)
+            providerStateLock.unlock()
+        } else {
+            invalidateGroupEpoch(cid: marker.cid)
+        }
     }
 
     private func saveActiveGenerationMarker(_ marker: GroupGenerationMarker) throws {
@@ -1103,6 +1168,7 @@ public class MlsClient {
         let encoded = try JSONEncoder().encode(marker)
         try writeRecoveryCheckpoint(encoded, key: key)
         userDefaults.set(encoded, forKey: key)
+        invalidateGroupEpoch(cid: marker.cid)
     }
 
     private func retiredLegacyMarker(_ marker: GroupGenerationMarker, epoch: UInt64? = nil) -> GroupGenerationMarker {
@@ -1133,7 +1199,9 @@ public class MlsClient {
             let url = try recoveryCheckpointURL(key: key)
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
         } catch { return false }
+        providerStateLock.lock()
         externalJoinCandidateContexts.removeValue(forKey: cid)
+        providerStateLock.unlock()
         userDefaults.removeObject(forKey: key)
         return true
     }
@@ -1155,11 +1223,20 @@ public class MlsClient {
 
     /// Presentation-only read of an already open provider, without candidate activation or hydration.
     func localGroupEpoch(cid: String) -> UInt64? {
+        providerStateLock.lock()
+        if let cached = groupEpochCache[cid] {
+            providerStateLock.unlock()
+            return cached
+        }
+        providerStateLock.unlock()
+
         let marker = loadGenerationMarker(cid: cid)
         if let marker, marker.status != "active" { return nil }
         let installedProvider: Provider?
         if let path = marker?.providerPath {
+            providerStateLock.lock()
             installedProvider = generationProviders[path]
+            providerStateLock.unlock()
         } else {
             installedProvider = provider
         }
@@ -1170,7 +1247,11 @@ public class MlsClient {
         } else {
             group = try? Group.loadFromStorage(provider: installedProvider, cid: cid)
         }
-        return group?.epoch()
+        if let epoch = group?.epoch() {
+            recordGroupEpoch(cid: cid, epoch: epoch)
+            return epoch
+        }
+        return nil
     }
 
     func isGroupLoaded(cid: String) -> Bool {
@@ -1609,11 +1690,61 @@ public class MlsClient {
         )
     }
 
+    /// Lock-free (w.r.t. global `Provider` mutex) batch application decryption executed by
+    /// `MlsParallelSyncScheduler` Stage A workers while holding the group's per-scope lease.
+    func decryptApplicationBatchDeferred(
+        ciphertexts: [Data],
+        in group: Group
+    ) throws -> MlsBatchDecryptResult {
+        try MlsParallelSyncScheduler.decryptApplicationBatchDeferred(
+            group: group,
+            ciphertexts: ciphertexts
+        )
+    }
+
     func saveState(of group: Group) throws {
         assertMutationExecutor()
         let provider = try generationProvider(for: group)
         try group.saveState(provider: provider)
+        providerStateLock.lock()
+        if let cid = archiveScopesByGroupId[group.groupId()]?.0 {
+            groupEpochCache[cid] = group.epoch()
+        }
+        providerStateLock.unlock()
         captureArchive(group)
+    }
+
+    /// Persists multiple mutated MLS groups in ONE SQLite WAL `SAVEPOINT` per owning `Provider`
+    /// via `Provider.saveGroupStatesBatch(groups:)`. Must execute on `MlsMutationExecutor` (Stage B).
+    func saveStatesBatch(of groups: [Group]) throws {
+        assertMutationExecutor()
+        guard !groups.isEmpty else { return }
+        if groups.count == 1, let only = groups.first {
+            try saveState(of: only)
+            return
+        }
+        var buckets: [(provider: Provider, groups: [Group])] = []
+        for group in groups {
+            let owningProvider = try generationProvider(for: group)
+            if let idx = buckets.firstIndex(where: { $0.provider === owningProvider }) {
+                buckets[idx].groups.append(group)
+            } else {
+                buckets.append((owningProvider, [group]))
+            }
+        }
+        for bucket in buckets {
+            try bucket.provider.saveGroupStatesBatch(groups: bucket.groups)
+            providerStateLock.lock()
+            for group in bucket.groups {
+                if let cid = archiveScopesByGroupId[group.groupId()]?.0 {
+                    groupEpochCache[cid] = group.epoch()
+                }
+            }
+            providerStateLock.unlock()
+            for group in bucket.groups {
+                captureArchive(group)
+            }
+        }
     }
 
     /// Processes an MLS protocol message and preserves its type plus before/after epoch metadata.
@@ -1844,7 +1975,9 @@ public class MlsClient {
                 )
             )
         }
+        providerStateLock.lock()
         archiveScopesByGroupId[group.groupId()] = (cid, generation)
+        providerStateLock.unlock()
         captureArchive(group)
         return group
     }
@@ -1902,11 +2035,15 @@ public class MlsClient {
         var joinResult: ExternalJoinResult?
         defer {
             if !committed {
+                providerStateLock.lock()
                 generationProviders.removeValue(forKey: path)
                 generationIdentities.removeValue(forKey: path)
                 if let candidate, externalJoinCandidateContexts[cid]?.provider === candidate {
-                    externalJoinCandidateContexts.removeValue(forKey: cid)
+                    providerStateLock.lock()
+        externalJoinCandidateContexts.removeValue(forKey: cid)
+        providerStateLock.unlock()
                 }
+                providerStateLock.unlock()
                 joinResult = nil
                 candidateIdentity = nil
                 candidate = nil
@@ -1935,9 +2072,11 @@ public class MlsClient {
             throw ClientError.Unexpected("External recovery GroupInfo epoch mismatch.")
         }
         try result.group.saveState(provider: createdCandidate)
+        providerStateLock.lock()
         generationProviders[path] = createdCandidate
         generationIdentities[path] = createdIdentity
         externalJoinCandidateContexts[cid] = (result.group, createdCandidate, createdIdentity)
+        providerStateLock.unlock()
         var checkpoint = GroupGenerationMarker(cid: cid, generation: generation,
             groupId: result.group.groupId(), epoch: result.group.epoch(), status: "external_join_prepared",
             operationId: nil, providerPath: path)
@@ -1980,7 +2119,11 @@ public class MlsClient {
         }
         try saveGenerationMarker(.init(cid: cid, generation: expected.generation, groupId: expected.groupId,
             epoch: expected.epoch, status: "active", operationId: nil, providerPath: expected.providerPath))
-        if let path = expected.providerPath { providerContextByGroupId[group.groupId()] = path }
+        if let path = expected.providerPath {
+            providerStateLock.lock()
+            providerContextByGroupId[group.groupId()] = path
+            providerStateLock.unlock()
+        }
     }
 
     func finishExternalJoinCandidate(cid: String, expected: GroupGenerationMarker) throws {
@@ -1998,7 +2141,9 @@ public class MlsClient {
             let groupId = marker.groupId else { return nil }
         let context = try generationContext(for: marker)
         let group = try Group.loadFromStorageWithGroupId(provider: context.provider, groupId: groupId)
+        providerStateLock.lock()
         externalJoinCandidateContexts[cid] = (group, context.provider, context.identity)
+        providerStateLock.unlock()
         return ExternalJoinResult(group: group, commit: commit)
     }
 
@@ -2008,6 +2153,7 @@ public class MlsClient {
     
     func deleteGroup(cid: String) throws {
         assertMutationExecutor()
+        invalidateGroupEpoch(cid: cid)
         let marker = loadGenerationMarker(cid: cid)
         receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: marker?.groupId)
         var deletedEpoch: UInt64?

@@ -90,7 +90,33 @@ extension NSManagedObjectContext: E2eDatabaseSession {
         messageId: String,
         ciphertextHash: Data?
     ) throws -> MessageDecryptDTO {
-        let parent = message(id: messageId)
+        try saveMessageDecrypt(
+            payload: payload,
+            messageId: messageId,
+            ciphertextHash: ciphertextHash,
+            prefetchedMessages: nil,
+            prefetchedDecrypts: nil,
+            promotePreview: true
+        )
+    }
+
+    /// Creates or updates a `MessageDecryptDTO` from a decrypted `E2ePayload`, optionally reusing
+    /// bulk-prefetched `MessageDTO` / `MessageDecryptDTO` maps to eliminate per-item Core Data fetches.
+    @discardableResult
+    func saveMessageDecrypt(
+        payload: E2ePayload,
+        messageId: String,
+        ciphertextHash: Data?,
+        prefetchedMessages: [String: MessageDTO]?,
+        prefetchedDecrypts: [String: MessageDecryptDTO]?,
+        promotePreview: Bool = true
+    ) throws -> MessageDecryptDTO {
+        let parent: MessageDTO?
+        if let prefetchedMessages {
+            parent = prefetchedMessages[messageId]
+        } else {
+            parent = message(id: messageId)
+        }
         let currentHash = parent?.encryptedData.map { Data(SHA256.hash(data: $0)) }
         if let ciphertextHash {
             guard parent?.deletedAt == nil, parent?.isHardDeleted != true, parent?.type != "deleted",
@@ -98,7 +124,21 @@ extension NSManagedObjectContext: E2eDatabaseSession {
                 throw E2eCachedAttachmentsError.staleCiphertext
             }
         }
-        let dto = MessageDecryptDTO.loadOrCreate(messageId: messageId, context: self)
+        let dto: MessageDecryptDTO
+        if let prefetchedDecrypts {
+            if let existing = prefetchedDecrypts[messageId] {
+                dto = existing
+            } else {
+                let inserted = NSEntityDescription.insertNewObject(
+                    forEntityName: MessageDecryptDTO.entityName,
+                    into: self
+                ) as! MessageDecryptDTO
+                inserted.messageId = messageId
+                dto = inserted
+            }
+        } else {
+            dto = MessageDecryptDTO.loadOrCreate(messageId: messageId, context: self)
+        }
         // Draft/intent staging can be unbound; it cannot replace a proof for the
         // current durable ciphertext. A new ciphertext is still allowed to stage.
         if ciphertextHash == nil, let savedHash = dto.ciphertextHash, savedHash == currentHash {
@@ -123,13 +163,61 @@ extension NSManagedObjectContext: E2eDatabaseSession {
             dto.attachmentsData = nil
         }
 
-        // Link to the parent MessageDTO so CoreData propagates the change
-        // and NSFetchedResultsController triggers a UI reload.
-        if dto.message == nil {
-            dto.message = message(id: messageId)
+        // Link to the parent MessageDTO, materialize plaintext, clear any prior Option A terminal
+        // marker, and promote channel preview in the SAME Core Data transaction so FRC emits a
+        // single plaintext `.insert` for both timeline and channel list.
+        if let parent {
+            if parent.decryptedMessage !== dto {
+                parent.decryptedMessage = dto
+            }
+            if dto.message !== parent {
+                dto.message = parent
+            }
+            parent.text = payload.text
+            if let stickerUrl = payload.stickerUrl {
+                parent.stickerUrl = stickerUrl
+            }
+            if parent.e2eeTerminalStateRaw != E2eeMessageTerminalState.normal.rawValue {
+                parent.e2eeTerminalStateRaw = E2eeMessageTerminalState.normal.rawValue
+            }
+            parent.prepareDefaultSortKeyIfNeeded()
+            if promotePreview {
+                promoteChannelPreviewIfNewer(parent)
+            }
         }
 
         return dto
+    }
+
+    /// Promotes `message` to `channel.previewMessage` inside the current Core Data transaction
+    /// when `message` is preview-eligible and newer than (or replaces an ineligible) current preview.
+    func promoteChannelPreviewIfNewer(_ message: MessageDTO) {
+        guard let channel = message.channel, !channel.isDeleted else { return }
+        guard MessageDTO.isEligibleChannelPreview(message, cid: channel.cid, context: self) else { return }
+
+        let candidateDate = (message.locallyCreatedAt ?? message.createdAt).bridgeDate
+        let shouldPromote: Bool
+        if let currentPreview = channel.previewMessage,
+           !currentPreview.isDeleted,
+           currentPreview.channel?.cid == channel.cid,
+           currentPreview.cid == nil || currentPreview.cid == channel.cid,
+           MessageDTO.isEligibleChannelPreview(currentPreview, cid: channel.cid, context: self) {
+            let currentDate = (currentPreview.locallyCreatedAt ?? currentPreview.createdAt).bridgeDate
+            shouldPromote = candidateDate > currentDate
+                || (candidateDate == currentDate && currentPreview.id == message.id)
+        } else {
+            shouldPromote = true
+        }
+
+        guard shouldPromote else { return }
+        channel.previewMessage = message
+        if let lastMessageAt = channel.lastMessageAt?.bridgeDate {
+            if candidateDate > lastMessageAt {
+                channel.lastMessageAt = candidateDate.bridgeDate
+            }
+        } else {
+            channel.lastMessageAt = candidateDate.bridgeDate
+        }
     }
 
     // MARK: - Pending Remove Member

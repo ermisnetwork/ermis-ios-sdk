@@ -415,13 +415,32 @@ final class MlsReceiveCheckpointStore {
     private func readGroupSnapshot(providerPath: String, groupId: Data) -> GroupSnapshot? {
         let storageGroupId = Self.encodeOpenMlsGroupIdBlob(groupId)
         var handle: OpaquePointer?
-        guard sqlite3_open_v2(providerPath, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-              let openmlsDb = handle else {
+        // SQLite WAL databases require read-write access to map/create the `-shm` index when
+        // opening a fresh connection (pure `SQLITE_OPEN_READONLY` can fail with SQLITE_CANTOPEN
+        // if `-shm` is absent). Open read-write with `PRAGMA query_only = ON` and fall back to
+        // `SQLITE_OPEN_READONLY` only for read-only filesystems.
+        var opened = sqlite3_open_v2(providerPath, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK
+        if opened, let openmlsDb = handle {
+            _ = execLocked(openmlsDb, "PRAGMA query_only = ON;")
+        } else {
+            if let handle { sqlite3_close(handle) }
+            handle = nil
+            opened = sqlite3_open_v2(providerPath, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
+        }
+        guard opened, let openmlsDb = handle else {
             if let handle { sqlite3_close(handle) }
             return nil
         }
         defer { sqlite3_close(openmlsDb) }
         sqlite3_busy_timeout(openmlsDb, 5_000)
+
+        // Wrap all 4 table reads in one MVCC WAL read transaction so the snapshot is atomic.
+        let beganTx = execLocked(openmlsDb, "BEGIN DEFERRED")
+        defer {
+            if beganTx {
+                _ = execLocked(openmlsDb, "COMMIT")
+            }
+        }
 
         var groupData: [GroupDataRow] = []
         var stmt: OpaquePointer?

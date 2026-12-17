@@ -46,6 +46,31 @@ final class E2eeDurableInboxStore {
         let backlog: BacklogSnapshot
     }
 
+    struct BatchPageInput {
+        let scopeCid: String
+        let events: [E2eSyncEventEnvelope]
+        let hasMore: Bool
+        let nextCursor: ScopeSyncCursorPayload?
+        let allowFilteredNextCursor: Bool
+    }
+
+    enum BatchScopeApplyEntry {
+        case decrypted(E2eSyncEventEnvelope)
+        case terminalFailed(envelope: E2eSyncEventEnvelope, category: String, details: String)
+
+        var envelope: E2eSyncEventEnvelope {
+            switch self {
+            case .decrypted(let env): return env
+            case .terminalFailed(let env, _, _): return env
+            }
+        }
+    }
+
+    struct BatchScopeApplyInput {
+        let scopeCid: String
+        let entries: [BatchScopeApplyEntry]
+    }
+
     struct CommitPersistenceProof: Equatable {
         let ciphertextHash: Data
         let targetEpoch: UInt64
@@ -125,6 +150,12 @@ final class E2eeDurableInboxStore {
             guard let context = context as? NSManagedObjectContext else {
                 throw ClientError.Unexpected("Core Data writer context is unavailable.")
             }
+            let existingById = try E2eeInboxEventDTO.load(
+                accountId: accountId,
+                scopeCid: scopeCid,
+                eventIds: Array(Set(events.map(\.eventId))),
+                context: context
+            )
             var pageInsertions: [String: E2eSyncEventEnvelope] = [:]
             for envelope in events {
                 if let first = pageInsertions[envelope.eventId] {
@@ -133,13 +164,7 @@ final class E2eeDurableInboxStore {
                     }
                     continue
                 }
-                let existing = try E2eeInboxEventDTO.load(
-                    accountId: accountId,
-                    scopeCid: scopeCid,
-                    eventId: envelope.eventId,
-                    context: context
-                )
-                if let existing {
+                if let existing = existingById[envelope.eventId] {
                     let canonicalStoredEnvelope = try E2eeWireJSONCanonicalizer.canonicalizeJSONData(
                         existing.rawEnvelope
                     )
@@ -189,7 +214,7 @@ final class E2eeDurableInboxStore {
             )
 
             for envelope in insertedEvents {
-                _ = try E2eeInboxEventDTO.insertIfNeeded(
+                _ = E2eeInboxEventDTO.insertNew(
                     accountId: accountId,
                     scopeCid: scopeCid,
                     envelope: envelope,
@@ -215,6 +240,199 @@ final class E2eeDurableInboxStore {
             fetchCursor: nextCursor,
             backlog: backlog
         )
+    }
+
+    /// Persists multiple server pages from a single `scope_sync` HTTP chunk in ONE Core Data
+    /// `writeAndWait` transaction, isolating per-scope validation/backlog errors so healthy
+    /// sibling scopes commit together without per-scope Core Data save amplification.
+    func persistPagesBatch(
+        accountId: String,
+        pages: [BatchPageInput]
+    ) -> [String: Result<PersistPageResult, Error>] {
+        guard !pages.isEmpty else { return [:] }
+        if pages.count == 1, let single = pages.first {
+            let result = Result<PersistPageResult, Error> {
+                try persistPage(
+                    accountId: accountId,
+                    scopeCid: single.scopeCid,
+                    events: single.events,
+                    hasMore: single.hasMore,
+                    nextCursor: single.nextCursor,
+                    allowFilteredNextCursor: single.allowFilteredNextCursor
+                )
+            }
+            return [single.scopeCid: result]
+        }
+
+        var results: [String: Result<PersistPageResult, Error>] = Dictionary(minimumCapacity: pages.count)
+        var validInputs: [(BatchPageInput, Int)] = []
+        validInputs.reserveCapacity(pages.count)
+
+        for page in pages {
+            if page.hasMore && page.nextCursor == nil {
+                results[page.scopeCid] = .failure(E2eeDurableInboxError.invalidPagination(scopeCid: page.scopeCid))
+                continue
+            }
+            let canUseFilteredNextCursor = page.allowFilteredNextCursor && page.events.isEmpty && page.hasMore
+            if !canUseFilteredNextCursor, let nextCursor = page.nextCursor, !page.events.contains(where: {
+                $0.eventId.lowercased() == nextCursor.eventId.lowercased() && $0.createdAtRaw == nextCursor.createdAt
+            }) {
+                results[page.scopeCid] = .failure(E2eeDurableInboxError.invalidPagination(scopeCid: page.scopeCid))
+                continue
+            }
+            var pageRawBytes = 0
+            var overflowed = false
+            for event in page.events {
+                let addition = pageRawBytes.addingReportingOverflow(event.rawEnvelope.count)
+                if addition.overflow {
+                    overflowed = true
+                    break
+                }
+                pageRawBytes = addition.partialValue
+            }
+            if overflowed {
+                results[page.scopeCid] = .failure(E2eeDurableInboxError.pageTooLarge(
+                    scopeCid: page.scopeCid,
+                    rawBytes: .max,
+                    maximumRawBytes: limits.pageMaximumRawBytes
+                ))
+                continue
+            }
+            if pageRawBytes > limits.pageMaximumRawBytes {
+                results[page.scopeCid] = .failure(E2eeDurableInboxError.pageTooLarge(
+                    scopeCid: page.scopeCid,
+                    rawBytes: pageRawBytes,
+                    maximumRawBytes: limits.pageMaximumRawBytes
+                ))
+                continue
+            }
+            validInputs.append((page, pageRawBytes))
+        }
+
+        guard !validInputs.isEmpty else { return results }
+
+        var stagedResults: [String: Result<PersistPageResult, Error>] = Dictionary(minimumCapacity: validInputs.count)
+        do {
+            try database.writeAndWait { context in
+                guard let context = context as? NSManagedObjectContext else {
+                    throw ClientError.Unexpected("Core Data writer context is unavailable.")
+                }
+                var runningAccountPending = try E2eeInboxEventDTO.pendingCount(
+                    accountId: accountId,
+                    context: context
+                )
+                for (page, pageRawBytes) in validInputs {
+                    do {
+                        let existingById = try E2eeInboxEventDTO.load(
+                            accountId: accountId,
+                            scopeCid: page.scopeCid,
+                            eventIds: Array(Set(page.events.map(\.eventId))),
+                            context: context
+                        )
+                        var insertedEvents: [E2eSyncEventEnvelope] = []
+                        insertedEvents.reserveCapacity(page.events.count)
+                        var pageInsertions: [String: E2eSyncEventEnvelope] = Dictionary(minimumCapacity: page.events.count)
+                        var canonicalUpdates: [(E2eeInboxEventDTO, Data)] = []
+
+                        for envelope in page.events {
+                            if let first = pageInsertions[envelope.eventId] {
+                                guard E2eeScopeEnvelopeIdentity.matches(first.rawEnvelope, envelope.rawEnvelope) else {
+                                    throw E2eeDurableInboxError.duplicateEventPayloadMismatch(eventId: envelope.eventId)
+                                }
+                                continue
+                            }
+                            if let existing = existingById[envelope.eventId] {
+                                let canonicalStoredEnvelope = try E2eeWireJSONCanonicalizer.canonicalizeJSONData(
+                                    existing.rawEnvelope
+                                )
+                                guard E2eeScopeEnvelopeIdentity.matches(canonicalStoredEnvelope, envelope.rawEnvelope) else {
+                                    MlsIncomingTrace.recordDuplicate(
+                                        uuid: envelope.eventId,
+                                        stored: canonicalStoredEnvelope,
+                                        incoming: envelope.rawEnvelope
+                                    )
+                                    throw E2eeDurableInboxError.duplicateEventPayloadMismatch(eventId: envelope.eventId)
+                                }
+                                if existing.rawEnvelope != canonicalStoredEnvelope {
+                                    canonicalUpdates.append((existing, canonicalStoredEnvelope))
+                                }
+                            } else {
+                                insertedEvents.append(envelope)
+                                pageInsertions[envelope.eventId] = envelope
+                            }
+                        }
+
+                        let currentScopePending = try E2eeInboxEventDTO.pendingCount(
+                            accountId: accountId,
+                            scopeCid: page.scopeCid,
+                            context: context
+                        )
+                        let projectedScopePending = currentScopePending + insertedEvents.count
+                        let projectedAccountPending = runningAccountPending + insertedEvents.count
+                        guard projectedScopePending <= limits.scopeMaximumCount,
+                              projectedAccountPending <= limits.accountMaximumCount else {
+                            throw E2eeDurableInboxError.backlogLimitExceeded(
+                                scopeCid: page.scopeCid,
+                                scopePending: projectedScopePending,
+                                accountPending: projectedAccountPending
+                            )
+                        }
+
+                        // All checks for this scope passed — mutate context only now!
+                        for (existing, canonicalData) in canonicalUpdates {
+                            existing.rawEnvelope = canonicalData
+                        }
+                        for envelope in insertedEvents {
+                            _ = E2eeInboxEventDTO.insertNew(
+                                accountId: accountId,
+                                scopeCid: page.scopeCid,
+                                envelope: envelope,
+                                context: context
+                            )
+                        }
+                        if let nextCursor = page.nextCursor {
+                            let checkpoint = try E2eeSyncCheckpointDTO.loadOrCreate(
+                                accountId: accountId,
+                                scopeCid: page.scopeCid,
+                                context: context
+                            )
+                            checkpoint.setFetchCursor(nextCursor)
+                        }
+                        runningAccountPending = projectedAccountPending
+
+                        let backlog = BacklogSnapshot(
+                            scopeCid: page.scopeCid,
+                            scopePendingCount: projectedScopePending,
+                            accountPendingCount: projectedAccountPending,
+                            insertedEventCount: insertedEvents.count,
+                            pageRawBytes: pageRawBytes,
+                            warningThresholdExceeded: projectedScopePending >= limits.scopeWarningCount
+                                || projectedAccountPending >= limits.accountWarningCount
+                        )
+                        stagedResults[page.scopeCid] = .success(PersistPageResult(
+                            insertedEvents: insertedEvents,
+                            fetchCursor: page.nextCursor,
+                            backlog: backlog
+                        ))
+                    } catch {
+                        stagedResults[page.scopeCid] = .failure(error)
+                    }
+                }
+            }
+            for (scopeCid, res) in stagedResults {
+                results[scopeCid] = res
+            }
+        } catch {
+            // Core Data commit itself failed -> mark all validInputs failed cleanly.
+            for (page, _) in validInputs {
+                if case .failure = stagedResults[page.scopeCid] {
+                    results[page.scopeCid] = stagedResults[page.scopeCid]
+                } else {
+                    results[page.scopeCid] = .failure(error)
+                }
+            }
+        }
+        return results
     }
 
     /// A retained-group recovery processes only cryptographically proven missing commits.
@@ -933,6 +1151,183 @@ final class E2eeDurableInboxStore {
             )
             try context.fetch(repairs).forEach { $0.resolvedAt = appliedAt }
         }
+    }
+
+    /// Commits durable inbox application dispositions, terminal failure repair records, apply
+    /// cursors, and Option A `MessageDTO.e2eeTerminalState = .terminalUnavailable` updates across
+    /// ALL scopes in a Stage B micro-batch inside ONE single Core Data `writeAndWait` transaction.
+    func markBatchScopesApplied(
+        accountId: String,
+        scopes: [BatchScopeApplyInput],
+        terminalMessageIds: Set<MessageId> = []
+    ) -> [String: Error] {
+        let nonEmptyScopes = scopes.filter { !$0.entries.isEmpty }
+        guard !nonEmptyScopes.isEmpty || !terminalMessageIds.isEmpty else { return [:] }
+
+        var errorsByScope: [String: Error] = [:]
+        do {
+            try database.writeAndWait { context in
+                guard let context = context as? NSManagedObjectContext else {
+                    throw ClientError.Unexpected("Core Data writer context is unavailable.")
+                }
+                let appliedAt = Date().bridgeDate
+
+                for scopeInput in nonEmptyScopes {
+                    let scopeCid = scopeInput.scopeCid
+                    let orderedEntries = scopeInput.entries
+                    do {
+                        let pendingFetch = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+                        pendingFetch.predicate = NSPredicate(
+                            format: "accountId == %@ AND scopeCid == %@ AND appliedAt == nil",
+                            accountId,
+                            scopeCid
+                        )
+                        pendingFetch.sortDescriptors = [
+                            NSSortDescriptor(keyPath: \E2eeInboxEventDTO.createdAt, ascending: true),
+                            NSSortDescriptor(keyPath: \E2eeInboxEventDTO.eventId, ascending: true),
+                        ]
+                        pendingFetch.fetchLimit = orderedEntries.count
+                        var candidateRows = try context.fetch(pendingFetch)
+                        if let lastDate = candidateRows.last?.createdAt {
+                            let tailBucket = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+                            tailBucket.predicate = NSPredicate(
+                                format: "accountId == %@ AND scopeCid == %@ AND appliedAt == nil AND createdAt == %@",
+                                accountId,
+                                scopeCid,
+                                lastDate
+                            )
+                            let seenIds = Set(candidateRows.map(\.eventId))
+                            for row in try context.fetch(tailBucket) where !seenIds.contains(row.eventId) {
+                                candidateRows.append(row)
+                            }
+                        }
+
+                        var rowById: [String: E2eeInboxEventDTO] = Dictionary(minimumCapacity: candidateRows.count)
+                        var canonicalPending: [E2eSyncEventEnvelope] = []
+                        canonicalPending.reserveCapacity(candidateRows.count)
+                        for row in candidateRows {
+                            rowById[row.eventId] = row
+                            let decoded = try JSONDecoder.default.decode(E2eSyncEventEnvelope.self, from: row.rawEnvelope)
+                            canonicalPending.append(decoded)
+                        }
+                        canonicalPending.sort(by: E2eSyncEventEnvelope.canonicalScopeSyncOrder)
+
+                        // Validate order & load any missing rows BEFORE mutating any row for this scope.
+                        var resolvedRows: [E2eeInboxEventDTO] = []
+                        resolvedRows.reserveCapacity(orderedEntries.count)
+                        for (index, entry) in orderedEntries.enumerated() {
+                            let env = entry.envelope
+                            if index < canonicalPending.count {
+                                let expected = canonicalPending[index]
+                                if expected.eventId != env.eventId {
+                                    throw E2eeDurableInboxError.outOfOrderApply(
+                                        expectedEventId: expected.eventId,
+                                        actualEventId: env.eventId
+                                    )
+                                }
+                            }
+                            let loadedEvent: E2eeInboxEventDTO?
+                            if let cached = rowById[env.eventId] {
+                                loadedEvent = cached
+                            } else {
+                                loadedEvent = try E2eeInboxEventDTO.load(
+                                    accountId: accountId,
+                                    scopeCid: scopeCid,
+                                    eventId: env.eventId,
+                                    context: context
+                                )
+                            }
+                            guard let event = loadedEvent else {
+                                throw E2eeDurableInboxError.eventNotFound(eventId: env.eventId)
+                            }
+                            resolvedRows.append(event)
+                        }
+
+                        var decryptedEventIds: [String] = []
+                        decryptedEventIds.reserveCapacity(orderedEntries.count)
+
+                        for (index, entry) in orderedEntries.enumerated() {
+                            let event = resolvedRows[index]
+                            switch entry {
+                            case .decrypted(let env):
+                                event.plaintextPersisted = true
+                                event.mlsStatePersisted = true
+                                event.applicationDisposition = E2eeApplicationDisposition.decrypted.rawValue
+                                event.appliedAt = appliedAt
+                                event.failureCategory = nil
+                                decryptedEventIds.append(env.eventId)
+                            case .terminalFailed(let env, let category, let details):
+                                event.failureCategory = category
+                                event.appliedAt = appliedAt
+                                E2eeRepairIssueDTO.create(
+                                    accountId: accountId,
+                                    scopeCid: scopeCid,
+                                    eventId: env.eventId,
+                                    category: category,
+                                    details: details,
+                                    context: context
+                                )
+                            }
+                        }
+
+                        if let last = orderedEntries.last?.envelope {
+                            let checkpoint = try E2eeSyncCheckpointDTO.loadOrCreate(
+                                accountId: accountId,
+                                scopeCid: scopeCid,
+                                context: context
+                            )
+                            checkpoint.setApplyCursor(.init(createdAt: last.createdAtRaw, eventId: last.eventId))
+                        }
+
+                        if !decryptedEventIds.isEmpty {
+                            let repairs = NSFetchRequest<E2eeRepairIssueDTO>(entityName: E2eeRepairIssueDTO.entityName)
+                            repairs.predicate = NSPredicate(
+                                format: "accountId == %@ AND scopeCid == %@ AND eventId IN %@ AND resolvedAt == nil",
+                                accountId,
+                                scopeCid,
+                                decryptedEventIds
+                            )
+                            try context.fetch(repairs).forEach { $0.resolvedAt = appliedAt }
+                        }
+                    } catch {
+                        errorsByScope[scopeCid] = error
+                    }
+                }
+
+                if !terminalMessageIds.isEmpty {
+                    let messages = try MessageDTO.load(ids: terminalMessageIds, context: context)
+                    var newestTerminalByChannelCid: [String: MessageDTO] = [:]
+                    for (_, dto) in messages {
+                        guard dto.encryptedData != nil,
+                              dto.decryptedMessage == nil,
+                              dto.deletedAt == nil,
+                              !dto.isHardDeleted,
+                              dto.type != MessageType.deleted.rawValue else { continue }
+                        if dto.e2eeTerminalState != .terminalUnavailable {
+                            dto.e2eeTerminalState = .terminalUnavailable
+                            dto.prepareDefaultSortKeyIfNeeded()
+                            if let channel = dto.channel,
+                               MessageDTO.isEligibleChannelPreview(dto, cid: channel.cid, context: context) {
+                                let existing = newestTerminalByChannelCid[channel.cid]
+                                let candidateDate = (dto.locallyCreatedAt ?? dto.createdAt).bridgeDate
+                                let existingDate = existing.map { ($0.locallyCreatedAt ?? $0.createdAt).bridgeDate } ?? .distantPast
+                                if candidateDate >= existingDate {
+                                    newestTerminalByChannelCid[channel.cid] = dto
+                                }
+                            }
+                        }
+                    }
+                    for (_, newest) in newestTerminalByChannelCid {
+                        context.promoteChannelPreviewIfNewer(newest)
+                    }
+                }
+            }
+        } catch {
+            for scopeInput in nonEmptyScopes where errorsByScope[scopeInput.scopeCid] == nil {
+                errorsByScope[scopeInput.scopeCid] = error
+            }
+        }
+        return errorsByScope
     }
 
     /// Normalizes legacy repair rows after a verified join epoch becomes available. Raw envelopes

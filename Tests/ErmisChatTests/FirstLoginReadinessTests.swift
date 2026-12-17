@@ -2091,7 +2091,8 @@ final class FirstLoginReadinessTests: XCTestCase {
     func testCatchupTransportFailureNeverCountsTheRequestedLocalGroupsReady() throws {
         let ids = (0..<25).map { String(format: "team:project:scope-%02d", $0) }
         let f = try fixture(rows: ids.map { row($0) }, groups: ids)
-        f.api.syncFailures = [ids[3]]
+        // Fail both 20-scope chunks (`scope-00..19` and `scope-20..24`) so no chunk delivers.
+        f.api.syncFailures = [ids[3], ids[22]]
         f.updater.update(channelListQuery: query(), userId: user)
         awaitState(f) { f.repo.sessionProgress.snapshot?.settledScopes == 25 }
         // The one session request failed: no successful delivery exists for any scope.
@@ -2115,7 +2116,7 @@ final class FirstLoginReadinessTests: XCTestCase {
         XCTAssertTrue(f.api.synced.isEmpty, "Realtime cannot start competing HTTP during admitted preparation")
         releaseHead(f)
         awaitState(f) { f.repo.sessionProgress.snapshot?.readyChannels == 26 && !f.repo.sessionProgress.hasPendingWork }
-        XCTAssertEqual(f.api.synced.map(\.count), [26])
+        XCTAssertEqual(f.api.synced.map(\.count), [20, 6])
         XCTAssertEqual(f.api.synced.reduce(into: Set<String>()) { $0.formUnion($1) }, Set(ids))
         XCTAssertEqual(f.api.externalJoins, 0)
     }
@@ -2266,9 +2267,9 @@ final class FirstLoginReadinessTests: XCTestCase {
         XCTAssertTrue(f.api.synced.isEmpty, "Reconnect joins the admitted preparation before batch transport")
         releaseHead(f)
         awaitState(f) { f.repo.sessionProgress.snapshot?.readyChannels == 45 }
-        XCTAssertEqual(Array(f.api.synced.prefix(3)).map(\.count), [45])
+        XCTAssertEqual(Array(f.api.synced.prefix(3)).map(\.count), [20, 20, 5])
         XCTAssertEqual(f.api.synced.prefix(3).reduce(into: Set<String>()) { $0.formUnion($1) }, Set(ids))
-        XCTAssertEqual(f.api.synced.count, 1)
+        XCTAssertEqual(f.api.synced.count, 3)
         XCTAssertEqual(f.repo.sessionProgress.snapshot?.cycleId, cycle)
         XCTAssertEqual(f.api.discovered.count, 45)
         XCTAssertTrue(f.api.discovered.values.allSatisfy { $0 == 1 })
@@ -2317,9 +2318,9 @@ final class FirstLoginReadinessTests: XCTestCase {
         let ids = (0..<45).map { String(format: "team:project:scope-%02d", $0) }
         let f = try fixture(rows: ids.map { row($0) }, groups: ids)
         let tail = ids[44]
-        f.api.holdSyncScope = tail; f.api.holdSyncAfter = 1
+        f.api.holdSyncScope = tail; f.api.holdSyncAfter = 3
         f.api.syncPayload = { body in
-            let first = body.cursors.count == 45
+            let first = body.cursors[tail] != nil && body.cursors.count > 1
             let event: [String: Any] = ["event_id": "00000000-0000-4000-8000-000000000031",
                 "created_at": "2026-11-19T00:01:00Z", "type": "invite_rejected",
                 "data": ["mls_enabled": true, "member": ["user_id": "other", "user": ["id": "other", "project_id": "project"], "channel_role": "member"]]]
@@ -2333,7 +2334,7 @@ final class FirstLoginReadinessTests: XCTestCase {
         awaitState(f) { f.api.lock.lock(); defer { f.api.lock.unlock() }; return f.api.syncReply != nil }
         awaitState(f) { f.repo.sessionProgress.snapshot?.readyChannels == 44 }
         XCTAssertEqual(f.repo.sessionProgress.snapshot?.totalChannels, 45)
-        XCTAssertEqual(f.api.synced.map(\.count), [45, 1])
+        XCTAssertEqual(f.api.synced.map(\.count), [20, 20, 5, 1])
         f.api.lock.lock(); let reply = f.api.syncReply; f.api.syncReply = nil; f.api.holdSyncScope = nil; f.api.lock.unlock()
         reply?()
         awaitState(f) { f.repo.sessionProgress.snapshot?.readyChannels == 45 }
@@ -2345,7 +2346,7 @@ final class FirstLoginReadinessTests: XCTestCase {
         let f = try fixture(rows: ids.map { row($0) }, groups: ids)
         f.updater.update(channelListQuery: query(), userId: user)
         awaitState(f) { f.repo.sessionProgress.snapshot?.readyChannels == 45 }
-        XCTAssertEqual(f.api.synced.map(\.count), [45])
+        XCTAssertEqual(f.api.synced.map(\.count), [20, 20, 5])
         XCTAssertEqual(f.api.synced.reduce(into: Set<String>()) { $0.formUnion($1) }, Set(ids))
         XCTAssertEqual(f.api.discovered.count, 45)
         XCTAssertEqual(f.api.externalJoins, 0)

@@ -574,6 +574,8 @@ public protocol GroupProtocol : AnyObject {
 
     func createMessageWithAad(provider: Provider, sender: Identity, plaintext: Data, aad: Data) throws  -> Data
 
+    func decryptApplicationBatchDeferred(msgs: [Data]) throws  -> BatchDecryptOutput
+
     func deleteState(provider: Provider) throws
 
     func epoch()  -> UInt64
@@ -874,6 +876,14 @@ open func createMessageWithAad(provider: Provider, sender: Identity, plaintext: 
         FfiConverterTypeIdentity.lower(sender),
         FfiConverterData.lower(plaintext),
         FfiConverterData.lower(aad),$0
+    )
+})
+}
+
+open func decryptApplicationBatchDeferred(msgs: [Data])throws  -> BatchDecryptOutput {
+    return try  FfiConverterTypeBatchDecryptOutput.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
+    uniffi_openmls_uniffi_fn_method_group_decrypt_application_batch_deferred(self.uniffiClonePointer(),
+        FfiConverterSequenceData.lower(msgs),$0
     )
 })
 }
@@ -1681,6 +1691,8 @@ public protocol ProviderProtocol : AnyObject {
 
     func loadIdentity() throws  -> Data?
 
+    func saveGroupStatesBatch(groups: [Group]) throws
+
     func storeIdentity(userId: String, identityBytes: Data) throws
 
     func storedGroupIds() throws  -> [String]
@@ -1790,6 +1802,13 @@ open func loadIdentity()throws  -> Data? {
     uniffi_openmls_uniffi_fn_method_provider_load_identity(self.uniffiClonePointer(),$0
     )
 })
+}
+
+open func saveGroupStatesBatch(groups: [Group])throws  {try rustCallWithError(FfiConverterTypeMlsError.lift) {
+    uniffi_openmls_uniffi_fn_method_provider_save_group_states_batch(self.uniffiClonePointer(),
+        FfiConverterSequenceTypeGroup.lower(groups),$0
+    )
+}
 }
 
 open func storeIdentity(userId: String, identityBytes: Data)throws  {try rustCallWithError(FfiConverterTypeMlsError.lift) {
@@ -2334,6 +2353,88 @@ public func FfiConverterTypeArchivedMessage_lift(_ buf: RustBuffer) throws -> Ar
 #endif
 public func FfiConverterTypeArchivedMessage_lower(_ value: ArchivedMessage) -> RustBuffer {
     return FfiConverterTypeArchivedMessage.lower(value)
+}
+
+
+public struct BatchDecryptOutput {
+    public var messages: [ProcessedMessage]
+    public var failedIndex: UInt32?
+    public var errorCode: String?
+    public var errorMessage: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(messages: [ProcessedMessage], failedIndex: UInt32?, errorCode: String?, errorMessage: String?) {
+        self.messages = messages
+        self.failedIndex = failedIndex
+        self.errorCode = errorCode
+        self.errorMessage = errorMessage
+    }
+}
+
+
+
+extension BatchDecryptOutput: Equatable, Hashable {
+    public static func ==(lhs: BatchDecryptOutput, rhs: BatchDecryptOutput) -> Bool {
+        if lhs.messages != rhs.messages {
+            return false
+        }
+        if lhs.failedIndex != rhs.failedIndex {
+            return false
+        }
+        if lhs.errorCode != rhs.errorCode {
+            return false
+        }
+        if lhs.errorMessage != rhs.errorMessage {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(messages)
+        hasher.combine(failedIndex)
+        hasher.combine(errorCode)
+        hasher.combine(errorMessage)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeBatchDecryptOutput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> BatchDecryptOutput {
+        return
+            try BatchDecryptOutput(
+                messages: FfiConverterSequenceTypeProcessedMessage.read(from: &buf),
+                failedIndex: FfiConverterOptionUInt32.read(from: &buf),
+                errorCode: FfiConverterOptionString.read(from: &buf),
+                errorMessage: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: BatchDecryptOutput, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeProcessedMessage.write(value.messages, into: &buf)
+        FfiConverterOptionUInt32.write(value.failedIndex, into: &buf)
+        FfiConverterOptionString.write(value.errorCode, into: &buf)
+        FfiConverterOptionString.write(value.errorMessage, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBatchDecryptOutput_lift(_ buf: RustBuffer) throws -> BatchDecryptOutput {
+    return try FfiConverterTypeBatchDecryptOutput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBatchDecryptOutput_lower(_ value: BatchDecryptOutput) -> RustBuffer {
+    return FfiConverterTypeBatchDecryptOutput.lower(value)
 }
 
 
@@ -3605,6 +3706,30 @@ extension MlsError: Foundation.LocalizedError {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -3848,6 +3973,31 @@ fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeGroup: FfiConverterRustBuffer {
+    typealias SwiftType = [Group]
+
+    public static func write(_ value: [Group], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeGroup.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Group] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Group]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeGroup.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeKeyPackage: FfiConverterRustBuffer {
     typealias SwiftType = [KeyPackage]
 
@@ -3890,6 +4040,31 @@ fileprivate struct FfiConverterSequenceTypeMemberInfo: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMemberInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeProcessedMessage: FfiConverterRustBuffer {
+    typealias SwiftType = [ProcessedMessage]
+
+    public static func write(_ value: [ProcessedMessage], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeProcessedMessage.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ProcessedMessage] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ProcessedMessage]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeProcessedMessage.read(from: &buf))
         }
         return seq
     }
@@ -4164,6 +4339,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_openmls_uniffi_checksum_method_group_create_message_with_aad() != 59016) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_openmls_uniffi_checksum_method_group_decrypt_application_batch_deferred() != 9495) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_openmls_uniffi_checksum_method_group_delete_state() != 31425) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4333,6 +4511,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_openmls_uniffi_checksum_method_provider_load_identity() != 59798) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_openmls_uniffi_checksum_method_provider_save_group_states_batch() != 42165) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_openmls_uniffi_checksum_method_provider_store_identity() != 53927) {

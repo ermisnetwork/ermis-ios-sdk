@@ -695,7 +695,43 @@ class E2eRepository: EventsControllerDelegate {
     private var standardSyncFinishing = false
     let mlsClient: MlsClient
     let apiClient: APIClient
-    var mlsRolloutControls = E2eeMlsRolloutControls()
+    var mlsRolloutControls = E2eeMlsRolloutControls() {
+        didSet {
+            parallelSyncScheduler.maxDecryptWorkers = mlsRolloutControls.maxDecryptWorkers
+        }
+    }
+
+    /// Runtime kill-switch & worker pool size (`1...4`) for Wave 2 parallel offline decryption.
+    /// Setting to `1` immediately falls back to strict single-worker serial execution.
+    var maxDecryptWorkers: Int {
+        get { parallelSyncScheduler.maxDecryptWorkers }
+        set {
+            mlsRolloutControls.maxDecryptWorkers = newValue
+            parallelSyncScheduler.maxDecryptWorkers = newValue
+        }
+    }
+
+    /// Wave 2 bounded `K = 1...4` parallel Stage A decrypt pool + shared per-scope lease
+    /// coordinator + Stage B single serial committer micro-batcher.
+    lazy var parallelSyncScheduler: MlsParallelSyncScheduler = {
+        MlsParallelSyncScheduler(
+            maxDecryptWorkers: mlsRolloutControls.maxDecryptWorkers,
+            serialCommitDispatcher: { [weak self] priority, work, onCancel in
+                guard let self else {
+                    onCancel()
+                    return
+                }
+                self.mutationExecutor.enqueuePreLeased(
+                    priority: priority,
+                    work: work,
+                    onCancel: onCancel
+                )
+            },
+            stageBCommitHandler: { [weak self] batch in
+                self?.commitParallelStageBBatch(batch)
+            }
+        )
+    }()
 
     private lazy var e2eeAttachmentReceiveCoordinator = E2eeAttachmentReceiveCoordinator(
         apiClient: apiClient,
@@ -938,6 +974,68 @@ class E2eRepository: EventsControllerDelegate {
     private var retainedReplayBlockedCids: Set<String> = []
     private var pendingInitialSyncCursorBatches: [[String: ScopeSyncCursorPayload]] = []
 
+    /// Maximum scopes per `POST /v1/e2ee/scope_sync` chunk in Wave 1 pipelined sync.
+    static let scopeSyncChunkSize = 20
+
+    /// Deterministically chunks multi-channel `scope_sync` cursors into `15-20` scope batches.
+    /// Always keeps `priorityCid` alone in chunk 0 when multiple scopes are queued.
+    static func chunkScopeSyncCursors(
+        _ cursors: [String: ScopeSyncCursorPayload],
+        priorityCid: String?,
+        chunkSize: Int = scopeSyncChunkSize
+    ) -> [[String: ScopeSyncCursorPayload]] {
+        guard !cursors.isEmpty else { return [] }
+        let boundedSize = max(1, chunkSize)
+        var chunks: [[String: ScopeSyncCursorPayload]] = []
+        let remainingKeys: [String]
+        if cursors.count > 1, let priorityCid, let priorityCursor = cursors[priorityCid] {
+            chunks.append([priorityCid: priorityCursor])
+            remainingKeys = cursors.keys.filter { $0 != priorityCid }.sorted()
+        } else {
+            remainingKeys = cursors.keys.sorted()
+        }
+        var offset = 0
+        while offset < remainingKeys.count {
+            let end = min(offset + boundedSize, remainingKeys.count)
+            var chunk: [String: ScopeSyncCursorPayload] = [:]
+            chunk.reserveCapacity(end - offset)
+            for key in remainingKeys[offset..<end] {
+                if let cursor = cursors[key] {
+                    chunk[key] = cursor
+                }
+            }
+            if !chunk.isEmpty {
+                chunks.append(chunk)
+            }
+            offset = end
+        }
+        return chunks
+    }
+
+    /// Holds at most one speculatively prefetched `scope_sync` chunk so at most 2 chunks
+    /// are in-flight concurrently (1 active + 1 prefetched). Guarded by `syncLock`.
+    private final class PrefetchedSyncChunk {
+        let owner: UUID
+        let cursors: [String: ScopeSyncCursorPayload]
+        let requestedDemands: [String: UUID]
+        let requestedConnectionEpoch: UInt64
+        var result: Result<E2eSyncPayload, Error>?
+        var waitingConsumer: ((Result<E2eSyncPayload, Error>) -> Void)?
+
+        init(
+            owner: UUID,
+            cursors: [String: ScopeSyncCursorPayload],
+            requestedDemands: [String: UUID],
+            requestedConnectionEpoch: UInt64
+        ) {
+            self.owner = owner
+            self.cursors = cursors
+            self.requestedDemands = requestedDemands
+            self.requestedConnectionEpoch = requestedConnectionEpoch
+        }
+    }
+    private var prefetchedSyncChunk: PrefetchedSyncChunk?
+
     /// Per-channel sync requests that arrived while another sync was already running. Instead of
     /// dropping them (which left a freshly accepted/received channel un-synced until the next
     /// channel-list save), they are drained in `finishSync` as soon as the current sync ends.
@@ -1023,6 +1121,16 @@ class E2eRepository: EventsControllerDelegate {
     private var awaitingWelcomeSyncScopes: Set<String> = []
     private var enqueuedDurableEvents: Set<String> = []
     private var scheduledDurableDrains: Set<String> = []
+    /// Event-driven completion waiters fired (outside `durableApplyLock`, after `lease.release()`)
+    /// when a `drainKey` finishes draining (`scheduleNext == false` or `!admitted`).
+    private var durableDrainWaiters: [String: [() -> Void]] = [:]
+    /// Coalesced LKG backup counters for application decrypt batches: captured once per
+    /// scope drain or every `lkgCoalesceMessageThreshold` messages during large catch-ups.
+    /// Guarded by `durableApplyLock`.
+    static let lkgCoalesceMessageThreshold = 500
+    private var pendingLkgDecryptedCountByScope: [String: Int] = [:]
+    private var pendingLkgCursorByScope: [String: MlsLkgCursorSnapshot] = [:]
+    private let lkgBackupQueue = DispatchQueue(label: "io.ermis.e2e.lkg-backup", qos: .utility)
 
     private let readinessLock = NSLock()
     private var readinessByCid: [String: E2eeChannelReadiness] = [:]
@@ -1217,6 +1325,7 @@ class E2eRepository: EventsControllerDelegate {
         mlsClient.installMutationExecutorAssertion { [weak mutationExecutor] in
             mutationExecutor?.assertIsExecuting()
         }
+        mutationExecutor.scopeLeaseCoordinator = parallelSyncScheduler.leaseCoordinator
         membershipRefresh = E2eeMembershipRefreshCoordinator(
             database: database,
             currentSession: { [weak self] in
@@ -1889,8 +1998,17 @@ class E2eRepository: EventsControllerDelegate {
         guard messages.count <= 50 else { return }
         var missing = messages
         var encrypted = false
+        var firstEpoch: Int64?
+        var committedChannelEpoch: Int64?
         e2eReadContext.performAndWait {
-            encrypted = ChannelDTO.load(cid: cid, context: e2eReadContext)?.isE2eeEnabled == true
+            let channelDTO = ChannelDTO.load(cid: cid, context: e2eReadContext)
+            encrypted = channelDTO?.isE2eeEnabled == true
+            let effectiveCid = channelDTO.flatMap { try? ChannelId(cid: $0.mlsGroupCid) } ?? cid
+            let effectiveDTO = ChannelDTO.load(cid: effectiveCid, context: e2eReadContext)
+            firstEpoch = effectiveDTO?.mlsFirstDecryptableEpoch?.int64Value
+            if let effectiveDTO, effectiveDTO.mlsFirstDecryptableEpoch != nil, effectiveDTO.mlsEpoch > 0 {
+                committedChannelEpoch = Int64(effectiveDTO.mlsEpoch)
+            }
             missing = messages.filter { message in
                 guard let bytes = message.encryptedData,
                       let row = MessageDTO.load(id: message.id, context: e2eReadContext),
@@ -1899,6 +2017,29 @@ class E2eRepository: EventsControllerDelegate {
                       cached.ciphertextHash == Data(SHA256.hash(data: Data(bytes))),
                       (try? cached.asPayload()) != nil else { return true }
                 return false
+            }
+        }
+        if archiveRecovery == nil, encrypted, !missing.isEmpty, firstEpoch != nil {
+            let effectiveCid = mlsGroupCid(for: cid)
+            let localGeneration = Int(mlsClient.loadGenerationMarker(cid: effectiveCid.rawValue)?.generation ?? 0)
+            let terminalIds: [MessageId] = missing.compactMap { message in
+                guard message.encryptedData != nil,
+                      message.deletedAt == nil,
+                      message.type != .deleted,
+                      message.type != .system,
+                      let messageEpoch = message.mlsEpoch.map(Int64.init),
+                      messageEpoch >= 0 else { return nil }
+                guard message.groupGeneration == localGeneration else { return nil }
+                if let firstEpoch, messageEpoch < firstEpoch {
+                    return message.id
+                }
+                if let committedChannelEpoch, committedChannelEpoch - messageEpoch > 16 {
+                    return message.id
+                }
+                return nil
+            }
+            if !terminalIds.isEmpty {
+                markMessagesTerminallyUnavailable(terminalIds)
             }
         }
         let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -3648,6 +3789,7 @@ class E2eRepository: EventsControllerDelegate {
     ) {
         let groupCid = mlsGroupCid(for: cid)
         readinessLock.lock(); activeBootstrapCid = groupCid.rawValue; dormantBootstrapScopes.remove(groupCid.rawValue); readinessLock.unlock()
+        parallelSyncScheduler.setActiveScope(groupCid.rawValue)
         let current = readiness(for: groupCid)
         if current == .ready || current == .recovered || current == .historyIncomplete {
             triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
@@ -3740,6 +3882,7 @@ class E2eRepository: EventsControllerDelegate {
             }
             let shouldCheck = self.foregroundProofs.insert(raw).inserted
             self.readinessLock.unlock()
+            self.parallelSyncScheduler.setActiveScope(raw)
             guard shouldCheck else { return }
 
             self.mutationExecutor.enqueue(scopeIds: [raw], priority: .high) { [weak self] in
@@ -3970,8 +4113,9 @@ class E2eRepository: EventsControllerDelegate {
                         if localEpoch >= UInt64(targetEpoch) {
                             log.info("[MLS] retained_recovery result=caught_up", subsystems: .mls)
                             self.scheduleDurableDrain(cid: cid, cidString: cid.rawValue, resetProtocolBlock: true)
-                            let barrier = BlockOperation { completion(.caughtUp) }
-                            self.enqueueGroupOperation(barrier, cidString: cid.rawValue)
+                            self.afterBootstrapDurableTurns(cid) {
+                                completion(.caughtUp)
+                            }
                         } else if page.hasMore, let next = page.nextCursor, next.isStrictlyAfter(cursor),
                                   (!page.events.isEmpty || page.filteredCursorSafe) {
                             self.replayRetainedCommits(cid: cid, generation: generation, targetEpoch: targetEpoch,
@@ -4850,19 +4994,47 @@ class E2eRepository: EventsControllerDelegate {
 
     private func afterBootstrapDurableTurns(_ cid: ChannelId, completion: @escaping () -> Void) {
         let owner = sessionProgress.owner
-        let operation = BlockOperation { [weak self] in
-            guard let self, self.sessionProgress.owns(owner), let user = self.mlsClient.userId else { return }
-            self.durableApplyLock.lock()
-            let pending = self.scheduledDurableDrains.contains("\(user)|\(cid.rawValue)")
-            self.durableApplyLock.unlock()
-            if pending { self.afterBootstrapDurableTurns(cid, completion: completion) }
-            else { completion() }
+        afterBootstrapDurableTurns(cid, owner: owner, completion: completion)
+    }
+
+    private func afterBootstrapDurableTurns(
+        _ cid: ChannelId,
+        owner: UUID,
+        completion: @escaping () -> Void
+    ) {
+        guard sessionProgress.owns(owner), let user = mlsClient.userId else { return }
+        let effectiveCid = mlsGroupCid(for: cid)
+        let drainKeys: Set<String> = ["\(user)|\(cid.rawValue)", "\(user)|\(effectiveCid.rawValue)"]
+
+        // Wait event-driven for scheduled parallel durable drains to complete before acquiring
+        // a mutation-executor barrier so we never acquire ScopeLease (and starve tryAcquire) in
+        // a polling loop while drains are active.
+        whenDurableDrainsSettle(drainKeys: drainKeys) { [weak self] in
+            guard let self, self.sessionProgress.owns(owner) else { return }
+            let barrierEffectiveCid = self.mlsGroupCid(for: cid)
+            let operation = BlockOperation { [weak self] in
+                guard let self, self.sessionProgress.owns(owner), let activeUser = self.mlsClient.userId else { return }
+                let latestEffectiveCid = self.mlsGroupCid(for: cid)
+                let checkKeys: Set<String> = [
+                    "\(activeUser)|\(cid.rawValue)",
+                    "\(activeUser)|\(latestEffectiveCid.rawValue)"
+                ]
+                self.durableApplyLock.lock()
+                let pending = checkKeys.contains { self.scheduledDurableDrains.contains($0) }
+                self.durableApplyLock.unlock()
+                if pending {
+                    self.afterBootstrapDurableTurns(cid, owner: owner, completion: completion)
+                } else {
+                    completion()
+                }
+            }
+            self.readinessLock.lock()
+            let isForeground = self.activeBootstrapCid == cid.rawValue
+                || self.activeBootstrapCid == barrierEffectiveCid.rawValue
+            self.readinessLock.unlock()
+            operation.queuePriority = isForeground ? .high : .low
+            self.enqueueGroupOperation(operation, cidStrings: [barrierEffectiveCid.rawValue])
         }
-        readinessLock.lock()
-        let isForeground = activeBootstrapCid == cid.rawValue
-        readinessLock.unlock()
-        operation.queuePriority = isForeground ? .high : .low
-        enqueueGroupOperation(operation, cidStrings: [cid.rawValue])
     }
 
     private func retainedRecoveryCandidates(in cids: [ChannelId]) -> [ChannelId] {
@@ -5191,6 +5363,7 @@ class E2eRepository: EventsControllerDelegate {
                         cursor: nil,
                         trigger: "external_join"
                     )
+                    clearPendingLkgCoalescing(for: cidString)
                 }
                 retryPendingGroupApplications(in: cid)
                 reDecryptPendingMessages(in: cid, trigger: "external_join_ready")
@@ -5438,52 +5611,226 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
-    /// One initial cursor map covers the session; only actual event/removal
-    /// pagination requires further HTTP. Durable page/capacity guards still apply.
+    /// Chunks multi-channel cursors into bounded `15-20` scope batches (with any active
+    /// priority channel alone in chunk 0) and pipelines prefetching the next chunk (`max 2`
+    /// chunks in-flight) while the current chunk persists/decrypts.
     private func startSyncPages(cursors: [String: ScopeSyncCursorPayload]) {
         sessionProgress.phase("syncing")
         guard !cursors.isEmpty else {
             finishSync()
             return
         }
+        let owner = sessionProgress.owner
+        let priorityCid = cursors.count > 1 ? activePrioritySyncCid(in: Set(cursors.keys)) : nil
+        let chunks = Self.chunkScopeSyncCursors(cursors, priorityCid: priorityCid)
+        guard let firstBatch = chunks.first else {
+            finishSync()
+            return
+        }
         syncLock.lock()
-        pendingInitialSyncCursorBatches.removeAll()
+        pendingInitialSyncCursorBatches = Array(chunks.dropFirst())
         deferredSyncCursors.removeAll()
-        var firstBatch = cursors
-        if cursors.count > 1,
-           let priorityCid = activePrioritySyncCid(in: Set(cursors.keys)),
-           let priorityCursor = cursors[priorityCid] {
-            for (cid, cursor) in cursors where cid != priorityCid {
-                deferredSyncCursors[cid] = cursor
+        prefetchedSyncChunk?.waitingConsumer = nil
+        prefetchedSyncChunk = nil
+        syncLock.unlock()
+
+        syncPage(cursors: firstBatch)
+        if priorityCid == nil {
+            maybePrefetchNextInitialBatch(owner: owner)
+        }
+    }
+
+    private func maybePrefetchNextInitialBatch(owner: UUID) {
+        guard sessionProgress.owns(owner) else { return }
+        syncLock.lock()
+        guard isSyncing,
+              prefetchedSyncChunk == nil,
+              deferredSyncCursors.isEmpty,
+              !pendingInitialSyncCursorBatches.isEmpty else {
+            syncLock.unlock()
+            return
+        }
+        let queuedKeys = Set(pendingInitialSyncCursorBatches.flatMap(\.keys))
+        if activePrioritySyncCid(in: queuedKeys) != nil {
+            syncLock.unlock()
+            return
+        }
+        let nextCursors = pendingInitialSyncCursorBatches.removeFirst()
+        let requestedDemands = Dictionary(uniqueKeysWithValues: nextCursors.keys.map { ($0, scopeSyncDemand[$0]?.id ?? owner) })
+        let requestedConnectionEpoch = connectionSyncEpoch
+        let chunk = PrefetchedSyncChunk(
+            owner: owner,
+            cursors: nextCursors,
+            requestedDemands: requestedDemands,
+            requestedConnectionEpoch: requestedConnectionEpoch
+        )
+        prefetchedSyncChunk = chunk
+        syncLock.unlock()
+
+        for (cid, cursor) in nextCursors {
+            log.info("mls_scope_trace stage=prefetched cid=\(cid) event_id=\(cursor.eventId) created_at=\(cursor.createdAt)", subsystems: .mls)
+        }
+        let body = E2eSyncRequestBody(cursors: nextCursors, removedCursor: loadRemovedSyncCursor())
+        apiClient.request(endpoint: .e2eSync(body: body)) { [weak self] result in
+            guard let self, self.sessionProgress.owns(owner) else { return }
+            self.syncLock.lock()
+            guard self.prefetchedSyncChunk === chunk else {
+                self.syncLock.unlock()
+                return
             }
-            firstBatch = [priorityCid: priorityCursor]
+            chunk.result = result
+            let consumer = chunk.waitingConsumer
+            if consumer != nil {
+                chunk.waitingConsumer = nil
+                self.prefetchedSyncChunk = nil
+            }
+            self.syncLock.unlock()
+            consumer?(result)
+        }
+    }
+
+    /// Invalidates any speculatively prefetched chunk whenever `removed_channels` reports
+    /// `hasMore` or non-empty `retiredBoundaries`, re-queuing its cursors (with retired
+    /// boundaries advanced) at the front of `pendingInitialSyncCursorBatches` so removal
+    /// ordering is strictly preserved.
+    private func invalidatePrefetchedSyncChunkForRemovals(
+        retiredBoundaries: [String: ScopeSyncCursorPayload]
+    ) {
+        func advance(_ map: [String: ScopeSyncCursorPayload]) -> [String: ScopeSyncCursorPayload] {
+            guard !retiredBoundaries.isEmpty else { return map }
+            var updated = map
+            for (cid, boundary) in retiredBoundaries {
+                if let existing = updated[cid], boundary.isStrictlyAfter(existing) {
+                    updated[cid] = boundary
+                }
+            }
+            return updated
+        }
+
+        syncLock.lock()
+        if let prefetched = prefetchedSyncChunk {
+            prefetchedSyncChunk = nil
+            prefetched.waitingConsumer = nil
+            pendingInitialSyncCursorBatches.insert(advance(prefetched.cursors), at: 0)
+        }
+        if !retiredBoundaries.isEmpty {
+            pendingInitialSyncCursorBatches = pendingInitialSyncCursorBatches.map(advance)
+            deferredSyncCursors = advance(deferredSyncCursors)
         }
         syncLock.unlock()
-        syncPage(cursors: firstBatch)
     }
 
     private func syncNextInitialBatchOrFinish() {
+        let owner = sessionProgress.owner
         syncLock.lock()
         if !deferredSyncCursors.isEmpty {
+            let priorityCid = deferredSyncCursors.count > 1
+                ? activePrioritySyncCid(in: Set(deferredSyncCursors.keys))
+                : nil
             let nextBatch: [String: ScopeSyncCursorPayload]
-            if deferredSyncCursors.count > 1,
-               let priorityCid = activePrioritySyncCid(in: Set(deferredSyncCursors.keys)),
+            if let priorityCid,
                let priorityCursor = deferredSyncCursors.removeValue(forKey: priorityCid) {
                 nextBatch = [priorityCid: priorityCursor]
             } else {
-                nextBatch = deferredSyncCursors
+                let deferredChunks = Self.chunkScopeSyncCursors(deferredSyncCursors, priorityCid: nil)
                 deferredSyncCursors.removeAll()
+                if let first = deferredChunks.first {
+                    nextBatch = first
+                    if deferredChunks.count > 1 {
+                        pendingInitialSyncCursorBatches.insert(contentsOf: deferredChunks.dropFirst(), at: 0)
+                    }
+                } else {
+                    nextBatch = [:]
+                }
             }
             syncLock.unlock()
-            syncPage(cursors: nextBatch)
-            return
+            if !nextBatch.isEmpty {
+                syncPage(cursors: nextBatch)
+                if priorityCid == nil {
+                    maybePrefetchNextInitialBatch(owner: owner)
+                }
+                return
+            }
+            syncLock.lock()
         }
+
+        if let prefetched = prefetchedSyncChunk {
+            let prefetchedKeys = Set(prefetched.cursors.keys)
+            if prefetched.cursors.count > 1,
+               let priorityCid = activePrioritySyncCid(in: prefetchedKeys),
+               prefetched.result == nil {
+                prefetchedSyncChunk = nil
+                prefetched.waitingConsumer = nil
+                let priorityCursor = prefetched.cursors[priorityCid]
+                for (cid, cursor) in prefetched.cursors where cid != priorityCid {
+                    deferredSyncCursors[cid] = cursor
+                }
+                syncLock.unlock()
+                if let priorityCursor {
+                    syncPage(cursors: [priorityCid: priorityCursor])
+                    return
+                }
+                syncLock.lock()
+            } else if let readyResult = prefetched.result {
+                prefetchedSyncChunk = nil
+                syncLock.unlock()
+                maybePrefetchNextInitialBatch(owner: owner)
+                handleSyncPageResult(
+                    readyResult,
+                    owner: prefetched.owner,
+                    cursors: prefetched.cursors,
+                    requestedDemands: prefetched.requestedDemands,
+                    requestedConnectionEpoch: prefetched.requestedConnectionEpoch,
+                    materializationRetries: [:],
+                    scopesWaitingForRemovals: nil
+                )
+                return
+            } else {
+                prefetched.waitingConsumer = { [weak self] result in
+                    guard let self, self.sessionProgress.owns(owner) else { return }
+                    self.maybePrefetchNextInitialBatch(owner: owner)
+                    self.handleSyncPageResult(
+                        result,
+                        owner: prefetched.owner,
+                        cursors: prefetched.cursors,
+                        requestedDemands: prefetched.requestedDemands,
+                        requestedConnectionEpoch: prefetched.requestedConnectionEpoch,
+                        materializationRetries: [:],
+                        scopesWaitingForRemovals: nil
+                    )
+                }
+                syncLock.unlock()
+                return
+            }
+        }
+
+        let queuedKeys = Set(pendingInitialSyncCursorBatches.flatMap(\.keys))
+        if let priorityCid = activePrioritySyncCid(in: queuedKeys) {
+            var extractedCursor: ScopeSyncCursorPayload?
+            for idx in pendingInitialSyncCursorBatches.indices {
+                if let cursor = pendingInitialSyncCursorBatches[idx].removeValue(forKey: priorityCid) {
+                    extractedCursor = cursor
+                    if pendingInitialSyncCursorBatches[idx].isEmpty {
+                        pendingInitialSyncCursorBatches.remove(at: idx)
+                    }
+                    break
+                }
+            }
+            syncLock.unlock()
+            if let extractedCursor {
+                syncPage(cursors: [priorityCid: extractedCursor])
+                return
+            }
+            syncLock.lock()
+        }
+
         let next = pendingInitialSyncCursorBatches.isEmpty
             ? nil
             : pendingInitialSyncCursorBatches.removeFirst()
         syncLock.unlock()
         if let next {
             syncPage(cursors: next)
+            maybePrefetchNextInitialBatch(owner: owner)
         } else {
             finishSync()
         }
@@ -5503,63 +5850,91 @@ class E2eRepository: EventsControllerDelegate {
         let body = E2eSyncRequestBody(cursors: cursors, removedCursor: loadRemovedSyncCursor())
         apiClient.request(endpoint: .e2eSync(body: body)) { [weak self] result in
             guard let self, self.sessionProgress.owns(owner) else { return }
-            switch result {
-            case .failure(let error):
-                log.error(
-                    "[E2eSync] state=request_failed \(PrivacySafeLogMetadata.errorFields(error))",
-                    subsystems: .mls
-                )
-                self.sessionProgress.markPartial()
-                self.syncNextInitialBatchOrFinish()
-            case .success(let payload):
-                guard let accountId = self.mlsClient.userId else {
-                    log.error("[E2eSync] Discarding response without an active account", subsystems: .mls)
+            self.handleSyncPageResult(
+                result,
+                owner: owner,
+                cursors: cursors,
+                requestedDemands: requestedDemands,
+                requestedConnectionEpoch: requestedConnectionEpoch,
+                materializationRetries: materializationRetries,
+                scopesWaitingForRemovals: scopesWaitingForRemovals
+            )
+        }
+    }
+
+    private func handleSyncPageResult(
+        _ result: Result<E2eSyncPayload, Error>,
+        owner: UUID,
+        cursors: [String: ScopeSyncCursorPayload],
+        requestedDemands: [String: UUID],
+        requestedConnectionEpoch: UInt64,
+        materializationRetries: [String: Int],
+        scopesWaitingForRemovals: [String: ScopeSyncCursorPayload]?
+    ) {
+        guard sessionProgress.owns(owner) else { return }
+        switch result {
+        case .failure(let error):
+            log.error(
+                "[E2eSync] state=request_failed \(PrivacySafeLogMetadata.errorFields(error))",
+                subsystems: .mls
+            )
+            sessionProgress.markPartial()
+            syncNextInitialBatchOrFinish()
+        case .success(let payload):
+            guard let accountId = mlsClient.userId else {
+                log.error("[E2eSync] Discarding response without an active account", subsystems: .mls)
+                finishSync()
+                return
+            }
+            // Finish user-scoped removals before scheduling the MLS timeline. If the removal
+            // feed continues, drain it without re-reading scope pages or advancing their cursors.
+            handleRemovedChannelsDetailed(payload.removedChannels) { [weak self] result in
+                guard let self, self.sessionProgress.owns(owner), self.mlsClient.userId == accountId else { return }
+                switch result {
+                case .failure(let error):
+                    self.syncLock.lock()
+                    self.successfulSyncScopes.removeAll()
+                    self.successfulSyncConnectionEpochs.removeAll()
+                    self.pendingSyncReadinessScopes.removeAll()
+                    self.prefetchedSyncChunk?.waitingConsumer = nil
+                    self.prefetchedSyncChunk = nil
+                    self.syncLock.unlock()
+                    log.error(
+                        "[E2eSync] state=removed_cleanup_blocked " + PrivacySafeLogMetadata.errorFields(error),
+                        subsystems: .mls
+                    )
                     self.finishSync()
-                    return
-                }
-                // Finish user-scoped removals before scheduling the MLS timeline. If the removal
-                // feed continues, drain it without re-reading scope pages or advancing their cursors.
-                self.handleRemovedChannelsDetailed(payload.removedChannels) { [weak self] result in
-                    guard let self, self.sessionProgress.owns(owner), self.mlsClient.userId == accountId else { return }
-                    switch result {
-                    case .failure(let error):
-                        self.syncLock.lock()
-                        self.successfulSyncScopes.removeAll(); self.successfulSyncConnectionEpochs.removeAll(); self.pendingSyncReadinessScopes.removeAll()
-                        self.syncLock.unlock()
-                        log.error(
-                            "[E2eSync] state=removed_cleanup_blocked " + PrivacySafeLogMetadata.errorFields(error),
-                            subsystems: .mls
-                        )
-                        self.finishSync()
-                    case .success(let outcome):
-                        func advanceRetiredCursors(_ map: [String: ScopeSyncCursorPayload]) -> [String: ScopeSyncCursorPayload] {
-                            guard !outcome.retiredBoundaries.isEmpty else { return map }
-                            var updated = map
-                            for (cid, boundary) in outcome.retiredBoundaries {
-                                if let existing = updated[cid], boundary.isStrictlyAfter(existing) {
-                                    updated[cid] = boundary
-                                }
+                case .success(let outcome):
+                    if outcome.hasMore || !outcome.retiredBoundaries.isEmpty {
+                        self.invalidatePrefetchedSyncChunkForRemovals(retiredBoundaries: outcome.retiredBoundaries)
+                    }
+                    func advanceRetiredCursors(_ map: [String: ScopeSyncCursorPayload]) -> [String: ScopeSyncCursorPayload] {
+                        guard !outcome.retiredBoundaries.isEmpty else { return map }
+                        var updated = map
+                        for (cid, boundary) in outcome.retiredBoundaries {
+                            if let existing = updated[cid], boundary.isStrictlyAfter(existing) {
+                                updated[cid] = boundary
                             }
-                            return updated
                         }
-                        if outcome.hasMore {
-                            self.syncPage(cursors: [:], materializationRetries: materializationRetries,
-                                          scopesWaitingForRemovals: advanceRetiredCursors(scopesWaitingForRemovals ?? cursors))
-                        } else if let waiting = scopesWaitingForRemovals, !waiting.isEmpty {
-                            self.syncPage(cursors: advanceRetiredCursors(waiting), materializationRetries: materializationRetries)
-                        } else {
-                            var staleRetiredRefetchCursors: [String: ScopeSyncCursorPayload] = [:]
-                            for (cid, boundary) in outcome.retiredBoundaries {
-                                if let requested = cursors[cid], boundary.isStrictlyAfter(requested) {
-                                    staleRetiredRefetchCursors[cid] = boundary
-                                }
+                        return updated
+                    }
+                    if outcome.hasMore {
+                        self.syncPage(cursors: [:], materializationRetries: materializationRetries,
+                                      scopesWaitingForRemovals: advanceRetiredCursors(scopesWaitingForRemovals ?? cursors))
+                    } else if let waiting = scopesWaitingForRemovals, !waiting.isEmpty {
+                        self.syncPage(cursors: advanceRetiredCursors(waiting), materializationRetries: materializationRetries)
+                    } else {
+                        var staleRetiredRefetchCursors: [String: ScopeSyncCursorPayload] = [:]
+                        for (cid, boundary) in outcome.retiredBoundaries {
+                            if let requested = cursors[cid], boundary.isStrictlyAfter(requested) {
+                                staleRetiredRefetchCursors[cid] = boundary
                             }
-                            self.applyScopeSyncPage(payload, accountId: accountId, owner: owner,
-                                requestedDemands: requestedDemands, requestedConnectionEpoch: requestedConnectionEpoch,
-                                cursors: cursors, materializationRetries: materializationRetries,
-                                skipScopes: Set(staleRetiredRefetchCursors.keys),
-                                refetchCursors: staleRetiredRefetchCursors)
                         }
+                        self.applyScopeSyncPage(payload, accountId: accountId, owner: owner,
+                            requestedDemands: requestedDemands, requestedConnectionEpoch: requestedConnectionEpoch,
+                            cursors: cursors, materializationRetries: materializationRetries,
+                            skipScopes: Set(staleRetiredRefetchCursors.keys),
+                            refetchCursors: staleRetiredRefetchCursors)
                     }
                 }
             }
@@ -5592,14 +5967,15 @@ class E2eRepository: EventsControllerDelegate {
         var processedCids = Set<String>()
         var preemptedBackground = false
         while !remainingChannels.isEmpty {
-            // Dynamically check before EVERY entry: if the user clicked a channel that is still
-            // inside `remainingChannels`, jump it to the front immediately instead of processing
-            // unrelated background channels ahead of it.
+            // Dynamically check before EVERY batch: if the user clicked a channel that is still
+            // inside `remainingChannels`, process that priority channel alone first so page 2
+            // preemption can immediately kick in. Otherwise persist all remaining channels in
+            // this chunk in ONE batched Core Data transaction + ONE `saveSyncCursors` write.
             let remainingKeys = Set(remainingChannels.map(\.0))
-            let entry: (String, E2eSyncChannelPayload)
+            let entriesToProcess: [(String, E2eSyncChannelPayload)]
             if let priorityInResponse = activePrioritySyncCid(in: remainingKeys),
                let idx = remainingChannels.firstIndex(where: { $0.0 == priorityInResponse }) {
-                entry = remainingChannels.remove(at: idx)
+                entriesToProcess = [remainingChannels.remove(at: idx)]
             } else {
                 // If no active priority channel remains in this response, check whether a clicked
                 // channel already finished page 1 with `has_more` or is waiting outside this
@@ -5611,6 +5987,8 @@ class E2eRepository: EventsControllerDelegate {
                 })
                 let outsideCandidates = Set(nextCursors.keys.filter { payload.channels[$0]?.hasMore == true && !failedScopes.contains($0) })
                     .union(deferredSyncCursors.keys)
+                    .union(prefetchedSyncChunk.map { Set($0.cursors.keys) } ?? [])
+                    .union(pendingInitialSyncCursorBatches.flatMap(\.keys))
                     .union(pendingNeedsSync)
                 syncLock.unlock()
                 if activePrioritySyncCid(in: outsideCandidates) != nil {
@@ -5624,19 +6002,23 @@ class E2eRepository: EventsControllerDelegate {
                     preemptedBackground = true
                     break
                 }
-                entry = remainingChannels.removeFirst()
-            }
-            let cidString = entry.0
-            let channelPayload = entry.1
-            processedCids.insert(cidString)
-            guard let cid = try? ChannelId(cid: cidString) else {
-                self.sessionProgress.markPartial()
-                failedScopes.insert(cidString)
-                log.error("[E2eSync] state=invalid_scope_cid", subsystems: .mls)
-                continue
+                entriesToProcess = remainingChannels
+                remainingChannels.removeAll(keepingCapacity: true)
             }
 
-            do {
+            var validEntries: [(cidString: String, cid: ChannelId, payload: E2eSyncChannelPayload)] = []
+            validEntries.reserveCapacity(entriesToProcess.count)
+            var batchPages: [E2eeDurableInboxStore.BatchPageInput] = []
+            batchPages.reserveCapacity(entriesToProcess.count)
+
+            for (cidString, channelPayload) in entriesToProcess {
+                processedCids.insert(cidString)
+                guard let cid = try? ChannelId(cid: cidString) else {
+                    self.sessionProgress.markPartial()
+                    failedScopes.insert(cidString)
+                    log.error("[E2eSync] state=invalid_scope_cid", subsystems: .mls)
+                    continue
+                }
                 for event in channelPayload.events {
                     if case .protocol = event.event {
                         log.info("mls_scope_trace stage=protocol_received cid=\(cidString) event_id=\(event.eventId) created_at=\(event.createdAtRaw)", subsystems: .mls)
@@ -5652,97 +6034,124 @@ class E2eRepository: EventsControllerDelegate {
                     }
                     return true
                 }()
-                let persisted = try self.durableInboxStore.persistPage(
-                    accountId: accountId,
+                validEntries.append((cidString: cidString, cid: cid, payload: channelPayload))
+                batchPages.append(E2eeDurableInboxStore.BatchPageInput(
                     scopeCid: cidString,
                     events: channelPayload.events,
                     hasMore: channelPayload.hasMore,
                     nextCursor: channelPayload.nextCursor,
                     allowFilteredNextCursor: allowFilteredNextCursor
-                )
-                nextRetries.removeValue(forKey: cidString)
-                self.emitDurableInboxTelemetry(persisted.backlog)
-                if let fetchCursor = persisted.fetchCursor {
-                    nextCursors[cidString] = fetchCursor
-                    // Rollback-only mirror for versions predating the durable store.
-                    self.saveSyncCursors([cidString: fetchCursor])
-                    if let owner = self.bootstrapOwnerStamp() {
-                        try? self.mlsClient.removeRecoveryCheckpoint(key: self.initialJoinSyncKey(cidString, owner: owner))
+                ))
+            }
+
+            let persistResults = self.durableInboxStore.persistPagesBatch(
+                accountId: accountId,
+                pages: batchPages
+            )
+
+            var batchFetchCursors: [String: ScopeSyncCursorPayload] = [:]
+            var succeededEntries: [(cidString: String, cid: ChannelId, payload: E2eSyncChannelPayload, persisted: E2eeDurableInboxStore.PersistPageResult)] = []
+            succeededEntries.reserveCapacity(validEntries.count)
+            let bootstrapOwner = self.bootstrapOwnerStamp()
+
+            for item in validEntries {
+                let cidString = item.cidString
+                let channelPayload = item.payload
+                guard let result = persistResults[cidString] else { continue }
+                switch result {
+                case .success(let persisted):
+                    nextRetries.removeValue(forKey: cidString)
+                    self.emitDurableInboxTelemetry(persisted.backlog)
+                    if let fetchCursor = persisted.fetchCursor {
+                        nextCursors[cidString] = fetchCursor
+                        batchFetchCursors[cidString] = fetchCursor
+                        if let bootstrapOwner {
+                            try? self.mlsClient.removeRecoveryCheckpoint(key: self.initialJoinSyncKey(cidString, owner: bootstrapOwner))
+                        }
                     }
+                    succeededEntries.append((cidString: cidString, cid: item.cid, payload: channelPayload, persisted: persisted))
+                case .failure(let error):
+                    self.sessionProgress.markPartial()
+                    failedScopes.insert(cidString)
+                    let diagnosticId: String?
+                    if case E2eeDurableInboxError.duplicateEventPayloadMismatch(let eventId) = error {
+                        diagnosticId = eventId
+                    } else {
+                        diagnosticId = channelPayload.events.first?.eventId
+                    }
+                    if let diagnosticId {
+                        MlsIncomingTrace.record(.scopePageFailed, uuid: diagnosticId, ciphertext: nil, error: error)
+                    }
+                    if case .invalidPagination = error as? E2eeDurableInboxError,
+                       let original = cursors[cidString],
+                       (materializationRetries[cidString] ?? 0) < 3 {
+                        retryCursors[cidString] = original
+                        nextRetries[cidString] = (materializationRetries[cidString] ?? 0) + 1
+                        log.warning("[E2eSync] state=page_materialization_pending action=retry_same_cursor", subsystems: .mls)
+                        continue
+                    }
+                    let repairCategory: String
+                    switch error as? E2eeDurableInboxError {
+                    case .backlogLimitExceeded(_, let scopePending, let accountPending):
+                        repairCategory = "durable_backlog_limit"
+                        log.error(
+                            "[E2eTelemetry] durable_inbox_backlog_rejected scope_pending=\(scopePending) account_pending=\(accountPending)",
+                            subsystems: .mls
+                        )
+                    case .pageTooLarge(_, let rawBytes, let maximumRawBytes):
+                        repairCategory = "durable_page_too_large"
+                        log.error(
+                            "[E2eTelemetry] durable_inbox_page_rejected page_raw_bytes=\(rawBytes) maximum_raw_bytes=\(maximumRawBytes)",
+                            subsystems: .mls
+                        )
+                    default:
+                        repairCategory = "page_persistence_failed"
+                    }
+                    do {
+                        try self.durableInboxStore.recordRepairIssue(
+                            accountId: accountId,
+                            scopeCid: cidString,
+                            eventId: nil,
+                            category: repairCategory,
+                            details: String(describing: error)
+                        )
+                    } catch {
+                        log.error(
+                            "[E2eSync] state=page_repair_persist_failed "
+                                + PrivacySafeLogMetadata.errorFields(error),
+                            subsystems: .mls
+                        )
+                    }
+                    log.error(
+                        "[E2eSync] state=page_persist_failed \(PrivacySafeLogMetadata.errorFields(error))",
+                        subsystems: .mls
+                    )
                 }
+            }
+
+            if !batchFetchCursors.isEmpty {
+                // Rollback-only mirror for versions predating the durable store (single write per chunk).
+                self.saveSyncCursors(batchFetchCursors)
+            }
+
+            for item in succeededEntries {
                 self.processE2eSyncEvents(
-                    persisted.insertedEvents,
-                    cid: cid,
-                    cidString: cidString
+                    item.persisted.insertedEvents,
+                    cid: item.cid,
+                    cidString: item.cidString
                 )
-                if !channelPayload.hasMore {
+                if !item.payload.hasMore {
                     self.syncLock.lock()
-                    if self.successfulSyncScopes.insert(cidString).inserted {
-                        self.pendingSyncReadinessScopes.insert(cidString)
+                    if self.successfulSyncScopes.insert(item.cidString).inserted {
+                        self.pendingSyncReadinessScopes.insert(item.cidString)
                     }
-                    self.successfulSyncDemand[cidString] = requestedDemands[cidString]
-                    self.successfulSyncConnectionEpochs[cidString] = max(
-                        self.successfulSyncConnectionEpochs[cidString] ?? 0,
+                    self.successfulSyncDemand[item.cidString] = requestedDemands[item.cidString]
+                    self.successfulSyncConnectionEpochs[item.cidString] = max(
+                        self.successfulSyncConnectionEpochs[item.cidString] ?? 0,
                         requestedConnectionEpoch
                     )
                     self.syncLock.unlock()
                 }
-            } catch {
-                self.sessionProgress.markPartial()
-                failedScopes.insert(cidString)
-                let diagnosticId: String?
-                if case E2eeDurableInboxError.duplicateEventPayloadMismatch(let eventId) = error {
-                    diagnosticId = eventId
-                } else {
-                    diagnosticId = channelPayload.events.first?.eventId
-                }
-                if let diagnosticId {
-                    MlsIncomingTrace.record(.scopePageFailed, uuid: diagnosticId, ciphertext: nil, error: error)
-                }
-                if case .invalidPagination = error as? E2eeDurableInboxError,
-                   let original = cursors[cidString],
-                   (materializationRetries[cidString] ?? 0) < 3 {
-                    retryCursors[cidString] = original
-                    nextRetries[cidString] = (materializationRetries[cidString] ?? 0) + 1
-                    log.warning("[E2eSync] state=page_materialization_pending action=retry_same_cursor", subsystems: .mls)
-                    continue
-                }
-                let repairCategory: String
-                switch error as? E2eeDurableInboxError {
-                case .backlogLimitExceeded(let scopeCid, let scopePending, let accountPending):
-                    repairCategory = "durable_backlog_limit"
-                    log.error(
-                        "[E2eTelemetry] durable_inbox_backlog_rejected scope_pending=\(scopePending) account_pending=\(accountPending)",
-                        subsystems: .mls
-                    )
-                case .pageTooLarge(let scopeCid, let rawBytes, let maximumRawBytes):
-                    repairCategory = "durable_page_too_large"
-                    log.error(
-                        "[E2eTelemetry] durable_inbox_page_rejected page_raw_bytes=\(rawBytes) maximum_raw_bytes=\(maximumRawBytes)",
-                        subsystems: .mls
-                    )
-                default:
-                    repairCategory = "page_persistence_failed"
-                }
-                do {
-                    try self.durableInboxStore.recordRepairIssue(
-                        accountId: accountId,
-                        scopeCid: cidString,
-                        eventId: nil,
-                        category: repairCategory,
-                        details: String(describing: error)
-                    )
-                } catch {
-                    log.error(
-                        "[E2eSync] state=page_repair_persist_failed "
-                            + PrivacySafeLogMetadata.errorFields(error),
-                        subsystems: .mls
-                    )
-                }
-                log.error(
-                    "[E2eSync] state=page_persist_failed \(PrivacySafeLogMetadata.errorFields(error))",
-                    subsystems: .mls
-                )
             }
         }
 
@@ -5759,6 +6168,8 @@ class E2eRepository: EventsControllerDelegate {
         if retryCursors.isEmpty {
             syncLock.lock()
             let deferredKeys = Set(deferredSyncCursors.keys)
+            let queuedBatchKeys = Set(pendingInitialSyncCursorBatches.flatMap(\.keys))
+            let prefetchedKeys: Set<String> = prefetchedSyncChunk.map { Set($0.cursors.keys) } ?? []
             let pendingKeys = Set(pendingChannelSyncCids.filter {
                 !successfulSyncScopes.contains($0) || successfulSyncDemand[$0] != (scopeSyncDemand[$0]?.id ?? owner)
             })
@@ -5780,6 +6191,63 @@ class E2eRepository: EventsControllerDelegate {
                 syncLock.unlock()
                 if let priorityCursor {
                     syncPage(cursors: [priorityDeferred: priorityCursor], materializationRetries: nextRetries)
+                    return
+                }
+            }
+            if activePrioritySyncCid(in: Set(remaining.keys)) == nil,
+               let priorityQueued = activePrioritySyncCid(in: queuedBatchKeys) {
+                var priorityCursor: ScopeSyncCursorPayload?
+                syncLock.lock()
+                for (cid, cursor) in remaining { deferredSyncCursors[cid] = cursor }
+                for idx in pendingInitialSyncCursorBatches.indices {
+                    if let cursor = pendingInitialSyncCursorBatches[idx].removeValue(forKey: priorityQueued) {
+                        priorityCursor = cursor
+                        if pendingInitialSyncCursorBatches[idx].isEmpty {
+                            pendingInitialSyncCursorBatches.remove(at: idx)
+                        }
+                        break
+                    }
+                }
+                syncLock.unlock()
+                if let priorityCursor {
+                    syncPage(cursors: [priorityQueued: priorityCursor], materializationRetries: nextRetries)
+                    return
+                }
+            }
+            if activePrioritySyncCid(in: Set(remaining.keys)) == nil,
+               let priorityPrefetched = activePrioritySyncCid(in: prefetchedKeys) {
+                var priorityCursor: ScopeSyncCursorPayload?
+                var readyPrefetch: (PrefetchedSyncChunk, Result<E2eSyncPayload, Error>)?
+                syncLock.lock()
+                if let prefetched = prefetchedSyncChunk,
+                   let cursor = prefetched.cursors[priorityPrefetched] {
+                    prefetchedSyncChunk = nil
+                    prefetched.waitingConsumer = nil
+                    for (cid, c) in remaining { deferredSyncCursors[cid] = c }
+                    if let result = prefetched.result {
+                        readyPrefetch = (prefetched, result)
+                    } else {
+                        priorityCursor = cursor
+                        for (cid, c) in prefetched.cursors where cid != priorityPrefetched {
+                            deferredSyncCursors[cid] = c
+                        }
+                    }
+                }
+                syncLock.unlock()
+                if let (prefetched, result) = readyPrefetch {
+                    handleSyncPageResult(
+                        result,
+                        owner: prefetched.owner,
+                        cursors: prefetched.cursors,
+                        requestedDemands: prefetched.requestedDemands,
+                        requestedConnectionEpoch: prefetched.requestedConnectionEpoch,
+                        materializationRetries: [:],
+                        scopesWaitingForRemovals: nil
+                    )
+                    return
+                }
+                if let priorityCursor {
+                    syncPage(cursors: [priorityPrefetched: priorityCursor], materializationRetries: nextRetries)
                     return
                 }
             }
@@ -6058,23 +6526,57 @@ class E2eRepository: EventsControllerDelegate {
         finishSyncAfterDurableTurns(cids, owner: sessionProgress.owner)
     }
 
-    private func finishSyncAfterDurableTurns(_ cids: Set<String>, owner: UUID) {
-        // A drain deliberately yields every 100 envelopes. Its next turn can be queued
-        // behind this barrier, so one barrier alone does not prove the durable prefix
-        // has settled. Continue behind real queued turns, never a timer or network poll.
-        let barrier = BlockOperation { [weak self] in
-            guard let self, self.sessionProgress.owns(owner), let accountId = self.mlsClient.userId else { return }
-            self.durableApplyLock.lock()
-            let pending = cids.filter { self.scheduledDurableDrains.contains("\(accountId)|\($0)") }
-            self.durableApplyLock.unlock()
-            if pending.isEmpty {
-                self.finishSessionDelta()
-            } else {
-                self.finishSyncAfterDurableTurns(pending, owner: owner)
-            }
+    private func resolveEffectiveScopeCids(for cids: Set<String>) -> [String: String] {
+        var resolved: [String: String] = [:]
+        resolved.reserveCapacity(cids.count)
+        for raw in cids {
+            let effectiveRaw = (try? ChannelId(cid: raw)).map { mlsGroupCid(for: $0).rawValue } ?? raw
+            resolved[raw] = effectiveRaw
         }
-        barrier.queuePriority = .low
-        enqueueGroupOperation(barrier, cidStrings: cids)
+        return resolved
+    }
+
+    private func finishSyncAfterDurableTurns(_ cids: Set<String>, owner: UUID) {
+        guard sessionProgress.owns(owner), let accountId = mlsClient.userId else { return }
+        let effectiveByRaw = resolveEffectiveScopeCids(for: cids)
+        var drainKeys = Set<String>()
+        drainKeys.reserveCapacity(cids.count * 2)
+        var effectiveScopeCids = Set<String>()
+        effectiveScopeCids.reserveCapacity(cids.count)
+        for (raw, effectiveRaw) in effectiveByRaw {
+            drainKeys.insert("\(accountId)|\(raw)")
+            drainKeys.insert("\(accountId)|\(effectiveRaw)")
+            effectiveScopeCids.insert(effectiveRaw)
+        }
+
+        // Wait event-driven for scheduled parallel durable drains to finish before acquiring
+        // a single mutation-executor barrier so we never spin on ScopeLease acquisition.
+        whenDurableDrainsSettle(drainKeys: drainKeys) { [weak self] in
+            guard let self, self.sessionProgress.owns(owner) else { return }
+            let barrier = BlockOperation { [weak self] in
+                guard let self, self.sessionProgress.owns(owner), let activeAccountId = self.mlsClient.userId else { return }
+                let latestEffectiveByRaw = self.resolveEffectiveScopeCids(for: cids)
+                self.durableApplyLock.lock()
+                let pending = cids.filter { raw in
+                    if self.scheduledDurableDrains.contains("\(activeAccountId)|\(raw)") {
+                        return true
+                    }
+                    if let effectiveRaw = latestEffectiveByRaw[raw],
+                       self.scheduledDurableDrains.contains("\(activeAccountId)|\(effectiveRaw)") {
+                        return true
+                    }
+                    return false
+                }
+                self.durableApplyLock.unlock()
+                if pending.isEmpty {
+                    self.finishSessionDelta()
+                } else {
+                    self.finishSyncAfterDurableTurns(pending, owner: owner)
+                }
+            }
+            barrier.queuePriority = .low
+            self.enqueueGroupOperation(barrier, cidStrings: effectiveScopeCids.isEmpty ? cids : effectiveScopeCids)
+        }
     }
 
     /// The last successful page and this scope's durable drain establish its
@@ -6169,6 +6671,8 @@ class E2eRepository: EventsControllerDelegate {
         let completions = activeSyncCompletions
         activeSyncCompletions.removeAll()
         pendingInitialSyncCursorBatches.removeAll()
+        prefetchedSyncChunk?.waitingConsumer = nil
+        prefetchedSyncChunk = nil
         // Same-demand duplicate notifications are already represented by this
         // successful durable delivery. New demand or failed transport keeps the
         // normal trailing run; this does not publish messaging readiness.
@@ -6371,6 +6875,8 @@ class E2eRepository: EventsControllerDelegate {
         activeSyncCompletions.removeAll()
         pendingInitialSyncCursorBatches.removeAll()
         deferredSyncCursors.removeAll()
+        prefetchedSyncChunk?.waitingConsumer = nil
+        prefetchedSyncChunk = nil
         publishedCompletedSyncScopes.removeAll()
         pendingChannelSyncCids.removeAll()
         pendingSyncCompletions.removeAll()
@@ -6393,128 +6899,1047 @@ class E2eRepository: EventsControllerDelegate {
         scheduleDurableDrain(cid: cid, cidString: cidString)
     }
 
+    /// Persists Option A terminal unavailability (`e2eeTerminalStateRaw = 1`) in a single Core Data
+    /// transaction so `NSFetchedResultsController` immediately renders `"Tin nhắn mã hoá không khả dụng"`
+    /// and preserves it across cold restarts. Already-decrypted rows are never downgraded.
+    func markMessagesTerminallyUnavailable(_ messageIds: [MessageId]) {
+        let uniqueIds = Set(messageIds)
+        guard !uniqueIds.isEmpty else { return }
+        do {
+            try database.writeAndWait { session in
+                guard let context = session as? NSManagedObjectContext else { return }
+                let messages = try MessageDTO.load(ids: uniqueIds, context: context)
+                var newestTerminalByChannelCid: [String: MessageDTO] = [:]
+                for (_, dto) in messages {
+                    guard dto.encryptedData != nil,
+                          dto.decryptedMessage == nil,
+                          dto.deletedAt == nil,
+                          !dto.isHardDeleted,
+                          dto.type != MessageType.deleted.rawValue else { continue }
+                    if dto.e2eeTerminalState != .terminalUnavailable {
+                        dto.e2eeTerminalState = .terminalUnavailable
+                        dto.prepareDefaultSortKeyIfNeeded()
+                        if let channel = dto.channel,
+                           MessageDTO.isEligibleChannelPreview(dto, cid: channel.cid, context: context) {
+                            let existing = newestTerminalByChannelCid[channel.cid]
+                            let candidateDate = (dto.locallyCreatedAt ?? dto.createdAt).bridgeDate
+                            let existingDate = existing.map { ($0.locallyCreatedAt ?? $0.createdAt).bridgeDate } ?? .distantPast
+                            if candidateDate >= existingDate {
+                                newestTerminalByChannelCid[channel.cid] = dto
+                            }
+                        }
+                    }
+                }
+                for (_, newest) in newestTerminalByChannelCid {
+                    context.promoteChannelPreviewIfNewer(newest)
+                }
+            }
+        } catch {
+            log.warning(
+                "[E2E] state=mark_terminal_unavailable_failed count=\(uniqueIds.count) "
+                    + PrivacySafeLogMetadata.errorFields(error),
+                subsystems: .mls
+            )
+        }
+    }
+
+    private func clearPendingLkgCoalescing(for scopeCid: String) {
+        durableApplyLock.lock()
+        pendingLkgDecryptedCountByScope.removeValue(forKey: scopeCid)
+        pendingLkgCursorByScope.removeValue(forKey: scopeCid)
+        durableApplyLock.unlock()
+    }
+
+    private func recordBatchDecryptForCoalescedLkg(
+        scopeCid: String,
+        group: Group,
+        decryptedCount: Int,
+        cursor: MlsLkgCursorSnapshot?
+    ) {
+        guard decryptedCount > 0 else { return }
+        durableApplyLock.lock()
+        let updatedCount = (pendingLkgDecryptedCountByScope[scopeCid] ?? 0) + decryptedCount
+        if let cursor {
+            pendingLkgCursorByScope[scopeCid] = cursor
+        }
+        let shouldCaptureNow = updatedCount >= Self.lkgCoalesceMessageThreshold
+        let captureCursor: MlsLkgCursorSnapshot?
+        if shouldCaptureNow {
+            pendingLkgDecryptedCountByScope[scopeCid] = 0
+            captureCursor = pendingLkgCursorByScope.removeValue(forKey: scopeCid) ?? cursor
+        } else {
+            pendingLkgDecryptedCountByScope[scopeCid] = updatedCount
+            captureCursor = nil
+        }
+        durableApplyLock.unlock()
+
+        if shouldCaptureNow {
+            lkgBackupQueue.async { [weak self] in
+                guard let self, let loadedGroup = try? self.mlsClient.loadGroup(with: scopeCid) else { return }
+                self.mlsClient.captureVerifiedLkgBackup(
+                    cid: scopeCid,
+                    group: loadedGroup,
+                    cursor: captureCursor,
+                    trigger: "scope_catchup_500"
+                )
+            }
+        }
+    }
+
+    private func flushCoalescedLkgBackupOnScopeDrain(scopeCid: String) {
+        durableApplyLock.lock()
+        let pendingCount = pendingLkgDecryptedCountByScope.removeValue(forKey: scopeCid) ?? 0
+        let pendingCursor = pendingLkgCursorByScope.removeValue(forKey: scopeCid)
+        durableApplyLock.unlock()
+        guard pendingCount > 0 else { return }
+        lkgBackupQueue.async { [weak self] in
+            guard let self, let loadedGroup = try? self.mlsClient.loadGroup(with: scopeCid) else { return }
+            self.mlsClient.captureVerifiedLkgBackup(
+                cid: scopeCid,
+                group: loadedGroup,
+                cursor: pendingCursor,
+                trigger: "scope_drain_complete"
+            )
+        }
+    }
+
+    private struct ParallelApplicationCandidate {
+        let envelope: E2eSyncEventEnvelope
+        let data: E2eSyncApplicationData
+        let targetCid: ChannelId
+        let ciphertext: Data
+    }
+
+    private struct ParallelDecryptedItem {
+        let candidate: ParallelApplicationCandidate
+        let payload: E2ePayload
+        let ciphertextHash: Data
+    }
+
+    private struct ParallelStageBScopePayload {
+        let accountId: String
+        let cid: ChannelId
+        let cidString: String
+        let effectiveCid: ChannelId
+        let group: Group
+        let decryptedItems: [ParallelDecryptedItem]
+        let validationFailures: [(ParallelApplicationCandidate, Error)]
+        let terminalCryptoFailures: [(ParallelApplicationCandidate, String, String)]
+        let onBlocked: () -> Void
+
+        var hasRatchetMutation: Bool {
+            !decryptedItems.isEmpty || !validationFailures.isEmpty
+        }
+
+        var totalHandledCount: Int {
+            decryptedItems.count + validationFailures.count + terminalCryptoFailures.count
+        }
+    }
+
+    static func classifyNonMutatingTerminalBatchDecryptFailure(
+        errorCode: String?,
+        errorMessage: String?,
+        localEpoch: UInt64,
+        incomingEpoch: Int64?
+    ) -> (isTerminal: Bool, category: String) {
+        let code = (errorCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg = errorMessage ?? ""
+        let combined = "\(code) \(msg)"
+        if code == "MessageAlreadyConsumed"
+            || code == "SecretReuseError"
+            || combined.contains("SecretReuseError")
+            || combined.contains("MessageAlreadyConsumed")
+            || combined.contains("already_consumed")
+            || combined.contains("requested secret was deleted")
+        {
+            return (true, "already_consumed")
+        }
+        if code == "CannotDecryptOwnMessage" || combined.contains("CannotDecryptOwnMessage") {
+            return (true, "cannot_decrypt_own_message")
+        }
+        if code == "NoPastEpochData"
+            || code == "EpochTooOld"
+            || combined.contains("NoPastEpochData")
+            || combined.contains("EpochTooOld")
+        {
+            return (true, "past_epoch_unavailable")
+        }
+        if code == "DeserializationError" || code == "DeserializationException" {
+            return (true, "malformed_ciphertext")
+        }
+        // Only classify TooDistantInThePast / WrongEpoch / CryptoError / InvalidSignature as
+        // in-batch terminal when strictly older than localEpoch so same-epoch TooDistantInThePast
+        // still routes through bounded same-epoch LKG self-rescue when eligible.
+        if let incomingEpoch, incomingEpoch >= 0, UInt64(incomingEpoch) < localEpoch {
+            if code == "TooDistantInThePast"
+                || code == "WrongEpoch"
+                || code == "InvalidMessage"
+                || code == "InvalidSignature"
+                || code == "CryptoError"
+                || code == "AeadDecryptionError"
+                || combined.contains("TooDistantInThePast")
+                || combined.contains("Generation is too old")
+            {
+                return (true, "past_epoch_unavailable")
+            }
+        }
+        return (false, "apply_failed")
+    }
+
     func scheduleDurableDrain(
         cid: ChannelId,
         cidString: String,
         resetProtocolBlock: Bool = false
     ) {
         guard let accountId = mlsClient.userId else { return }
+        let drainKey = "\(accountId)|\(cidString)"
         durableApplyLock.lock()
         if resetProtocolBlock {
             blockedDurableScopes.remove(cidString)
-            awaitingWelcomeSyncScopes.remove("\(accountId)|\(cidString)")
+            awaitingWelcomeSyncScopes.remove(drainKey)
         }
-        guard scheduledDurableDrains.insert("\(accountId)|\(cidString)").inserted else {
+        guard scheduledDurableDrains.insert(drainKey).inserted else {
             durableApplyLock.unlock()
             return
         }
         durableApplyLock.unlock()
 
-        let op = BlockOperation { [weak self] in
-            guard let self else { return }
-            var scheduleNext = false
-            defer {
-                self.durableApplyLock.lock()
-                self.scheduledDurableDrains.remove("\(accountId)|\(cidString)")
-                self.durableApplyLock.unlock()
-                if scheduleNext {
-                    self.scheduleDurableDrain(cid: cid, cidString: cidString)
-                }
+        enqueueScheduledDurableDrainTurn(
+            cid: cid,
+            cidString: cidString,
+            accountId: accountId,
+            drainKey: drainKey
+        )
+    }
+
+    private func enqueueScheduledDurableDrainTurn(
+        cid: ChannelId,
+        cidString: String,
+        accountId: String,
+        drainKey: String
+    ) {
+        let effectiveCid = mlsGroupCid(for: cid)
+        let effectiveCidString = effectiveCid.rawValue
+        readinessLock.lock()
+        let isForegroundDrain = activeBootstrapCid == cidString || activeBootstrapCid == effectiveCidString
+        readinessLock.unlock()
+
+        let admitted = parallelSyncScheduler.enqueueScope(
+            effectiveCidString,
+            queueKey: drainKey,
+            isPriority: isForegroundDrain
+        ) { [weak self] lease, effectivePriority in
+            guard let self else {
+                lease.release()
+                return
             }
-            self.durableApplyLock.lock()
-            let blocked = self.blockedDurableScopes.contains(cidString)
-            self.durableApplyLock.unlock()
-            guard !blocked else { return }
-            do {
-                _ = self.mlsClient.recoverPendingReceiveCheckpoint(cid: self.mlsGroupCid(for: cid).rawValue)
-                var attempts = 0
-                var observedPredecessors = Set<String>()
-                while attempts < 100 {
-                    let events = try self.durableInboxStore.loadPendingPrefix(
-                        accountId: accountId, scopeCid: cidString, limit: 100 - attempts
-                    )
-                    guard !events.isEmpty else {
-                        self.drainDeferredRealtimeScopeIfReady(cidString)
-                        return
-                    }
-                    var prefixChanged = false
-                    var index = 0
-                    while index < events.count {
-                        if let batchResult = self.drainApplicationBatchIfPossible(
-                            events: events,
-                            startIndex: index,
-                            accountId: accountId,
-                            cid: cid,
-                            cidString: cidString
-                        ) {
-                            attempts += batchResult.consumed
-                            index += batchResult.consumed
-                            switch batchResult.outcome {
-                            case .applied:
-                                self.durableApplyLock.lock()
-                                self.awaitingWelcomeSyncScopes.remove("\(accountId)|\(cidString)")
-                                self.durableApplyLock.unlock()
-                            case .awaitingWelcomeAdmission:
-                                self.durableApplyLock.lock()
-                                let shouldSync = self.awaitingWelcomeSyncScopes.insert("\(accountId)|\(cidString)").inserted
-                                self.durableApplyLock.unlock()
-                                if shouldSync {
-                                    self.performE2eChannelSync(cid: cid)
-                                }
-                                return
-                            case .blocked: return
-                            case .prefixChanged(let predecessor):
-                                guard observedPredecessors.insert(predecessor).inserted else {
-                                    throw E2eeDurableInboxError.outOfOrderApply(expectedEventId: predecessor, actualEventId: events[index - batchResult.consumed].eventId)
-                                }
-                                prefixChanged = true
-                            }
-                            if prefixChanged { break }
-                            continue
-                        }
-                        let event = events[index]
-                        index += 1
-                        attempts += 1
-                        switch self.applyDurableEvent(event, accountId: accountId, cid: cid, cidString: cidString) {
-                        case .applied:
-                            self.durableApplyLock.lock()
-                            self.awaitingWelcomeSyncScopes.remove("\(accountId)|\(cidString)")
-                            self.durableApplyLock.unlock()
-                        case .awaitingWelcomeAdmission:
-                            self.durableApplyLock.lock()
-                            let shouldSync = self.awaitingWelcomeSyncScopes.insert("\(accountId)|\(cidString)").inserted
-                            self.durableApplyLock.unlock()
-                            if shouldSync {
-                                self.performE2eChannelSync(cid: cid)
-                            }
-                            return
-                        case .blocked: return
-                        case .prefixChanged(let predecessor):
-                            // A WS event may have been read just before an HTTP page inserts
-                            // its older predecessor. Reload that durable prefix, never retry
-                            // native bytes out of order or classify this race as bad protocol.
-                            guard observedPredecessors.insert(predecessor).inserted else {
-                                throw E2eeDurableInboxError.outOfOrderApply(expectedEventId: predecessor, actualEventId: event.eventId)
-                            }
-                            prefixChanged = true
-                        }
-                        if prefixChanged { break }
-                    }
-                    if prefixChanged { continue }
-                    scheduleNext = true
-                    return
-                }
-                scheduleNext = true // Existing continuation yields after at most100 attempts.
-            } catch {
-                scheduleNext = false
-                self.blockDurableScope(cidString, eventId: nil, error: error)
+            self.runParallelDurableDrainStageA(
+                cid: cid,
+                cidString: cidString,
+                effectiveCid: effectiveCid,
+                accountId: accountId,
+                drainKey: drainKey,
+                lease: lease,
+                isPriority: effectivePriority
+            )
+        }
+        if !admitted {
+            completeDurableDrain(drainKey: drainKey)
+        }
+    }
+
+    private func completeDurableDrain(drainKey: String) {
+        durableApplyLock.lock()
+        scheduledDurableDrains.remove(drainKey)
+        let waiters = durableDrainWaiters.removeValue(forKey: drainKey) ?? []
+        durableApplyLock.unlock()
+
+        for waiter in waiters {
+            waiter()
+        }
+    }
+
+    private func whenDurableDrainsSettle(
+        drainKeys: Set<String>,
+        completion: @escaping () -> Void
+    ) {
+        guard !drainKeys.isEmpty else {
+            completion()
+            return
+        }
+        durableApplyLock.lock()
+        if let pendingKey = drainKeys.first(where: { scheduledDurableDrains.contains($0) }) {
+            durableDrainWaiters[pendingKey, default: []].append { [weak self] in
+                self?.whenDurableDrainsSettle(drainKeys: drainKeys, completion: completion)
+            }
+            durableApplyLock.unlock()
+            return
+        }
+        durableApplyLock.unlock()
+        completion()
+    }
+
+    private func finishDurableDrainTurn(
+        drainKey: String,
+        cid: ChannelId,
+        cidString: String,
+        scheduleNext: Bool
+    ) {
+        if scheduleNext, let accountId = mlsClient.userId {
+            // Keep `drainKey` continuously present in `scheduledDurableDrains` across
+            // multi-turn continuations so event-driven waiters never see a false settled gap.
+            durableApplyLock.lock()
+            let stillScheduled = scheduledDurableDrains.contains(drainKey)
+            durableApplyLock.unlock()
+            if stillScheduled {
+                enqueueScheduledDurableDrainTurn(
+                    cid: cid,
+                    cidString: cidString,
+                    accountId: accountId,
+                    drainKey: drainKey
+                )
+                return
             }
         }
-        readinessLock.lock()
-        let isForegroundDrain = activeBootstrapCid == cidString
-        readinessLock.unlock()
-        op.queuePriority = isForegroundDrain ? .high : .low
-        enqueueGroupOperation(op, cidString: mlsGroupCid(for: cid).rawValue)
+        completeDurableDrain(drainKey: drainKey)
+    }
+
+    /// Wave 2 Stage A worker turn (runs concurrently across `K = 1...4` workers for distinct scopes
+    /// while holding `ScopeLease(effectiveCid)`):
+    /// 1. Handles empty drain (coalesced LKG flush) & Fast Path A (`.preJoinHistorical` / `.pendingGroup`).
+    /// 2. For contiguous decryptable `.application` runs (up to 64 messages), runs lock-free
+    ///    `Group.decryptApplicationBatchDeferred(msgs:)` + payload decode + AAD validation + SHA-256
+    ///    in RAM without touching the global `Provider` lock, then transfers `lease` to Stage B!
+    /// 3. For non-application / handshake / commit / cached-replay / index-0 crypto failures, transfers
+    ///    `lease` directly to `mutationExecutor.enqueuePreLeased` for exact serial execution!
+    private func runParallelDurableDrainStageA(
+        cid: ChannelId,
+        cidString: String,
+        effectiveCid: ChannelId,
+        accountId: String,
+        drainKey: String,
+        lease: MlsScopeLeaseCoordinator.Lease,
+        isPriority: Bool
+    ) {
+        durableApplyLock.lock()
+        let blocked = blockedDurableScopes.contains(cidString)
+        durableApplyLock.unlock()
+        guard !blocked else {
+            lease.release()
+            finishDurableDrainTurn(drainKey: drainKey, cid: cid, cidString: cidString, scheduleNext: false)
+            return
+        }
+
+        do {
+            _ = mlsClient.recoverPendingReceiveCheckpoint(cid: effectiveCid.rawValue)
+            let events = try durableInboxStore.loadPendingPrefix(
+                accountId: accountId,
+                scopeCid: cidString,
+                limit: 128
+            )
+            guard !events.isEmpty else {
+                flushCoalescedLkgBackupOnScopeDrain(scopeCid: effectiveCid.rawValue)
+                drainDeferredRealtimeScopeIfReady(cidString)
+                lease.release()
+                finishDurableDrainTurn(drainKey: drainKey, cid: cid, cidString: cidString, scheduleNext: false)
+                return
+            }
+
+            let firstDecryptableEpoch = firstDecryptableEpoch(for: effectiveCid)
+            let welcomeBoundary = try installedGenerationWelcomeBoundary(for: cidString)
+            let joinBoundary = try welcomeBoundary ?? durableInboxStore.localJoinBoundary(
+                accountId: accountId,
+                scopeCid: cidString
+            )
+            let awaitingBoundary = try durableInboxStore.localJoinReceiptProof(
+                accountId: accountId,
+                scopeCid: cidString
+            )?.status == .merged && joinBoundary == nil && welcomeBoundary == nil
+
+            let loadedGroup = try? mlsClient.loadGroup(with: effectiveCid.rawValue)
+            let groupLoaded = loadedGroup != nil
+            let localGeneration = Int(mlsClient.loadGenerationMarker(cid: effectiveCid.rawValue)?.generation ?? 0)
+
+            // Fast Path A: contiguous non-cryptographic `.preJoinHistorical` / `.pendingGroup` run.
+            var nonCryptoBatch: [(E2eSyncEventEnvelope, E2eeApplicationDisposition)] = []
+            var cursor = 0
+            while cursor < events.count && nonCryptoBatch.count < 100 {
+                let env = events[cursor]
+                switch env.event {
+                case .application(let data) where !data.isSystemMessage && data.groupGeneration == localGeneration:
+                    let action = E2eeApplicationEpochAction.resolve(
+                        envelope: env,
+                        messageEpoch: data.mlsEpoch,
+                        firstDecryptableEpoch: firstDecryptableEpoch,
+                        joinBoundary: joinBoundary,
+                        awaitingExternalCommitBoundary: awaitingBoundary,
+                        hasGroup: groupLoaded
+                    )
+                    switch action {
+                    case .preJoinHistorical:
+                        nonCryptoBatch.append((env, .preJoinHistorical))
+                        cursor += 1
+                    case .pendingGroup:
+                        nonCryptoBatch.append((env, .pendingGroup))
+                        cursor += 1
+                    case .decrypt:
+                        cursor = events.count
+                    }
+                case .messageUpdated(let data) where data.message.encryptedData != nil && !groupLoaded:
+                    let targetCid = data.message.cid ?? data.cid ?? cid
+                    if targetCid == cid || (targetCid.type == .topic && mlsGroupCid(for: targetCid) == effectiveCid) {
+                        nonCryptoBatch.append((env, .pendingGroup))
+                        cursor += 1
+                    } else {
+                        cursor = events.count
+                    }
+                default:
+                    cursor = events.count
+                }
+            }
+            if !nonCryptoBatch.isEmpty {
+                do {
+                    try durableInboxStore.markApplicationDispositionsAndApplied(
+                        accountId: accountId,
+                        scopeCid: cidString,
+                        applications: nonCryptoBatch
+                    )
+                    let preJoinIds: [MessageId] = nonCryptoBatch.compactMap { env, disposition in
+                        guard disposition == .preJoinHistorical,
+                              case .application(let data) = env.event else { return nil }
+                        return data.id
+                    }
+                    if !preJoinIds.isEmpty {
+                        markMessagesTerminallyUnavailable(preJoinIds)
+                    }
+                    durableApplyLock.lock()
+                    awaitingWelcomeSyncScopes.remove(drainKey)
+                    durableApplyLock.unlock()
+                    lease.release()
+                    finishDurableDrainTurn(drainKey: drainKey, cid: cid, cidString: cidString, scheduleNext: true)
+                    return
+                } catch let E2eeDurableInboxError.outOfOrderApply(expected, actual) where expected != actual {
+                    lease.release()
+                    finishDurableDrainTurn(drainKey: drainKey, cid: cid, cidString: cidString, scheduleNext: true)
+                    return
+                } catch {
+                    // Fall through to serial path below for exact error/repair classification.
+                }
+            }
+
+            // Stage A Fast Path B: contiguous decryptable `.application` run (up to 128 messages).
+            if let group = loadedGroup {
+                var candidates: [ParallelApplicationCandidate] = []
+                candidates.reserveCapacity(128)
+                var scan = 0
+                while scan < events.count && candidates.count < 128 {
+                    let env = events[scan]
+                    guard case .application(let data) = env.event,
+                          !data.isSystemMessage,
+                          data.groupGeneration == localGeneration,
+                          let mlsCiphertext = data.mlsCiphertext else { break }
+                    let action = E2eeApplicationEpochAction.resolve(
+                        envelope: env,
+                        messageEpoch: data.mlsEpoch,
+                        firstDecryptableEpoch: firstDecryptableEpoch,
+                        joinBoundary: joinBoundary,
+                        awaitingExternalCommitBoundary: awaitingBoundary,
+                        hasGroup: true
+                    )
+                    guard case .decrypt = action else { break }
+                    let targetCid = data.cid.flatMap { try? ChannelId(cid: $0) } ?? cid
+                    let cipherData = Data(mlsCiphertext)
+                    // Only own messages (or sender-absent payloads) can have a pre-stored durable own plaintext.
+                    // Skipping peer messages eliminates 5,000 serialized `e2eReadContext.refreshAllObjects()` stalls.
+                    if (data.user == nil || data.user?.id == accountId),
+                       durableOwnPlaintext(messageId: data.id, ciphertext: cipherData, cid: targetCid) != nil {
+                        break
+                    }
+                    candidates.append(ParallelApplicationCandidate(
+                        envelope: env,
+                        data: data,
+                        targetCid: targetCid,
+                        ciphertext: cipherData
+                    ))
+                    scan += 1
+                }
+
+                if !candidates.isEmpty {
+                    let candidateIds = candidates.map(\.data.id)
+                    var existingDecryptIds = Set<String>()
+                    e2eReadContext.performAndWait {
+                        let req = NSFetchRequest<MessageDecryptDTO>(entityName: MessageDecryptDTO.entityName)
+                        req.predicate = NSPredicate(format: "messageId IN %@", candidateIds)
+                        if let rows = try? self.e2eReadContext.fetch(req) {
+                            existingDecryptIds = Set(rows.map(\.messageId))
+                        }
+                    }
+                    var uncachedCount = 0
+                    while uncachedCount < candidates.count && !existingDecryptIds.contains(candidates[uncachedCount].data.id) {
+                        uncachedCount += 1
+                    }
+
+                    if uncachedCount > 0 {
+                        let batchCandidates = Array(candidates.prefix(uncachedCount))
+                        for item in batchCandidates {
+                            MlsIncomingTrace.record(.decryptStarted, uuid: item.data.id, ciphertext: item.ciphertext)
+                        }
+                        let groupEpoch = group.epoch()
+                        var decryptedItems: [ParallelDecryptedItem] = []
+                        decryptedItems.reserveCapacity(batchCandidates.count)
+                        var validationFailures: [(ParallelApplicationCandidate, Error)] = []
+                        var terminalCryptoFailures: [(ParallelApplicationCandidate, String, String)] = []
+                        let decoder = JSONDecoder()
+
+                        // Keep the SAME loaded `Group` open across non-mutating terminal errors
+                        // (`SecretReuseError` / `MessageAlreadyConsumed` / past-epoch errors) so
+                        // the entire scope batch completes in ONE Stage A pass without falling out
+                        // to `60 ms/msg` serial `MlsMutationExecutor`!
+                        var offset = 0
+                        while offset < batchCandidates.count {
+                            let sliceCiphertexts = batchCandidates[offset...].map(\.ciphertext)
+                            guard let batchOutput = try? mlsClient.decryptApplicationBatchDeferred(
+                                ciphertexts: sliceCiphertexts,
+                                in: group
+                            ) else {
+                                break
+                            }
+                            for (relIdx, processed) in batchOutput.messages.enumerated() {
+                                let item = batchCandidates[offset + relIdx]
+                                MlsIncomingTrace.record(.decryptSucceeded, uuid: item.data.id, ciphertext: item.ciphertext)
+                                do {
+                                    guard processed.messageType == .applicationMessage else {
+                                        throw ClientError.Unexpected("Expected an MLS application message.")
+                                    }
+                                    guard let content = processed.content else {
+                                        throw ClientError.Unexpected("Decrypt message failed: content not found.")
+                                    }
+                                    let rawPayload = try decoder.decode(E2ePayload.self, from: content)
+                                    let validated = try E2eeArchiveMessageValidator.validate(
+                                        rawPayload,
+                                        processedAAD: processed.aad,
+                                        messageId: item.data.id,
+                                        cid: item.targetCid.rawValue,
+                                        groupCid: effectiveCid.rawValue,
+                                        expectedEnvelope: item.data.e2eeReceivedEnvelope
+                                    )
+                                    let hash = Data(SHA256.hash(data: item.ciphertext))
+                                    decryptedItems.append(ParallelDecryptedItem(
+                                        candidate: item,
+                                        payload: validated,
+                                        ciphertextHash: hash
+                                    ))
+                                } catch {
+                                    MlsIncomingTrace.record(.decryptFailed, uuid: item.data.id, ciphertext: item.ciphertext, error: error)
+                                    validationFailures.append((item, error))
+                                }
+                            }
+                            offset += batchOutput.messages.count
+                            if let failure = batchOutput.failure {
+                                guard offset < batchCandidates.count else { break }
+                                let failedItem = batchCandidates[offset]
+                                let classification = Self.classifyNonMutatingTerminalBatchDecryptFailure(
+                                    errorCode: failure.errorCode,
+                                    errorMessage: failure.errorMessage,
+                                    localEpoch: groupEpoch,
+                                    incomingEpoch: failedItem.data.mlsEpoch
+                                )
+                                if classification.isTerminal {
+                                    let detailText = "\(failure.errorCode ?? "unknown"): \(failure.errorMessage ?? "")"
+                                    MlsIncomingTrace.record(
+                                        .decryptFailed,
+                                        uuid: failedItem.data.id,
+                                        ciphertext: failedItem.ciphertext,
+                                        error: MlsError.MessageAlreadyConsumed(message: detailText)
+                                    )
+                                    terminalCryptoFailures.append((failedItem, classification.category, detailText))
+                                    offset += 1
+                                    continue
+                                }
+                                break
+                            } else {
+                                break
+                            }
+                        }
+
+                        let totalHandled = decryptedItems.count + validationFailures.count + terminalCryptoFailures.count
+                        if totalHandled > 0 {
+                            var scopeBlockedInStageB = false
+                            let stageBPayload = ParallelStageBScopePayload(
+                                accountId: accountId,
+                                cid: cid,
+                                cidString: cidString,
+                                effectiveCid: effectiveCid,
+                                group: group,
+                                decryptedItems: decryptedItems,
+                                validationFailures: validationFailures,
+                                terminalCryptoFailures: terminalCryptoFailures,
+                                onBlocked: { scopeBlockedInStageB = true }
+                            )
+                            let entry = MlsParallelSyncScheduler.StageBEntry(
+                                scopeCid: effectiveCid.rawValue,
+                                lease: lease,
+                                messageCount: totalHandled,
+                                isPriority: isPriority,
+                                payload: stageBPayload,
+                                onAfterCommit: { [weak self] in
+                                    guard let self else { return }
+                                    self.finishDurableDrainTurn(
+                                        drainKey: drainKey,
+                                        cid: cid,
+                                        cidString: cidString,
+                                        scheduleNext: !scopeBlockedInStageB
+                                    )
+                                }
+                            )
+                            parallelSyncScheduler.submitStageB(entry)
+                            return
+                        }
+                    }
+                }
+            }
+
+            // Non-application event (Commit/Welcome/ExternalCommit/Metadata), cached replay,
+            // own plaintext, or index-0 crypto error: transfer the held lease to MlsMutationExecutor
+            // so the exact serial Wave 1 single-event path runs cleanly without re-acquiring the lease.
+            let priority: Operation.QueuePriority = isPriority ? .high : .low
+            mutationExecutor.enqueuePreLeased(
+                priority: priority,
+                work: { [weak self] in
+                    guard let self else {
+                        lease.release()
+                        return
+                    }
+                    let scheduleNext = self.runSerialDurableDrainTurn(
+                        cid: cid,
+                        cidString: cidString,
+                        accountId: accountId,
+                        drainKey: drainKey
+                    )
+                    lease.release()
+                    self.finishDurableDrainTurn(
+                        drainKey: drainKey,
+                        cid: cid,
+                        cidString: cidString,
+                        scheduleNext: scheduleNext
+                    )
+                },
+                onCancel: { [weak self] in
+                    lease.release()
+                    self?.finishDurableDrainTurn(
+                        drainKey: drainKey,
+                        cid: cid,
+                        cidString: cidString,
+                        scheduleNext: false
+                    )
+                }
+            )
+        } catch {
+            blockDurableScope(cidString, eventId: nil, error: error)
+            lease.release()
+            finishDurableDrainTurn(drainKey: drainKey, cid: cid, cidString: cidString, scheduleNext: false)
+        }
+    }
+
+    /// Serial durable drain turn executed on `MlsMutationExecutor` (while holding `ScopeLease`)
+    /// for protocol commits, welcomes, external join finalization, metadata, cached replays, and
+    /// index-0 application decryption failures (LKG self-rescue + Option A terminal quarantine).
+    private func runSerialDurableDrainTurn(
+        cid: ChannelId,
+        cidString: String,
+        accountId: String,
+        drainKey: String
+    ) -> Bool {
+        durableApplyLock.lock()
+        let blocked = blockedDurableScopes.contains(cidString)
+        durableApplyLock.unlock()
+        guard !blocked else { return false }
+
+        do {
+            var attempts = 0
+            var observedPredecessors = Set<String>()
+            while attempts < 100 {
+                let events = try durableInboxStore.loadPendingPrefix(
+                    accountId: accountId,
+                    scopeCid: cidString,
+                    limit: 100 - attempts
+                )
+                guard !events.isEmpty else {
+                    flushCoalescedLkgBackupOnScopeDrain(scopeCid: mlsGroupCid(for: cid).rawValue)
+                    drainDeferredRealtimeScopeIfReady(cidString)
+                    return false
+                }
+                var prefixChanged = false
+                var index = 0
+                while index < events.count {
+                    // After handling the leading serial item(s), hand back to parallel Stage A
+                    // whenever a contiguous uncached `.application` run is next (if K > 1).
+                    if index > 0, parallelSyncScheduler.maxDecryptWorkers > 1 {
+                        if case .application(let app) = events[index].event, !app.isSystemMessage {
+                            return true
+                        }
+                    }
+                    let event = events[index]
+                    index += 1
+                    attempts += 1
+                    switch applyDurableEvent(event, accountId: accountId, cid: cid, cidString: cidString) {
+                    case .applied:
+                        durableApplyLock.lock()
+                        awaitingWelcomeSyncScopes.remove(drainKey)
+                        durableApplyLock.unlock()
+                    case .awaitingWelcomeAdmission:
+                        durableApplyLock.lock()
+                        let shouldSync = awaitingWelcomeSyncScopes.insert(drainKey).inserted
+                        durableApplyLock.unlock()
+                        if shouldSync {
+                            performE2eChannelSync(cid: cid)
+                        }
+                        return false
+                    case .blocked:
+                        return false
+                    case .prefixChanged(let predecessor):
+                        guard observedPredecessors.insert(predecessor).inserted else {
+                            throw E2eeDurableInboxError.outOfOrderApply(
+                                expectedEventId: predecessor,
+                                actualEventId: event.eventId
+                            )
+                        }
+                        prefixChanged = true
+                    }
+                    if prefixChanged { break }
+                }
+                if prefixChanged { continue }
+                return true
+            }
+            return true
+        } catch {
+            blockDurableScope(cidString, eventId: nil, error: error)
+            return false
+        }
+    }
+
+    /// Wave 2 Stage B Single Serial Committer (runs on `MlsMutationExecutor` holding all leases
+    /// for the micro-batch):
+    /// 1. ONE bulk Core Data transaction (2 `IN %@` prefetches for all messages across all scopes in
+    ///    the micro-batch + single channel preview promotion per channel + `plaintextPersisted = true`).
+    ///    If Core Data fails, NEVER calls `saveStatesBatch` so OpenMLS SQLite ratchets stay untouched.
+    /// 2. ONE `mlsClient.saveStatesBatch(of: mutatedGroups)` SQLite WAL `SAVEPOINT` across all
+    ///    mutated groups in the micro-batch (with pre-save receive checkpoints & rollback on error).
+    /// 3. Durable inbox cursor advance + post-decrypt validation failure persistence + coalesced LKG.
+    /// 4. Post-commit preview hydration, `encryptedMessageStates` reset, and contiguous `msg_seq`.
+    private func commitParallelStageBBatch(_ entries: [MlsParallelSyncScheduler.StageBEntry]) {
+        let scopes = entries.compactMap { $0.payload as? ParallelStageBScopePayload }
+        guard !scopes.isEmpty else { return }
+
+        var allMessageIds = Set<String>()
+        var totalDecryptedCount = 0
+        for scope in scopes {
+            totalDecryptedCount += scope.decryptedItems.count
+            for item in scope.decryptedItems {
+                allMessageIds.insert(item.candidate.data.id)
+            }
+        }
+
+        // 1. Bulk Core Data upsert for ALL decrypted plaintexts across ALL scopes in this micro-batch.
+        var supersededIdsByScope: [String: Set<String>] = [:]
+        if totalDecryptedCount > 0 {
+            do {
+                try database.writeAndWait { session in
+                    let context = session as? NSManagedObjectContext
+                    var prefetchedMessages: [String: MessageDTO]?
+                    var prefetchedDecrypts: [String: MessageDecryptDTO]?
+                    if let context, !allMessageIds.isEmpty {
+                        prefetchedMessages = try MessageDTO.load(ids: allMessageIds, context: context)
+                        prefetchedDecrypts = try MessageDecryptDTO.load(messageIds: allMessageIds, context: context)
+                    }
+                    var newestPreviewByChannelCid: [String: MessageDTO] = [:]
+
+                    for scope in scopes where !scope.decryptedItems.isEmpty {
+                        var supersededIds = Set<String>()
+                        for item in scope.decryptedItems {
+                            let messageId = item.candidate.data.id
+                            let message = prefetchedMessages?[messageId] ?? (context == nil ? session.message(id: messageId) : nil)
+                            if let incomingUpdatedAt = item.candidate.data.updatedAt,
+                               let message,
+                               message.deletedAt == nil, !message.isHardDeleted, message.type != "deleted",
+                               let existingCipher = message.encryptedData,
+                               existingCipher != item.candidate.ciphertext,
+                               incomingUpdatedAt > message.updatedAt.bridgeDate {
+                                message.encryptedData = item.candidate.ciphertext
+                                message.updatedAt = incomingUpdatedAt.bridgeDate
+                            }
+                            do {
+                                let savedDecrypt: MessageDecryptDTO
+                                if let context {
+                                    savedDecrypt = try context.saveMessageDecrypt(
+                                        payload: item.payload,
+                                        messageId: messageId,
+                                        ciphertextHash: item.ciphertextHash,
+                                        prefetchedMessages: prefetchedMessages,
+                                        prefetchedDecrypts: prefetchedDecrypts,
+                                        promotePreview: false
+                                    )
+                                    prefetchedDecrypts?[messageId] = savedDecrypt
+                                } else {
+                                    savedDecrypt = try session.saveMessageDecrypt(
+                                        payload: item.payload,
+                                        messageId: messageId,
+                                        ciphertextHash: item.ciphertextHash
+                                    )
+                                }
+                                if let message {
+                                    if message.encryptedData == nil {
+                                        message.encryptedData = item.candidate.ciphertext
+                                    }
+                                    if message.decryptedMessage !== savedDecrypt {
+                                        message.decryptedMessage = savedDecrypt
+                                    }
+                                    message.text = item.payload.text
+                                    message.e2eeTerminalStateRaw = E2eeMessageTerminalState.normal.rawValue
+                                    message.forwardCid = item.payload.authenticatedMetadata?.forwardCid
+                                    message.prepareDefaultSortKeyIfNeeded()
+                                    if let context,
+                                       let channel = message.channel,
+                                       MessageDTO.isEligibleChannelPreview(message, cid: channel.cid, context: context) {
+                                        let existing = newestPreviewByChannelCid[channel.cid]
+                                        let candidateDate = (message.locallyCreatedAt ?? message.createdAt).bridgeDate
+                                        let existingDate = existing.map { ($0.locallyCreatedAt ?? $0.createdAt).bridgeDate } ?? .distantPast
+                                        if candidateDate >= existingDate {
+                                            newestPreviewByChannelCid[channel.cid] = message
+                                        }
+                                    }
+                                }
+                            } catch E2eCachedAttachmentsError.staleCiphertext {
+                                supersededIds.insert(messageId)
+                            }
+                        }
+                        if !supersededIds.isEmpty {
+                            supersededIdsByScope[scope.cidString] = supersededIds
+                        }
+                        if let context {
+                            let eventIds = scope.decryptedItems.map(\.candidate.envelope.eventId)
+                            let req = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
+                            req.predicate = NSPredicate(
+                                format: "accountId == %@ AND scopeCid == %@ AND eventId IN %@",
+                                scope.accountId,
+                                scope.cidString,
+                                eventIds
+                            )
+                            try context.fetch(req).forEach { $0.plaintextPersisted = true }
+                        }
+                    }
+
+                    if let context {
+                        for (_, newestMessage) in newestPreviewByChannelCid {
+                            context.promoteChannelPreviewIfNewer(newestMessage)
+                        }
+                    }
+                }
+            } catch {
+                // Layer 4 Durability Order: Core Data failed -> DO NOT call `saveStatesBatch`!
+                // Reloading groups on the next turn restores clean unmodified SQLite ratchets.
+                for scope in scopes {
+                    blockDurableScope(
+                        scope.cidString,
+                        eventId: scope.decryptedItems.last?.candidate.envelope.eventId,
+                        error: error
+                    )
+                    scope.onBlocked()
+                }
+                return
+            }
+        }
+
+        // 2. Capture pre-save receive checkpoints, then persist ALL ratchet-mutated groups in ONE SQLite WAL SAVEPOINT!
+        let handledScopes = scopes.filter { $0.totalHandledCount > 0 }
+        let ratchetMutatedScopes = handledScopes.filter(\.hasRatchetMutation)
+        var capturedCheckpoints: [String: Bool] = [:]
+        if !ratchetMutatedScopes.isEmpty {
+            for scope in ratchetMutatedScopes {
+                capturedCheckpoints[scope.effectiveCid.rawValue] = mlsClient.captureReceiveCheckpoint(
+                    cid: scope.effectiveCid.rawValue,
+                    group: scope.group
+                )
+            }
+
+            do {
+                try mlsClient.saveStatesBatch(of: ratchetMutatedScopes.map(\.group))
+            } catch {
+                for scope in ratchetMutatedScopes {
+                    let scopeRaw = scope.effectiveCid.rawValue
+                    var rolledBack = false
+                    if capturedCheckpoints[scopeRaw] == true {
+                        rolledBack = mlsClient.rollbackReceiveCheckpointIfSafe(
+                            cid: scopeRaw,
+                            group: scope.group
+                        )
+                    }
+                    if !rolledBack {
+                        let lkgOutcome = mlsClient.recoverScopeFromLkgBackup(
+                            cid: scopeRaw,
+                            expectedGroupId: scope.group.groupId(),
+                            reason: "parallel_stage_b_save_failure"
+                        )
+                        rolledBack = lkgOutcome.restored
+                    }
+                    log.warning(
+                        "[E2eSync] stage=parallel_stage_b_rollback scope=\(scope.cidString) rolled_back=\(rolledBack)",
+                        subsystems: .mls
+                    )
+                    blockDurableScope(
+                        scope.cidString,
+                        eventId: scope.decryptedItems.last?.candidate.envelope.eventId,
+                        error: error
+                    )
+                    scope.onBlocked()
+                }
+                return
+            }
+        }
+
+        // 3. Advance durable inbox cursors + persist validation/terminal failures + Option A
+        //    `MessageDTO.e2eeTerminalState = .terminalUnavailable` across ALL scopes in ONE Core Data transaction!
+        let presentation = database.persistentStoreCoordinator.encryptedMessageStates
+        var scopesByAccount: [String: [ParallelStageBScopePayload]] = [:]
+        for scope in handledScopes {
+            scopesByAccount[scope.accountId, default: []].append(scope)
+        }
+
+        var applyErrorsByScope: [String: Error] = [:]
+        for (accountId, accountScopes) in scopesByAccount {
+            var batchInputs: [E2eeDurableInboxStore.BatchScopeApplyInput] = []
+            batchInputs.reserveCapacity(accountScopes.count)
+            var terminalMessageIds = Set<MessageId>()
+
+            for scope in accountScopes {
+                var ordered: [E2eeDurableInboxStore.BatchScopeApplyEntry] = []
+                ordered.reserveCapacity(scope.totalHandledCount)
+                for item in scope.decryptedItems {
+                    ordered.append(.decrypted(item.candidate.envelope))
+                }
+                for (failedCandidate, validationError) in scope.validationFailures {
+                    let category = (validationError as? E2eeSyncApplyError)?.repairCategory ?? "apply_failed"
+                    ordered.append(.terminalFailed(
+                        envelope: failedCandidate.envelope,
+                        category: category,
+                        details: String(describing: validationError)
+                    ))
+                    terminalMessageIds.insert(failedCandidate.data.id)
+                }
+                for (failedCandidate, category, details) in scope.terminalCryptoFailures {
+                    ordered.append(.terminalFailed(
+                        envelope: failedCandidate.envelope,
+                        category: category,
+                        details: details
+                    ))
+                    terminalMessageIds.insert(failedCandidate.data.id)
+                }
+                if !scope.validationFailures.isEmpty || !scope.terminalCryptoFailures.isEmpty {
+                    ordered.sort {
+                        E2eSyncEventEnvelope.canonicalScopeSyncOrder($0.envelope, $1.envelope)
+                    }
+                }
+                batchInputs.append(E2eeDurableInboxStore.BatchScopeApplyInput(
+                    scopeCid: scope.cidString,
+                    entries: ordered
+                ))
+            }
+
+            let accountErrors = durableInboxStore.markBatchScopesApplied(
+                accountId: accountId,
+                scopes: batchInputs,
+                terminalMessageIds: terminalMessageIds
+            )
+            for (scopeCid, err) in accountErrors {
+                applyErrorsByScope[scopeCid] = err
+            }
+        }
+
+        for scope in handledScopes {
+            let scopeRaw = scope.effectiveCid.rawValue
+            let drainKey = "\(scope.accountId)|\(scope.cidString)"
+            if let error = applyErrorsByScope[scope.cidString] {
+                if case E2eeDurableInboxError.outOfOrderApply(let expected, let actual) = error, expected != actual {
+                    // Prefix changed concurrently while in flight; leave unblocked so next turn reloads cleanly.
+                    if capturedCheckpoints[scopeRaw] == true {
+                        _ = mlsClient.rollbackReceiveCheckpointIfSafe(cid: scopeRaw, group: scope.group)
+                    }
+                } else {
+                    if capturedCheckpoints[scopeRaw] == true {
+                        _ = mlsClient.rollbackReceiveCheckpointIfSafe(cid: scopeRaw, group: scope.group)
+                    }
+                    blockDurableScope(
+                        scope.cidString,
+                        eventId: scope.decryptedItems.last?.candidate.envelope.eventId
+                            ?? scope.terminalCryptoFailures.last?.0.envelope.eventId,
+                        error: error
+                    )
+                    scope.onBlocked()
+                }
+                continue
+            }
+
+            if capturedCheckpoints[scopeRaw] == true {
+                mlsClient.commitReceiveCheckpoint(cid: scopeRaw)
+            }
+            let latestEnvelope = scope.decryptedItems.last?.candidate.envelope
+                ?? scope.validationFailures.last?.0.envelope
+                ?? scope.terminalCryptoFailures.last?.0.envelope
+            let lkgCursor = latestEnvelope.map {
+                MlsLkgCursorSnapshot(createdAt: $0.createdAtRaw, eventId: $0.eventId)
+            }
+            recordBatchDecryptForCoalescedLkg(
+                scopeCid: scopeRaw,
+                group: scope.group,
+                decryptedCount: scope.decryptedItems.count,
+                cursor: lkgCursor
+            )
+
+            durableApplyLock.lock()
+            awaitingWelcomeSyncScopes.remove(drainKey)
+            durableApplyLock.unlock()
+
+            // 4. Post-commit preview hydration, terminal presentation state & contiguous msg_seq tracking.
+            let supersededIds = supersededIdsByScope[scope.cidString] ?? []
+            for item in scope.decryptedItems {
+                if !supersededIds.contains(item.candidate.data.id) {
+                    let key = EncryptedMessageStateStore.Key(
+                        cid: item.candidate.targetCid.rawValue,
+                        id: item.candidate.data.id,
+                        ciphertext: item.candidate.ciphertext
+                    )
+                    presentation.set(.encrypted, for: key)
+                    e2eeAttachmentReceiveCoordinator.hydratePreviews(
+                        payload: item.payload,
+                        messageId: item.candidate.data.id,
+                        cid: item.candidate.targetCid,
+                        source: .scopeSync
+                    )
+                }
+                consumeDeferredRealtimeMsgSeq(messageId: item.candidate.data.id)
+                recordRealtimeContiguousMsgSeq(
+                    item.candidate.data.canonicalMessageSequence,
+                    cid: item.candidate.targetCid,
+                    scope: scope.effectiveCid
+                )
+            }
+            for (failedCandidate, _) in scope.validationFailures {
+                let key = EncryptedMessageStateStore.Key(
+                    cid: failedCandidate.targetCid.rawValue,
+                    id: failedCandidate.data.id,
+                    ciphertext: failedCandidate.ciphertext
+                )
+                presentation.set(.unavailable, for: key)
+            }
+            for (failedCandidate, _, _) in scope.terminalCryptoFailures {
+                let key = EncryptedMessageStateStore.Key(
+                    cid: failedCandidate.targetCid.rawValue,
+                    id: failedCandidate.data.id,
+                    ciphertext: failedCandidate.ciphertext
+                )
+                presentation.set(.unavailable, for: key)
+            }
+        }
     }
 
     private enum DurableApplyOutcome {
@@ -6600,6 +8025,14 @@ class E2eRepository: EventsControllerDelegate {
                     scopeCid: cidString,
                     applications: nonCryptoBatch
                 )
+                let preJoinIds: [MessageId] = nonCryptoBatch.compactMap { env, disposition in
+                    guard disposition == .preJoinHistorical,
+                          case .application(let data) = env.event else { return nil }
+                    return data.id
+                }
+                if !preJoinIds.isEmpty {
+                    markMessagesTerminallyUnavailable(preJoinIds)
+                }
                 return (nonCryptoBatch.count, .applied)
             } catch let E2eeDurableInboxError.outOfOrderApply(expected, actual) where expected != actual {
                 return (nonCryptoBatch.count, .prefixChanged(expected))
@@ -6713,13 +8146,26 @@ class E2eRepository: EventsControllerDelegate {
 
         do {
             // 1. Persist ALL decrypted plaintexts + mark plaintextPersisted=true in ONE Core Data transaction.
+            //    Prefetch ALL MessageDTOs and MessageDecryptDTOs in 2 bulk `IN %@` fetch requests
+            //    (eliminating 2N per-item fetches) and promote channel previews once per channel at the end.
             var supersededIds = Set<String>()
             if !decryptedItems.isEmpty {
                 let eventIds = decryptedItems.map(\.candidate.envelope.eventId)
+                let messageIds = Set(decryptedItems.map(\.candidate.data.id))
                 try database.writeAndWait { session in
+                    let context = session as? NSManagedObjectContext
+                    var prefetchedMessages: [String: MessageDTO]?
+                    var prefetchedDecrypts: [String: MessageDecryptDTO]?
+                    if let context {
+                        prefetchedMessages = try MessageDTO.load(ids: messageIds, context: context)
+                        prefetchedDecrypts = try MessageDecryptDTO.load(messageIds: messageIds, context: context)
+                    }
+                    var newestPreviewByChannelCid: [String: MessageDTO] = [:]
                     for item in decryptedItems {
+                        let messageId = item.candidate.data.id
+                        let message = prefetchedMessages?[messageId] ?? (context == nil ? session.message(id: messageId) : nil)
                         if let incomingUpdatedAt = item.candidate.data.updatedAt,
-                           let message = session.message(id: item.candidate.data.id),
+                           let message,
                            message.deletedAt == nil, !message.isHardDeleted, message.type != "deleted",
                            let existingCipher = message.encryptedData,
                            existingCipher != item.candidate.ciphertext,
@@ -6734,20 +8180,45 @@ class E2eRepository: EventsControllerDelegate {
                             message.updatedAt = incomingUpdatedAt.bridgeDate
                         }
                         do {
-                            let savedDecrypt = try session.saveMessageDecrypt(
-                                payload: item.payload,
-                                messageId: item.candidate.data.id,
-                                ciphertextHash: item.ciphertextHash
-                            )
-                            if let message = session.message(id: item.candidate.data.id) {
+                            let savedDecrypt: MessageDecryptDTO
+                            if let context {
+                                savedDecrypt = try context.saveMessageDecrypt(
+                                    payload: item.payload,
+                                    messageId: messageId,
+                                    ciphertextHash: item.ciphertextHash,
+                                    prefetchedMessages: prefetchedMessages,
+                                    prefetchedDecrypts: prefetchedDecrypts,
+                                    promotePreview: false
+                                )
+                                prefetchedDecrypts?[messageId] = savedDecrypt
+                            } else {
+                                savedDecrypt = try session.saveMessageDecrypt(
+                                    payload: item.payload,
+                                    messageId: messageId,
+                                    ciphertextHash: item.ciphertextHash
+                                )
+                            }
+                            if let message {
                                 if message.encryptedData == nil {
                                     message.encryptedData = item.candidate.ciphertext
                                 }
-                                if message.decryptedMessage == nil {
+                                if message.decryptedMessage !== savedDecrypt {
                                     message.decryptedMessage = savedDecrypt
                                 }
                                 message.text = item.payload.text
+                                message.e2eeTerminalStateRaw = E2eeMessageTerminalState.normal.rawValue
                                 message.forwardCid = item.payload.authenticatedMetadata?.forwardCid
+                                message.prepareDefaultSortKeyIfNeeded()
+                                if let context,
+                                   let channel = message.channel,
+                                   MessageDTO.isEligibleChannelPreview(message, cid: channel.cid, context: context) {
+                                    let existing = newestPreviewByChannelCid[channel.cid]
+                                    let candidateDate = (message.locallyCreatedAt ?? message.createdAt).bridgeDate
+                                    let existingDate = existing.map { ($0.locallyCreatedAt ?? $0.createdAt).bridgeDate } ?? .distantPast
+                                    if candidateDate >= existingDate {
+                                        newestPreviewByChannelCid[channel.cid] = message
+                                    }
+                                }
                             }
                         } catch E2eCachedAttachmentsError.staleCiphertext {
                             // MessageDTO already holds a newer edited ciphertext (e.g. from REST
@@ -6755,10 +8226,13 @@ class E2eRepository: EventsControllerDelegate {
                             // overwriting it, while still advancing the OpenMLS ratchet and durable
                             // inbox cursor so the subsequent `message_updated` / `message_deleted`
                             // event applies cleanly instead of blocking the entire scope.
-                            supersededIds.insert(item.candidate.data.id)
+                            supersededIds.insert(messageId)
                         }
                     }
-                    if let context = session as? NSManagedObjectContext {
+                    if let context {
+                        for (_, newestMessage) in newestPreviewByChannelCid {
+                            context.promoteChannelPreviewIfNewer(newestMessage)
+                        }
                         let req = NSFetchRequest<E2eeInboxEventDTO>(entityName: E2eeInboxEventDTO.entityName)
                         req.predicate = NSPredicate(
                             format: "accountId == %@ AND scopeCid == %@ AND eventId IN %@",
@@ -6793,11 +8267,11 @@ class E2eRepository: EventsControllerDelegate {
                 let lkgCursor = latestEnvelope.map {
                     MlsLkgCursorSnapshot(createdAt: $0.createdAtRaw, eventId: $0.eventId)
                 }
-                mlsClient.captureVerifiedLkgBackup(
-                    cid: effectiveCid.rawValue,
+                recordBatchDecryptForCoalescedLkg(
+                    scopeCid: effectiveCid.rawValue,
                     group: group,
-                    cursor: lkgCursor,
-                    trigger: "batch_decrypt_commit"
+                    decryptedCount: decryptedItems.count,
+                    cursor: lkgCursor
                 )
             } catch {
                 var rolledBack = false
@@ -6913,6 +8387,10 @@ class E2eRepository: EventsControllerDelegate {
                 try durableInboxStore.markApplicationDispositionAndApplied(
                     accountId: accountId, scopeCid: cidString, envelope: event, disposition: applicationDisposition
                 )
+                if applicationDisposition == .preJoinHistorical,
+                   case .application(let application) = event.event {
+                    markMessagesTerminallyUnavailable([application.id])
+                }
             case .preJoinEncryptedUpdate(let generation):
                 try durableInboxStore.markApplied(accountId: accountId, scopeCid: cidString,
                     envelope: event, preJoinEncryptedUpdateGeneration: generation)
@@ -6949,6 +8427,7 @@ class E2eRepository: EventsControllerDelegate {
                         cursor: MlsLkgCursorSnapshot(createdAt: event.createdAtRaw, eventId: event.eventId),
                         trigger: "external_join"
                     )
+                    clearPendingLkgCoalescing(for: cidString)
                 }
                 retryPendingGroupApplications(in: cid)
                 reDecryptPendingMessages(in: cid, trigger: "external_join_ready")
@@ -6987,24 +8466,36 @@ class E2eRepository: EventsControllerDelegate {
                     return .blocked
                 }
                 let terminalApplicationFailure = isTerminalApplicationDecryptFailure(event, cidString: cidString, error: error)
+                let terminalUpdateFailure = isTerminalEncryptedUpdateCryptoFailure(event, error: error)
                 do {
                     try durableInboxStore.markApplied(
                         accountId: accountId,
                         scopeCid: cidString,
                         envelope: event,
                         preservingFailure: true,
-                        allowUnrecoverableCryptoFailure: isTerminalEncryptedUpdateCryptoFailure(event, error: error)
-                            || terminalApplicationFailure
+                        allowUnrecoverableCryptoFailure: terminalUpdateFailure || terminalApplicationFailure
                     )
                     log.debug(
                         "[E2ESyncHealth] sync_health=\(terminalApplicationFailure ? "quarantined_terminal" : "repairing") category=\(category)",
                         subsystems: .mls
                     )
-                    if terminalApplicationFailure {
+                    if terminalApplicationFailure, case .application(let application) = event.event {
+                        markMessagesTerminallyUnavailable([application.id])
+                        let targetCid = application.cid.flatMap { try? ChannelId(cid: $0) } ?? cid
+                        if let cipher = application.mlsCiphertext {
+                            let key = EncryptedMessageStateStore.Key(
+                                cid: targetCid.rawValue,
+                                id: application.id,
+                                ciphertext: Data(cipher)
+                            )
+                            database.persistentStoreCoordinator.encryptedMessageStates.set(.unavailable, for: key)
+                        }
                         log.warning(
                             "mls_telemetry event=terminal_quarantined scope=\(cidString) count=1 reason=past_epoch_or_consumed",
                             subsystems: .mls
                         )
+                    } else if terminalUpdateFailure, case .messageUpdated(let update) = event.event {
+                        markMessagesTerminallyUnavailable([update.message.id])
                     }
                     return .applied
                 } catch {
@@ -7176,6 +8667,13 @@ class E2eRepository: EventsControllerDelegate {
                     scopeCid: cidString,
                     applications: claimedEvents.map { ($0, .preJoinHistorical) }
                 )
+                let preJoinIds: [MessageId] = claimedEvents.compactMap { env in
+                    guard case .application(let data) = env.event else { return nil }
+                    return data.id
+                }
+                if !preJoinIds.isEmpty {
+                    self.markMessagesTerminallyUnavailable(preJoinIds)
+                }
             } catch {
                 try? self.durableInboxStore.recordRepairIssue(
                     accountId: accountId,
@@ -7249,6 +8747,10 @@ class E2eRepository: EventsControllerDelegate {
                             envelope: event,
                             disposition: applicationDisposition
                         )
+                        if applicationDisposition == .preJoinHistorical,
+                           case .application(let application) = event.event {
+                            self.markMessagesTerminallyUnavailable([application.id])
+                        }
                     } else if case .preJoinEncryptedUpdate(let generation) = disposition {
                         try self.durableInboxStore.markApplied(accountId: accountId, scopeCid: cidString,
                             envelope: event, preJoinEncryptedUpdateGeneration: generation)
@@ -7563,6 +9065,18 @@ class E2eRepository: EventsControllerDelegate {
             firstDecryptableEpoch: firstEpoch,
             joinBoundary: boundary
         )
+        let preJoinEvents = (try? durableInboxStore.loadApplicationEvents(
+            accountId: accountId,
+            scopeCid: cid.rawValue,
+            disposition: .preJoinHistorical
+        )) ?? []
+        let preJoinIds: [MessageId] = preJoinEvents.compactMap { envelope in
+            guard case .application(let data) = envelope.event else { return nil }
+            return data.id
+        }
+        if !preJoinIds.isEmpty {
+            markMessagesTerminallyUnavailable(preJoinIds)
+        }
     }
 
     private func normalizeHistoricalApplications(cid: ChannelId) {
@@ -7801,6 +9315,7 @@ class E2eRepository: EventsControllerDelegate {
                                 eventId: envelope.eventId,
                                 disposition: .preJoinHistorical
                             )
+                            self.markMessagesTerminallyUnavailable([application.id])
                             continue
                         }
                         guard action == .decrypt else { continue }
@@ -8148,11 +9663,15 @@ class E2eRepository: EventsControllerDelegate {
         let presentation = database.persistentStoreCoordinator.encryptedMessageStates
         let key = EncryptedMessageStateStore.Key(cid: cid.rawValue, id: messageId, ciphertext: encryptedData)
         var nativeAtExpectedEpoch = false
+        var observedLocalEpoch: Int64?
+        var observedMessageEpoch: Int64?
         do {
             let result = try decryptMessagePayloadBody(messageId: messageId, encryptedData: encryptedData,
                 cid: cid, receiveSource: receiveSource, expectedEnvelope: expectedEnvelope,
                 incomingUpdatedAt: incomingUpdatedAt,
                 beforeNative: { localEpoch, messageEpoch in
+                    observedLocalEpoch = Int64(localEpoch)
+                    observedMessageEpoch = messageEpoch
                     nativeAtExpectedEpoch = messageEpoch.map { $0 >= 0 && UInt64($0) == localEpoch } ?? false
                     if nativeAtExpectedEpoch { presentation.begin(key) }
                 })
@@ -8161,6 +9680,21 @@ class E2eRepository: EventsControllerDelegate {
         } catch {
             let state = EncryptedMessageFailurePresentation.state(for: error, nativeAtExpectedEpoch: nativeAtExpectedEpoch)
             presentation.set(state, for: key)
+            // For `.scopeSync`, `applyDurableEvent` decides terminal quarantine AFTER giving
+            // `trySameEpochLkgSelfRescue` a chance to rescue same-epoch `TooDistantInThePast`.
+            // For direct / realtime decrypt paths, persist Option A terminal unavailability here.
+            if receiveSource != .scopeSync {
+                let isTerminal = state == .unavailable
+                    || E2eeSelfHealingPolicy.isTerminalApplicationDecryptError(
+                        error,
+                        localEpoch: observedLocalEpoch,
+                        incomingEpoch: observedMessageEpoch
+                    )
+                if isTerminal {
+                    markMessagesTerminallyUnavailable([messageId])
+                    presentation.set(.unavailable, for: key)
+                }
+            }
             MlsIncomingTrace.record(.decryptFailed, uuid: messageId, ciphertext: encryptedData, error: error)
             throw error
         }
@@ -8725,6 +10259,7 @@ class E2eRepository: EventsControllerDelegate {
                     cursor: MlsLkgCursorSnapshot(createdAt: envelope.createdAtRaw, eventId: envelope.eventId),
                     trigger: "commit_merged"
                 )
+                clearPendingLkgCoalescing(for: cidString)
                 if let cid = try? ChannelId(cid: cidString) {
                     reDecryptPendingMessages(in: cid, trigger: "commit_merged")
                 }
@@ -10741,6 +12276,7 @@ class E2eRepository: EventsControllerDelegate {
                     cursor: nil,
                     trigger: "outbound_commit"
                 )
+                self.clearPendingLkgCoalescing(for: original.cid)
             }
         }
     }
@@ -11160,15 +12696,20 @@ class E2eRepository: EventsControllerDelegate {
         activeBootstrapCid = nil
         prioritySyncRequestedCids.removeAll()
         readinessLock.unlock()
+        parallelSyncScheduler.setActiveScope(nil)
         retainedReplayLock.lock()
         retainedReplayBlockedCids.removeAll()
         retainedReplayLock.unlock()
+        parallelSyncScheduler.cancelAllAndWait()
         mutationExecutor.cancelAllAndWait()
         durableApplyLock.lock()
         blockedDurableScopes.removeAll()
         awaitingWelcomeSyncScopes.removeAll()
         enqueuedDurableEvents.removeAll()
         scheduledDurableDrains.removeAll()
+        durableDrainWaiters.removeAll()
+        pendingLkgDecryptedCountByScope.removeAll()
+        pendingLkgCursorByScope.removeAll()
         durableApplyLock.unlock()
     }
     
@@ -11176,6 +12717,7 @@ class E2eRepository: EventsControllerDelegate {
         try performMlsMutation(cidString: cid) {
             try self.mlsClient.deleteGroup(cid: cid)
         }
+        clearPendingLkgCoalescing(for: cid)
         clearRealtimeState(forCids: [cid], scope: cid)
         // Advance (do NOT clear) the cursor so a later re-add/re-invite won't replay the
         // old Welcome (already-consumed KeyPackage → NoMatchingKeyPackage). See
