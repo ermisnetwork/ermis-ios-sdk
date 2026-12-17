@@ -43,8 +43,9 @@ public struct PushNotificationContent {
     public var reactionType: MessageReactionType?
     public var event: Event?
     public var content: UNNotificationContent
+    public var isSuppressed: Bool
 
-    public init(type: PushNotificationContentType = .addedToChannel, cid: ChannelId? = nil, message: ChatMessage? = nil, channel: Channel? = nil, user: ChatUser? = nil, reactionType: MessageReactionType? = nil, event: Event? = nil, content: UNNotificationContent) {
+    public init(type: PushNotificationContentType = .addedToChannel, cid: ChannelId? = nil, message: ChatMessage? = nil, channel: Channel? = nil, user: ChatUser? = nil, reactionType: MessageReactionType? = nil, event: Event? = nil, content: UNNotificationContent, isSuppressed: Bool = false) {
         self.type = type
         self.cid = cid
         self.message = message
@@ -53,6 +54,7 @@ public struct PushNotificationContent {
         self.reactionType = reactionType
         self.event = event
         self.content = content
+        self.isSuppressed = isSuppressed
     }
 }
 
@@ -179,6 +181,25 @@ public class RemoteNotificationHandler {
             getContent(from: event, persistToDatabase: true, completion: completion)
         }
 
+        func effectiveBlockedUserIds(for cid: ChannelId) -> Set<UserId> {
+            var blocked = self.client.blockedUserIds
+            let currentUserId = self.client.currentUserId
+            let sharedBlocked = BlockedUserFilter.loadSharedBlockedUserIds(
+                appGroupIdentifier: self.client.config.applicationGroupIdentifier,
+                namespace: self.client.config.localStorageNamespace,
+                userId: currentUserId
+            )
+            blocked.formUnion(sharedBlocked)
+            self.database.backgroundReadOnlyContext.performAndWait {
+                let dbBlocked = BlockedUserFilter.resolveBlockedUserIdsFromDatabase(
+                    in: self.database.backgroundReadOnlyContext,
+                    currentUserId: currentUserId
+                )
+                blocked.formUnion(dbBlocked)
+            }
+            return blocked
+        }
+
         func getContent(
             from event: Event,
             persistToDatabase: Bool,
@@ -186,6 +207,20 @@ public class RemoteNotificationHandler {
         ) {
             switch event {
             case let event as MessageNewEventDTO:
+                let blockedIds = effectiveBlockedUserIds(for: event.cid)
+                if BlockedUserFilter.shouldSuppressNotification(
+                    senderId: event.message.user.id,
+                    isSystemMessage: event.message.type == .system,
+                    blockedUserIds: blockedIds,
+                    currentUserId: self.client.currentUserId
+                ) {
+                    completion(PushNotificationContent(type: .unknown,
+                                                       cid: event.cid,
+                                                       event: event,
+                                                       content: self.content,
+                                                       isSuppressed: true))
+                    return
+                }
                 let isE2ee = isE2eeMessageEvent(payload: event.message, cid: event.cid)
                 // Get user's name first
                 getUserInfo(
@@ -249,6 +284,20 @@ public class RemoteNotificationHandler {
                                  event: event,
                                  content: self.content))
             case let event as ReactionNewEventDTO:
+                let blockedIds = effectiveBlockedUserIds(for: event.cid)
+                if BlockedUserFilter.shouldSuppressNotification(
+                    senderId: event.user.userId,
+                    isSystemMessage: false,
+                    blockedUserIds: blockedIds,
+                    currentUserId: self.client.currentUserId
+                ) {
+                    completion(PushNotificationContent(type: .unknown,
+                                                       cid: event.cid,
+                                                       event: event,
+                                                       content: self.content,
+                                                       isSuppressed: true))
+                    return
+                }
                 getUserInfo(
                     userId: event.user.userId,
                     projectId: event.cid.projectId,
@@ -322,6 +371,20 @@ public class RemoteNotificationHandler {
                                      content: content))
                 }
             case let event as MessageUpdatedEventDTO:
+                let blockedIds = effectiveBlockedUserIds(for: event.cid)
+                if BlockedUserFilter.shouldSuppressNotification(
+                    senderId: event.message.user.id,
+                    isSystemMessage: event.message.type == .system,
+                    blockedUserIds: blockedIds,
+                    currentUserId: self.client.currentUserId
+                ) {
+                    completion(PushNotificationContent(type: .unknown,
+                                                       cid: event.cid,
+                                                       event: event,
+                                                       content: self.content,
+                                                       isSuppressed: true))
+                    return
+                }
                 let isE2ee = isE2eeMessageEvent(payload: event.message, cid: event.cid)
                 // Get user'name first
                 getUserInfo(

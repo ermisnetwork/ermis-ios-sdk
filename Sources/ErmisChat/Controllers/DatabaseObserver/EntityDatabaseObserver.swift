@@ -126,6 +126,14 @@ class EntityDatabaseObserverWrapper<Item, DTO: NSManagedObject> {
         }
     }
 
+    func refreshItem() {
+        if isBackground, let background = background {
+            background.refreshItem()
+        } else if let foreground = foreground {
+            foreground.refreshItem()
+        }
+    }
+
     @discardableResult
     func onChange(do listener: @escaping (EntityChange<Item>) -> Void) -> EntityDatabaseObserverWrapper {
         if isBackground, let background = background {
@@ -251,6 +259,13 @@ class EntityDatabaseObserver<Item, DTO: NSManagedObject> {
 
         _item.reset()
     }
+
+    func refreshItem() {
+        _item.reset()
+        if let current = item {
+            listeners.forEach { $0(.update(current)) }
+        }
+    }
 }
 
 extension EntityDatabaseObserver {
@@ -342,6 +357,10 @@ class BackgroundEntityDatabaseObserver<Item, DTO: NSManagedObject>: BackgroundDa
     private func broadcastChange(changes: [ListChange<Item>]) {
         guard let change = changes.first.map(EntityChange.init) else { return }
         listeners.forEach { $0(change) }
+    }
+
+    func refreshItem() {
+        updateItems(changes: nil)
     }
 }
 

@@ -162,6 +162,7 @@ public class ChannelListController: DataController, DelegateCallable, DataStoreP
     private var pendingReconnectRefresh = false
     private var isListConnectionConnected = false
     private var listSessionOwner: (() throws -> Void)?
+    private var blockedUsersObserver: NSObjectProtocol?
     private let listTraceId = UUID().uuidString.lowercased()
     private let listTraceStarted = ProcessInfo.processInfo.systemUptime
 
@@ -193,6 +194,24 @@ public class ChannelListController: DataController, DelegateCallable, DataStoreP
         super.init()
         client.trackChannelListController(self)
         eventsController.delegate = self
+        blockedUsersObserver = NotificationCenter.default.addObserver(
+            forName: .ermisBlockedUsersDidChange,
+            object: client.databaseContainer,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleBlockedUsersDidChange()
+        }
+    }
+
+    deinit {
+        if let blockedUsersObserver {
+            NotificationCenter.default.removeObserver(blockedUsersObserver)
+        }
+    }
+
+    private func handleBlockedUsersDidChange() {
+        guard state != .initialized else { return }
+        channelListObserver.refreshItems {}
     }
 
     override public func synchronize(_ completion: ((_ error: Error?) -> Void)? = nil) {

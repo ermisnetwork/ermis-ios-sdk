@@ -185,6 +185,7 @@ public class MessageController: DataController, DelegateCallable, DataStoreProvi
     /// The observer used to listen replies updates.
     /// It will be reset on `listOrdering` changes.
     private var repliesObserver: ListDatabaseObserverWrapper<ChatMessage, MessageDTO>?
+    private var blockedUsersObserver: NSObjectProtocol?
 
     /// The worker used to fetch the remote data and communicate with servers.
     private let messageUpdater: MessageUpdater
@@ -210,6 +211,20 @@ public class MessageController: DataController, DelegateCallable, DataStoreProvi
         super.init()
 
         setRepliesObserver()
+
+        blockedUsersObserver = NotificationCenter.default.addObserver(
+            forName: .ermisBlockedUsersDidChange,
+            object: client.databaseContainer,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleBlockedUsersDidChange()
+        }
+    }
+
+    deinit {
+        if let blockedUsersObserver {
+            NotificationCenter.default.removeObserver(blockedUsersObserver)
+        }
     }
 
     override public func synchronize(_ completion: ((Error?) -> Void)? = nil) {
@@ -778,7 +793,23 @@ private extension MessageController {
         return observer
     }
 
-    func setRepliesObserver() {
+    func handleBlockedUsersDidChange() {
+        guard state != .initialized, BlockedUserFilter.isGroupChannelCid(cid.rawValue) else { return }
+        setRepliesObserver(emitEmptyChangesOnInitialLoad: true)
+        do {
+            try repliesObserver?.startObserving()
+            if repliesObserver?.isBackground == false {
+                delegateCallback { [weak self] in
+                    guard let self else { return }
+                    $0.messageController(self, didChangeReplies: [])
+                }
+            }
+        } catch {
+            log.error("Failed to reload replies observer after blocked users change: \(error)")
+        }
+    }
+
+    func setRepliesObserver(emitEmptyChangesOnInitialLoad: Bool = false) {
         let sortAscending = listOrdering == .topToBottom ? false : true
         let deletedMessageVisibility = client.databaseContainer.viewContext
             .deletedMessagesVisibility ?? .alwaysHidden
@@ -793,19 +824,30 @@ private extension MessageController {
                 pageSize: pageSize,
                 sortAscending: sortAscending,
                 deletedMessagesVisibility: deletedMessageVisibility,
-                shouldShowShadowedMessages: shouldShowShadowedMessages
+                shouldShowShadowedMessages: shouldShowShadowedMessages,
+                cid: cid,
+                blockedUserIds: client.blockedUserIds,
+                currentUserId: client.currentUserId
             ),
             { try $0.asModel() as ChatMessage },
             NSFetchedResultsController<MessageDTO>.self
         )
+        var suppressInitialInsertChanges = emitEmptyChangesOnInitialLoad
         observer.onDidChange = { [weak self] changes in
+            let effectiveChanges: [ListChange<ChatMessage>]
+            if suppressInitialInsertChanges {
+                suppressInitialInsertChanges = false
+                effectiveChanges = []
+            } else {
+                effectiveChanges = changes
+            }
             self?.delegateCallback { [weak self] in
                 guard let self = self else {
                     log.warning("Callback called while self is nil")
                     return
                 }
-                log.debug("didChangeReplies: \(changes.map(\.debugDescription))")
-                $0.messageController(self, didChangeReplies: changes)
+                log.debug("didChangeReplies: \(effectiveChanges.map(\.debugDescription))")
+                $0.messageController(self, didChangeReplies: effectiveChanges)
             }
         }
 

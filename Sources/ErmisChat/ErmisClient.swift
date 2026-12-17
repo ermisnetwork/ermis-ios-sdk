@@ -249,6 +249,7 @@ public class ErmisClient {
     var e2eeChannelAttachmentsPage1Cache: [String: (fetchedAt: Date, page: E2eeChannelAttachmentListPage)] = [:]
     static let channelAttachmentsCacheTTL: TimeInterval = 60
     private var channelAttachmentsEventObserver: NSObjectProtocol?
+    private var blockedUsersNotificationObserver: NSObjectProtocol?
 
     func clearChannelAttachmentsCaches() {
         channelAttachmentsCacheLock.withLock {
@@ -529,9 +530,47 @@ public class ErmisClient {
                 self.invalidateChannelAttachmentsCaches(for: e.cid)
             case let e as ChannelTruncatedEvent:
                 self.invalidateChannelAttachmentsCaches(for: e.cid)
+            case let e as MemberUpdatedEvent:
+                if e.cid.type == .messaging,
+                   let currentUserId = self.currentUserId,
+                   e.member.userId == currentUserId {
+                    self.databaseContainer.backgroundReadOnlyContext.perform { [weak self] in
+                        guard let self else { return }
+                        if let channelDTO = ChannelDTO.load(cid: e.cid, context: self.databaseContainer.backgroundReadOnlyContext),
+                           let peer = channelDTO.members.first(where: { $0.user.userId != currentUserId && !$0.user.userId.isEmpty }) {
+                            self.databaseContainer.setUserBlocked(e.member.isBlockedFromChannel, userId: peer.user.userId)
+                        }
+                        self.refreshBlockedUsers()
+                    }
+                }
+            case let e as ConnectionStatusUpdated:
+                if e.connectionStatus == .connected {
+                    self.databaseContainer.configureBlockedUsersPersistence(
+                        appGroupIdentifier: self.config.applicationGroupIdentifier,
+                        namespace: self.config.localStorageNamespace,
+                        userId: self.currentUserId
+                    )
+                    self.databaseContainer.syncBlockedUsersFromDatabase(currentUserId: self.currentUserId)
+                    self.refreshBlockedUsers()
+                }
             default:
                 break
             }
+        }
+        blockedUsersNotificationObserver = NotificationCenter.default.addObserver(
+            forName: .ermisBlockedUsersDidChange,
+            object: databaseContainer,
+            queue: nil
+        ) { [weak self] _ in
+            self?.clearChannelAttachmentsCaches()
+        }
+        if let userId = currentUserId, !userId.isEmpty {
+            databaseContainer.configureBlockedUsersPersistence(
+                appGroupIdentifier: config.applicationGroupIdentifier,
+                namespace: config.localStorageNamespace,
+                userId: userId,
+                recomputePreviews: false
+            )
         }
         e2eeAttachmentTransferCoordinator?.configureCompletionClient(
             apiClient,
@@ -552,6 +591,9 @@ public class ErmisClient {
     deinit {
         if let channelAttachmentsEventObserver {
             eventNotificationCenter.removeObserver(channelAttachmentsEventObserver)
+        }
+        if let blockedUsersNotificationObserver {
+            NotificationCenter.default.removeObserver(blockedUsersNotificationObserver)
         }
         completeConnectionIdWaiters(connectionId: nil)
         completeTokenWaiters(token: nil)
@@ -621,11 +663,31 @@ public class ErmisClient {
             }
         }
         authenticationRepository.update(token: token, userInfo: userInfo)
+        databaseContainer.configureBlockedUsersPersistence(
+            appGroupIdentifier: config.applicationGroupIdentifier,
+            namespace: config.localStorageNamespace,
+            userId: token.userId,
+            recomputePreviews: false
+        )
     }
 
     public func setProjecId(_ projectId: String) {
+        let changed = self.projectId != projectId
         self.projectId = projectId
         authenticationRepository.projectId = projectId
+        if changed {
+            databaseContainer.clearBlockedUsers()
+            if let currentUserId {
+                databaseContainer.configureBlockedUsersPersistence(
+                    appGroupIdentifier: config.applicationGroupIdentifier,
+                    namespace: config.localStorageNamespace,
+                    userId: currentUserId,
+                    recomputePreviews: false
+                )
+                databaseContainer.syncBlockedUsersFromDatabase(currentUserId: currentUserId)
+                refreshBlockedUsers()
+            }
+        }
     }
 
     public func setRootProjectId(_ rootProjectId: String) {
@@ -657,9 +719,18 @@ public class ErmisClient {
         authenticationRepository.connectUser(
             userInfo: userInfo,
             tokenProvider: tokenProvider,
-            completion: { error in
+            completion: { [weak self] error in
                 log.info("mls_auth_checkpoint stage=connect result=\(error == nil ? "accepted" : "rejected")", subsystems: .mls)
                 if let error { log.info(ErmisAuthenticationDiagnostics.marker(for: error), subsystems: .mls) }
+                if error == nil, let self {
+                    self.databaseContainer.configureBlockedUsersPersistence(
+                        appGroupIdentifier: self.config.applicationGroupIdentifier,
+                        namespace: self.config.localStorageNamespace,
+                        userId: self.currentUserId
+                    )
+                    self.databaseContainer.syncBlockedUsersFromDatabase(currentUserId: self.currentUserId)
+                    self.refreshBlockedUsers()
+                }
                 completion?(error)
             }
         )
@@ -786,6 +857,7 @@ public class ErmisClient {
         // Stop tracking active components
         activeChannelControllers.removeAllObjects()
         activeChannelListControllers.removeAllObjects()
+        databaseContainer.clearBlockedUsers(clearPersistedSnapshot: true)
         clearChannelAttachmentsCaches()
         E2eeAttachmentPreviewCache.shared.clear()
         if case .purgeCurrentUser = localDataPolicy {
@@ -1326,7 +1398,18 @@ public class ErmisClient {
                 return entry.items
             }
             if let cached {
-                completion(.success(cached))
+                let blockedUserIds = self.blockedUserIds
+                let currentUserId = self.currentUserId
+                let visibleCached = cached.filter { item in
+                    !BlockedUserFilter.isHiddenBlockedGroupMessage(
+                        cid: cid.rawValue,
+                        senderId: item.userId,
+                        typeRaw: nil,
+                        blockedUserIds: blockedUserIds,
+                        currentUserId: currentUserId
+                    )
+                }
+                completion(.success(visibleCached))
                 return
             }
         }
@@ -1361,12 +1444,66 @@ public class ErmisClient {
                     self.channelAttachmentsCacheLock.withLock {
                         self.standardChannelAttachmentsCache[cacheKey] = (fetchedAt: Date(), items: channelAttachments)
                     }
-                    completion(.success(channelAttachments))
+                    let blockedUserIds = self.blockedUserIds
+                    let currentUserId = self.currentUserId
+                    let visibleAttachments = channelAttachments.filter { item in
+                        !BlockedUserFilter.isHiddenBlockedGroupMessage(
+                            cid: cid.rawValue,
+                            senderId: item.userId,
+                            typeRaw: nil,
+                            blockedUserIds: blockedUserIds,
+                            currentUserId: currentUserId
+                        )
+                    }
+                    completion(.success(visibleAttachments))
                 }
             case .failure(let error):
                 completion(.failure(error))
             }
         })
+    }
+
+    /// Returns the set of user IDs currently blocked by the active user (direction-aware).
+    public var blockedUserIds: Set<UserId> {
+        databaseContainer.blockedUserStore.blockedUserIds
+    }
+
+    /// Returns `true` when `userId` is currently blocked by the active user.
+    public func isUserBlocked(_ userId: String?) -> Bool {
+        databaseContainer.blockedUserStore.isBlocked(userId)
+    }
+
+    /// Refreshes the blocked user ID set from `/contacts/list` (enforcing directionality)
+    /// and updates cached group previews & observers when the set changes.
+    public func refreshBlockedUsers(completion: ((Set<UserId>) -> Void)? = nil) {
+        guard let currentUserId = currentUserId, !currentUserId.isEmpty else {
+            completion?([])
+            return
+        }
+        let activeProjectId = projectId
+        apiClient.request(endpoint: .getFriendContacts(projectId: activeProjectId)) { [weak self] result in
+            guard let self else {
+                completion?([])
+                return
+            }
+            guard self.currentUserId == currentUserId else {
+                completion?(self.blockedUserIds)
+                return
+            }
+            switch result {
+            case let .success(payload):
+                let contacts = payload.projectUserIds[activeProjectId]
+                    ?? payload.projectUserIds.values.flatMap { $0 }
+                let blocked = BlockedUserFilter.extractBlockedUserIds(
+                    from: contacts,
+                    currentUserId: currentUserId
+                )
+                self.databaseContainer.updateBlockedUserIds(blocked, authoritative: true)
+                completion?(blocked)
+            case .failure:
+                completion?(self.blockedUserIds)
+            }
+        }
     }
 
     /// Loads link preview items for Channel Info's Links tab across Standard, E2EE, and
@@ -1404,9 +1541,20 @@ public class ErmisClient {
             request.fetchLimit = max(1, limit)
 
             let detector = TextLinkDetector()
+            let blockedUserIds = readContext.blockedUserIds
+            let currentUserId = self.currentUserId
             var localLinks: [ChannelAttachmentPayload] = []
             if let messageDTOs = try? readContext.fetch(request) {
                 for dto in messageDTOs {
+                    if BlockedUserFilter.isHiddenBlockedGroupMessage(
+                        cid: cid.rawValue,
+                        senderId: dto.user.userId,
+                        typeRaw: dto.type,
+                        blockedUserIds: blockedUserIds,
+                        currentUserId: currentUserId
+                    ) {
+                        continue
+                    }
                     guard let message = try? dto.asModel() else { continue }
                     let linkAttachments = message.linkAttachments
                     let extracted = ChannelLinkAttachmentExtractor.extractFromMessage(
@@ -1443,8 +1591,17 @@ public class ErmisClient {
             ) { result in
                 switch result {
                 case let .success(serverItems):
+                    let filteredServerItems = serverItems.filter { item in
+                        !BlockedUserFilter.isHiddenBlockedGroupMessage(
+                            cid: cid.rawValue,
+                            senderId: item.userId,
+                            typeRaw: nil,
+                            blockedUserIds: blockedUserIds,
+                            currentUserId: currentUserId
+                        )
+                    }
                     let merged = ChannelLinkAttachmentExtractor.mergeAndSort(
-                        serverItems: serverItems,
+                        serverItems: filteredServerItems,
                         localItems: localLinks
                     )
                     completion(.success(merged))

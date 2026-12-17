@@ -17,6 +17,8 @@ extension NSManagedObjectContext {
 
     private static let shouldShowShadowedMessagesKey = "network.ermis.ermisChat.shouldShowShadowedMessages_key"
 
+    private static let blockedUserStoreKey = "network.ermis.ermisChat.blockedUserStore_key"
+
     /// Provides the info about deleted messages behavior
     var deletedMessagesVisibility: ErmisClientConfig.DeletedMessageVisibility? {
         get { userInfo[Self.deletedMessagesVisibilityKey] as? ErmisClientConfig.DeletedMessageVisibility }
@@ -27,5 +29,16 @@ extension NSManagedObjectContext {
     var shouldShowShadowedMessages: Bool? {
         get { userInfo[Self.shouldShowShadowedMessagesKey] as? Bool }
         set { userInfo[Self.shouldShowShadowedMessagesKey] = newValue }
+    }
+
+    /// Shared thread-safe store of blocked user IDs for this database container.
+    var blockedUserStore: BlockedUserStore? {
+        get { userInfo[Self.blockedUserStoreKey] as? BlockedUserStore }
+        set { userInfo[Self.blockedUserStoreKey] = newValue }
+    }
+
+    /// Current snapshot of user IDs blocked by the authenticated user.
+    var blockedUserIds: Set<UserId> {
+        blockedUserStore?.blockedUserIds ?? []
     }
 }

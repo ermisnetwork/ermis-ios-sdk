@@ -854,7 +854,15 @@ extension Channel {
 
             let currentUserRead = reads.first(where: { $0.user.userId == user.userId })
 
-            let allUnreadMessages = currentUserRead?.unreadMessagesCount ?? 0
+            let rawUnreadMessages = currentUserRead?.unreadMessagesCount ?? 0
+            let allUnreadMessages = BlockedUserFilter.adjustUnreadCount(
+                cid: dto.cid,
+                rawUnread: rawUnreadMessages,
+                lastReadAt: currentUserRead?.lastReadAt,
+                messages: dto.messages,
+                blockedUserIds: context.blockedUserIds,
+                currentUserId: user.userId
+            )
 
             do {
                 return ChannelUnreadCount(
@@ -945,7 +953,23 @@ extension Channel {
             filterWords: Set((dto.filterWords ?? [])),
             lastActiveMembers: { fetchMembers() },
             membership: dto.membership.map { try $0.asModel() },
-            currentlyTypingUsers: { Set(dto.currentlyTypingUsers.compactMap { try? $0.asModel() }) },
+            currentlyTypingUsers: {
+                let blockedUserIds = context.blockedUserIds
+                let currentUserId = context.currentUser?.user(of: cid.projectId)?.userId
+                return Set(
+                    dto.currentlyTypingUsers
+                        .filter { typingUser in
+                            !BlockedUserFilter.isHiddenBlockedGroupMessage(
+                                cid: dto.cid,
+                                senderId: typingUser.userId,
+                                typeRaw: nil,
+                                blockedUserIds: blockedUserIds,
+                                currentUserId: currentUserId
+                            )
+                        }
+                        .compactMap { try? $0.asModel() }
+                )
+            },
             lastActiveWatchers: { fetchWatchers() },
             team: dto.team,
             unreadCount: { unreadCount() },
@@ -962,18 +986,42 @@ extension Channel {
             mlsEpoch: dto.mlsEpoch,
             lastMessageFromCurrentUser: { fetchLatestMessageFromUser() },
             pinnedMessages: {
-                dto.pinnedMessages.compactMap {
-                    try? $0.relationshipAsModel(depth: depth)
-                }
-                .sorted(by: { $0.pinnedAt ?? Date() > $1.pinnedAt ?? Date() })
+                let blockedUserIds = context.blockedUserIds
+                let currentUserId = context.currentUser?.user(of: cid.projectId)?.userId
+                return dto.pinnedMessages
+                    .filter { pinnedDTO in
+                        !BlockedUserFilter.isHiddenBlockedGroupMessage(
+                            cid: dto.cid,
+                            senderId: pinnedDTO.user.userId,
+                            typeRaw: pinnedDTO.type,
+                            blockedUserIds: blockedUserIds,
+                            currentUserId: currentUserId
+                        )
+                    }
+                    .compactMap {
+                        try? $0.relationshipAsModel(depth: depth)
+                    }
+                    .sorted(by: { $0.pinnedAt ?? Date() > $1.pinnedAt ?? Date() })
             },
             previewMessage: {
-                guard let preview = dto.previewMessage,
-                      preview.channel?.cid == dto.cid,
-                      preview.cid == nil || preview.cid == dto.cid else {
-                    return nil
+                let blockedUserIds = context.blockedUserIds
+                let currentUserId = context.currentUser?.user(of: cid.projectId)?.userId
+                if let preview = dto.previewMessage,
+                   preview.channel?.cid == dto.cid,
+                   preview.cid == nil || preview.cid == dto.cid,
+                   !BlockedUserFilter.isHiddenBlockedGroupMessage(
+                       cid: dto.cid,
+                       senderId: preview.user.userId,
+                       typeRaw: preview.type,
+                       blockedUserIds: blockedUserIds,
+                       currentUserId: currentUserId
+                   ) {
+                    return try? preview.relationshipAsModel(depth: depth)
                 }
-                return try? preview.relationshipAsModel(depth: depth)
+                if !blockedUserIds.isEmpty, BlockedUserFilter.isGroupChannelCid(dto.cid) {
+                    return try? MessageDTO.preview(for: dto.cid, context: context)?.relationshipAsModel(depth: depth)
+                }
+                return nil
             },
             underlyingContext: dto.managedObjectContext,
             composerUnsentContent: dto.composerUnsentContent?.asModel()

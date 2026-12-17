@@ -576,14 +576,26 @@ extension ErmisClient {
             throw error
         }
 
+        let blockedUserIds = self.blockedUserIds
+        let currentUserId = self.currentUserId
+        let visibleProjections = response.attachments.filter { projection in
+            !BlockedUserFilter.isHiddenBlockedGroupMessage(
+                cid: cid.rawValue,
+                senderId: projection.createdByUserId,
+                typeRaw: nil,
+                blockedUserIds: blockedUserIds,
+                currentUserId: currentUserId
+            )
+        }
+
         let joined: (items: [E2eeChannelAttachmentListItem], unavailableCount: Int)
         do {
             let payloads = try await E2eeChannelAttachmentDurableManifestStore.loadPayloads(
-                messageIds: Set(response.attachments.map(\.messageId)),
+                messageIds: Set(visibleProjections.map(\.messageId)),
                 databaseContainer: databaseContainer
             )
             joined = E2eeChannelAttachmentProjectionJoiner.makeItems(
-                projections: response.attachments,
+                projections: visibleProjections,
                 expectedCid: cid,
                 payloadsByMessageId: payloads
             ) { previewAssetId in

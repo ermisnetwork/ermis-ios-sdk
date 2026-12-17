@@ -220,12 +220,17 @@ class ChannelUpdater: Worker {
                 switch result {
                 case .success(let keyPackages):
                     do {
-                        let (commitBundle, ratchetTree, groupInfo, epoch) = try e2eRepository.addMember(to: cid, memberKeypackages: keyPackages)
+                        let (commitBundle, ratchetTree, groupInfo, epoch) = try e2eRepository.createChannelMlsBundle(
+                            for: cid,
+                            memberKeypackages: keyPackages
+                        )
 
                         var updatedQuery = channelQuery
                         updatedQuery.channelPayload?.cid = cid
                         updatedQuery.channelPayload?.commit = commitBundle.commit.uint8Array
-                        updatedQuery.channelPayload?.welcome = (commitBundle.welcome ?? Data()).uint8Array
+                        updatedQuery.channelPayload?.welcome = commitBundle.welcome.flatMap {
+                            $0.isEmpty ? nil : $0.uint8Array
+                        }
                         updatedQuery.channelPayload?.epoch = epoch
                         updatedQuery.channelPayload?.ratchetTree = ratchetTree.toBytes().uint8Array
                         updatedQuery.channelPayload?.groupInfo = groupInfo.uint8Array
@@ -440,8 +445,39 @@ class ChannelUpdater: Worker {
                             return
                         }
                         do {
+                            let resolvedPackages = try packages.get()
+                            if resolvedPackages.isEmpty {
+                                // Option B2 (uhm-021): all targets have 0 KeyPackages.
+                                // Send a membership-only add_members request (omitting all 5 MLS fields)
+                                // so Bellboy adds them as Pending invites without mutating MLS epoch;
+                                // they will External Join via GET /group_info after accepting.
+                                self.apiClient.request(
+                                    endpoint: .addMembers(
+                                        cid: cid,
+                                        userIds: userIds,
+                                        mlsBody: nil
+                                    )
+                                ) { result in
+                                    if let apiError = (result.error as? ErmisApiError)
+                                        ?? ((result.error as? ClientError)?.underlyingError as? ErmisApiError),
+                                       apiError.type == .alreadyIsMember
+                                        || apiError.message.contains("member_already_exists_or_invited") {
+                                        let attributedPending = userIds.count == 1 ? userIds.sorted() : []
+                                        finishPreparation(
+                                            ClientError.AddMembersAlreadyInvitedOrExisting(
+                                                pendingUserIds: attributedPending,
+                                                activeMemberUserIds: [],
+                                                underlyingError: apiError
+                                            )
+                                        )
+                                        return
+                                    }
+                                    finishPreparation(result.error)
+                                }
+                                return
+                            }
                             try self.e2eRepository.prepareMembershipAdd(cid: cid, targets: userIds,
-                                ghosts: ghosts, keyPackages: packages.get())
+                                ghosts: ghosts, keyPackages: resolvedPackages)
                             try self.e2eRepository.resumeMembershipMutation(cid: cid, action: "add", targets: userIds,
                                 completion: finishPreparation)
                         } catch { finishPreparation(error) }
@@ -717,11 +753,22 @@ class ChannelUpdater: Worker {
     func blocked(cid: ChannelId, isBlocked: Bool, completion: ((Result<Channel, Error>) -> Void)? = nil) {
         apiClient.request(endpoint: .blockChannel(cid: cid, isBlocked: isBlocked), completion: { [weak self] result in
             var channel: Channel?
+            var peerUserId: UserId?
             switch result {
             case .success(let channelPayload):
                 self?.database.write ({ session in
-                    channel = try session.saveChannel(payload: channelPayload).asModel()
+                    let dto = try session.saveChannel(payload: channelPayload)
+                    channel = try dto.asModel()
+                    if cid.type == .messaging,
+                       let currentUserId = session.currentUser?.user(of: cid.projectId)?.userId {
+                        peerUserId = dto.members.first(where: {
+                            $0.user.userId != currentUserId && !$0.user.userId.isEmpty
+                        })?.user.userId
+                    }
                 }, completion: { error in
+                    if let peerUserId {
+                        self?.database.setUserBlocked(isBlocked, userId: peerUserId)
+                    }
                     if let channel = channel, error == nil {
                         completion?(.success(channel))
                     } else {
@@ -919,10 +966,36 @@ class ChannelUpdater: Worker {
     }
 
     func search(payload: ChannelSearchRequestPayload, completion: @escaping (Result<ChannelSearchPayload, Error>) -> Void) {
-        apiClient.request(endpoint: .channelSearch(body: payload), completion: { result in
+        apiClient.request(endpoint: .channelSearch(body: payload), completion: { [weak self] result in
             switch result {
             case .success(let searchResultPayload):
-                completion(.success(searchResultPayload.searchResult))
+                var searchResult = searchResultPayload.searchResult
+                if let self,
+                   let cid = try? ChannelId(cid: payload.cid),
+                   BlockedUserFilter.isGroupChannelCid(payload.cid) {
+                    let blockedUserIds = self.database.blockedUserStore.blockedUserIds
+                    if !blockedUserIds.isEmpty {
+                        var currentUserId: String?
+                        self.database.backgroundReadOnlyContext.performAndWait {
+                            currentUserId = self.database.backgroundReadOnlyContext.currentUser?.user(of: cid.projectId)?.userId
+                        }
+                        let originalCount = searchResult.messages.count
+                        searchResult.messages = searchResult.messages.filter { msg in
+                            !BlockedUserFilter.isHiddenBlockedGroupMessage(
+                                cid: payload.cid,
+                                senderId: msg.userId,
+                                typeRaw: nil,
+                                blockedUserIds: blockedUserIds,
+                                currentUserId: currentUserId
+                            )
+                        }
+                        let removed = originalCount - searchResult.messages.count
+                        if removed > 0 {
+                            searchResult.total = max(0, searchResult.total - removed)
+                        }
+                    }
+                }
+                completion(.success(searchResult))
             case .failure(let error):
                 completion(.failure(error))
             }
@@ -945,10 +1018,23 @@ class ChannelUpdater: Worker {
                     NSPredicate(format: "decryptedMessage.text CONTAINS[cd] %@", payload.searchTerm)
                 ])
 
-                request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                var subpredicates: [NSPredicate] = [
                     cidPredicate,
                     textPredicate
-                ])
+                ]
+                if let cid = try? ChannelId(cid: payload.cid) {
+                    let context = self.database.backgroundReadOnlyContext
+                    let currentUserId = context.currentUser?.user(of: cid.projectId)?.userId
+                    if let blockedPredicate = BlockedUserFilter.blockedUsersPredicate(
+                        for: payload.cid,
+                        blockedUserIds: context.blockedUserIds,
+                        currentUserId: currentUserId
+                    ) {
+                        subpredicates.append(blockedPredicate)
+                    }
+                }
+
+                request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: subpredicates)
 
                 request.sortDescriptors = [NSSortDescriptor(keyPath: \MessageDTO.createdAt, ascending: false)]
 

@@ -28,6 +28,9 @@ class ListDatabaseObserverWrapper<Item, DTO: NSManagedObject> {
     func refreshItems(completion: @escaping () -> Void) {
         if let background = background {
             background.updateItems(changes: nil, completion: completion)
+        } else if let foreground = foreground {
+            foreground.refreshItems()
+            completion()
         } else {
             completion()
         }
