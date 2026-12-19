@@ -30,8 +30,11 @@ enum E2eeScopeEnvelopeIdentity {
     static func matches(_ stored: Data, _ incoming: Data) -> Bool {
         if stored == incoming { return true }
         guard case .dictionary(var a) = try? JSONDecoder().decode(RawJSON.self, from: stored),
-              case .dictionary(var b) = try? JSONDecoder().decode(RawJSON.self, from: incoming),
-              a["type"] == .string("application"), b["type"] == a["type"],
+              case .dictionary(var b) = try? JSONDecoder().decode(RawJSON.self, from: incoming) else { return false }
+        if a["type"] == .string("protocol"), b["type"] == .string("protocol") {
+            return matchesProtocolWithOptionalParentCid(a, b)
+        }
+        guard a["type"] == .string("application"), b["type"] == a["type"],
               let eventId = a["event_id"]?.stringValue, UUID(uuidString: eventId) != nil,
               b["event_id"] == a["event_id"],
               case .dictionary(let payload) = a["data"],
@@ -95,6 +98,67 @@ enum E2eeScopeEnvelopeIdentity {
         guard let leftData = try? encoder.encode(RawJSON.dictionary(liveData)),
               let rightData = try? encoder.encode(RawJSON.dictionary(indexData)) else { return false }
         return leftData == rightData
+    }
+
+    /// Realtime WebSocket `SendEvent::protocol` on gated topics historically omitted root `parent_cid`,
+    /// whereas HTTP `/v1/e2ee/scope_sync` populates `parent_cid` from `e2ee_sync_index`.
+    /// Allow matching strictly when ONLY root `parent_cid` is absent/null on one side and a valid
+    /// parent channel CID string on the other, while every other root & payload field (including
+    /// `event_id`, `cid`, `created_at`, `data.*`, and `acceptance_context`) is byte-for-byte identical.
+    private static func matchesProtocolWithOptionalParentCid(
+        _ left: [String: RawJSON],
+        _ right: [String: RawJSON]
+    ) -> Bool {
+        guard let eventId = left["event_id"]?.stringValue, UUID(uuidString: eventId) != nil,
+              right["event_id"] == left["event_id"],
+              let cid = left["cid"]?.stringValue, !cid.isEmpty,
+              right["cid"] == left["cid"],
+              let leftCreatedAt = left["created_at"]?.stringValue, !leftCreatedAt.isEmpty,
+              right["created_at"] == left["created_at"] else {
+            return false
+        }
+        guard let leftParent = normalizedOptionalParentCid(left["parent_cid"]),
+              let rightParent = normalizedOptionalParentCid(right["parent_cid"]) else {
+            return false
+        }
+        let parentCid: String
+        switch (leftParent, rightParent) {
+        case (nil, let value?), (let value?, nil):
+            parentCid = value
+        default:
+            return false
+        }
+        guard parentCid != cid,
+              let colon = parentCid.firstIndex(of: ":"),
+              colon != parentCid.startIndex,
+              parentCid.index(after: colon) != parentCid.endIndex else {
+            return false
+        }
+        var strippedLeft = left
+        var strippedRight = right
+        strippedLeft.removeValue(forKey: "parent_cid")
+        strippedRight.removeValue(forKey: "parent_cid")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let encodedLeft = try? encoder.encode(RawJSON.dictionary(strippedLeft)),
+              let encodedRight = try? encoder.encode(RawJSON.dictionary(strippedRight)) else {
+            return false
+        }
+        return encodedLeft == encodedRight
+    }
+
+    /// Returns `.some(nil)` for absent or JSON `null`, `.some(string)` for a string value,
+    /// or `nil` for malformed non-string types (fail-closed).
+    private static func normalizedOptionalParentCid(_ value: RawJSON?) -> String?? {
+        guard let value else { return .some(nil) }
+        switch value {
+        case .`nil`:
+            return .some(nil)
+        case .string(let cid):
+            return .some(cid)
+        default:
+            return nil
+        }
     }
 
     private static func nonNegativeInt(_ value: RawJSON?) -> UInt64? {
