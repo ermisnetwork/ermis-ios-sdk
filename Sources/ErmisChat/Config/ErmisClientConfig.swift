@@ -128,9 +128,40 @@ public struct ErmisClientConfig {
         Self.initLocalStorageFolderURL(groupIdentifier: nil)
     }()
 
-    /// Optional local environment scope. Nil keeps existing production storage
-    /// and device-ID keys; an explicit scope never imports another scope's data.
+    /// Optional explicit local environment scope override (e.g. QA clones or isolated unit tests).
+    /// When `nil`, storage is automatically scoped by `(endpointEnviroment.baseURL, apiKey)` v2 hash.
     public var localStorageNamespace: String?
+
+    /// Canonical cross-platform v2 storage scope configuration for this client.
+    public var storageScopeConfig: MlsStorageScopeConfig {
+        MlsStorageScopeConfig(
+            backendBaseUrl: endpointEnviroment.baseURL.absoluteString,
+            apiKey: apiKey.apiKeyString,
+            projectId: "",
+            userId: "",
+            explicitNamespace: localStorageNamespace ?? ""
+        )
+    }
+
+    /// 128-bit lowercase hex v2 scope hash matching Web TS, `uhm-web-rs`, and Android.
+    public var storageScopeHash: String {
+        MlsStorageScope.computeScopeHash(storageScopeConfig)
+    }
+
+    /// Locked legacy adoption policy: ONLY `https://api-trieve.ermis.network` without an explicit
+    /// `localStorageNamespace` override may adopt pre-v2 unscoped legacy stores.
+    public var allowsLegacyProductionStorageAdoption: Bool {
+        let hasExplicit = localStorageNamespace?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        return !hasExplicit && MlsStorageScope.isLegacyProductionOrigin(endpointEnviroment.baseURL.absoluteString)
+    }
+
+    /// Effective namespace identifier used for Keychain device-ID binding & shared blocked-user snapshots.
+    var effectiveStorageNamespace: String {
+        if let explicit = localStorageNamespace, !explicit.isEmpty {
+            return explicit
+        }
+        return "v2:\(storageScopeHash)"
+    }
 
     var namespacedUserDefaults: UserDefaults? {
         guard let namespace = localStorageNamespace, !namespace.isEmpty else { return nil }
@@ -138,14 +169,35 @@ public struct ErmisClientConfig {
         return UserDefaults(suiteName: "network.ermis.chat.scopes." + name)
     }
 
+    /// Shared domain-scoped `UserDefaults` that stays inside the entitled App Group suite so
+    /// Main App, Notification Service Extension, and Share Extension always read/write the exact same store.
+    var resolvedUserDefaults: UserDefaults {
+        if let explicitDefaults = namespacedUserDefaults {
+            return explicitDefaults
+        }
+        let backing = applicationGroupIdentifier.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+        return MlsScopedUserDefaults(backing: backing, keyPrefix: "scope_v2:\(storageScopeHash):")
+    }
+
+    var unscopedLocalStorageFolderURL: URL? {
+        localStorageFolderURL
+    }
+
+    var unscopedMlsStorageFolderURL: URL? {
+        Self.initMlsStorageFolderURL(groupIdentifier: applicationGroupIdentifier)
+    }
+
     var resolvedLocalStorageFolderURL: URL? {
         scopedStorageURL(localStorageFolderURL)
     }
 
     private func scopedStorageURL(_ url: URL?) -> URL? {
-        guard let namespace = localStorageNamespace, !namespace.isEmpty else { return url }
-        let name = SHA256.hash(data: Data(namespace.utf8)).map { String(format: "%02x", $0) }.joined()
-        return url?.appendingPathComponent("scopes", isDirectory: true).appendingPathComponent(name, isDirectory: true)
+        if let namespace = localStorageNamespace, !namespace.isEmpty {
+            let name = SHA256.hash(data: Data(namespace.utf8)).map { String(format: "%02x", $0) }.joined()
+            return url?.appendingPathComponent("scopes", isDirectory: true).appendingPathComponent(name, isDirectory: true)
+        }
+        return url?.appendingPathComponent("scopes", isDirectory: true)
+            .appendingPathComponent("v2_\(storageScopeHash)", isDirectory: true)
     }
 
     /// MLS provider state is durable security state rather than a user-visible document or an

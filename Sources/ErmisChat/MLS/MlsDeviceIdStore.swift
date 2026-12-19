@@ -96,6 +96,8 @@ final class MlsDeviceIdStore {
     private let defaults: UserDefaults
     private let legacyDefaults: UserDefaults
     private let secureStore: MlsDeviceIdSecureStoring
+    private let legacyProductionSecureStore: MlsDeviceIdSecureStoring?
+    private let allowLegacyProductionFallback: Bool
     private let namespacePrefix: String
     private let lock = NSLock()
 
@@ -103,19 +105,33 @@ final class MlsDeviceIdStore {
         defaults: UserDefaults,
         legacyDefaults: UserDefaults = .standard,
         secureStore: MlsDeviceIdSecureStoring? = nil,
-        storageNamespace: String? = nil
+        storageNamespace: String? = nil,
+        allowLegacyProductionFallback: Bool = false
     ) {
         self.defaults = defaults
         self.legacyDefaults = legacyDefaults
+        self.allowLegacyProductionFallback = allowLegacyProductionFallback
         self.secureStore = secureStore ?? MlsDeviceIdKeychainStore(storageNamespace: storageNamespace)
+        let hasNamespace = storageNamespace.map { !$0.isEmpty } ?? false
+        self.legacyProductionSecureStore = (allowLegacyProductionFallback && hasNamespace && secureStore == nil)
+            ? MlsDeviceIdKeychainStore(storageNamespace: nil)
+            : nil
         namespacePrefix = storageNamespace.flatMap { $0.isEmpty ? nil : $0 }.map {
             "scope:" + SHA256.hash(data: Data($0.utf8)).map { String(format: "%02x", $0) }.joined() + ":"
         } ?? ""
     }
 
-    convenience init(applicationGroupIdentifier: String?, storageNamespace: String? = nil) {
+    convenience init(
+        applicationGroupIdentifier: String?,
+        storageNamespace: String? = nil,
+        allowLegacyProductionFallback: Bool = false
+    ) {
         let scopedDefaults = applicationGroupIdentifier.flatMap(UserDefaults.init(suiteName:)) ?? .standard
-        self.init(defaults: scopedDefaults, storageNamespace: storageNamespace)
+        self.init(
+            defaults: scopedDefaults,
+            storageNamespace: storageNamespace,
+            allowLegacyProductionFallback: allowLegacyProductionFallback
+        )
     }
 
     private func scopedKey(_ key: String) -> String { namespacePrefix + key }
@@ -124,18 +140,37 @@ final class MlsDeviceIdStore {
         lock.withLock {
             let scoped = defaults.dictionary(forKey: scopedKey(Self.deviceIdKey)) as? [String: String] ?? [:]
             let legacy = legacyDefaults.dictionary(forKey: scopedKey(Self.deviceIdKey)) as? [String: String] ?? [:]
-            let fallbackId = scoped[userId] ?? legacy[userId]
+            let unscopedAppGroupFallback: String? = allowLegacyProductionFallback
+                ? (defaults.dictionary(forKey: Self.deviceIdKey) as? [String: String])?[userId]
+                : nil
+            let unscopedStandardFallback: String? = allowLegacyProductionFallback
+                ? (legacyDefaults.dictionary(forKey: Self.deviceIdKey) as? [String: String])?[userId]
+                : nil
+            let fallbackId = scoped[userId] ?? legacy[userId] ?? unscopedAppGroupFallback ?? unscopedStandardFallback
             let migrated = migrationMarkersLocked()[userId] == true
 
             do {
                 if let canonical = try secureStore.load(userId: userId) {
                     markMigratedLocked(userId: userId)
                     addLegacyAliasesLocked(
-                        candidates: [scoped[userId], legacy[userId]],
+                        candidates: [scoped[userId], legacy[userId], unscopedAppGroupFallback, unscopedStandardFallback],
                         canonical: canonical,
                         userId: userId
                     )
                     return canonical
+                }
+                // Zero-data-loss production upgrade: adopt pre-v2 unscoped Keychain device ID ONCE
+                // ONLY when explicitly authorized for https://api-trieve.ermis.network.
+                if let legacySecure = legacyProductionSecureStore,
+                   let adopted = try legacySecure.load(userId: userId) {
+                    try secureStore.save(deviceId: adopted, userId: userId)
+                    markMigratedLocked(userId: userId)
+                    addLegacyAliasesLocked(
+                        candidates: [scoped[userId], legacy[userId], unscopedAppGroupFallback, unscopedStandardFallback],
+                        canonical: adopted,
+                        userId: userId
+                    )
+                    return adopted
                 }
             } catch {
                 // Keychain can be unavailable before first unlock. Never replace a known legacy

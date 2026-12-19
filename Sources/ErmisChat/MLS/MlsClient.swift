@@ -256,6 +256,8 @@ public class MlsClient {
         return deviceIdStore.canonicalDeviceId(for: userId, createIfNeeded: false)
     }
 
+    private let storageScopeConfig: MlsStorageScopeConfig?
+
     init(
         storageFolderURL: URL? = nil,
         legacyStorageFolderURLs: [URL] = [],
@@ -264,19 +266,25 @@ public class MlsClient {
         userDefaults: UserDefaults? = nil,
         importLegacyStorage: Bool = true,
         storageIsolationAvailable: Bool = true,
-        allowExpiredJoinTreeLeaves: Bool = true
+        allowExpiredJoinTreeLeaves: Bool = true,
+        storageScopeConfig: MlsStorageScopeConfig? = nil,
+        legacyDefaultsForMigration: UserDefaults? = nil
     ) {
         self.storageFolderURL = storageFolderURL
         self.legacyStorageFolderURLs = legacyStorageFolderURLs
         self.importLegacyStorage = importLegacyStorage
         self.storageIsolationAvailable = storageIsolationAvailable
         self.allowExpiredJoinTreeLeaves = allowExpiredJoinTreeLeaves
+        self.storageScopeConfig = storageScopeConfig
         self.userDefaults = userDefaults
             ?? applicationGroupIdentifier.flatMap(UserDefaults.init(suiteName:))
             ?? .standard
         self.deviceIdStore = deviceIdStore ?? MlsDeviceIdStore(defaults: self.userDefaults)
         if importLegacyStorage && self.userDefaults !== UserDefaults.standard {
-            Self.migrateLegacyDefaultsIfNeeded(to: self.userDefaults)
+            if let legacySource = legacyDefaultsForMigration, legacySource !== self.userDefaults {
+                Self.migrateLegacyDefaultsIfNeeded(from: legacySource, to: self.userDefaults)
+            }
+            Self.migrateLegacyDefaultsIfNeeded(from: UserDefaults.standard, to: self.userDefaults)
         }
         initLogger()
     }
@@ -359,6 +367,14 @@ public class MlsClient {
         self.userId = userId
         guard let storageRoot = storageFolderURL ?? Self.defaultStorageFolderURL() else {
             throw CocoaError(.fileNoSuchFile)
+        }
+        if let scopeConfig = storageScopeConfig {
+            try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
+            try MlsStorageScope.validateOrStampDirectory(
+                storageRoot,
+                config: scopeConfig,
+                adoptedFromLegacy: false
+            )
         }
 
         let namespace = Self.storageNamespace(for: userId)
@@ -455,7 +471,7 @@ public class MlsClient {
             userId: userId,
             deviceId: deviceId,
             signerPubKeySha256: signerSha,
-            backendOrigin: "local-provider",
+            backendOrigin: storageScopeConfig?.normalizedOrigin ?? "local-provider",
             providerScope: providerScopeSha
         )
         lkgOwnerFence = ownerFence
@@ -647,12 +663,23 @@ public class MlsClient {
         return urls.filter { paths.insert($0.standardizedFileURL.path).inserted }
     }
 
-    private static func migrateLegacyDefaultsIfNeeded(to destination: UserDefaults) {
-        for key in [deviceIdKey, cursorKey, "ermis_mls_login_time", "ermis_e2e_removed_cursor"]
-            where destination.object(forKey: key) == nil {
-            if let value = UserDefaults.standard.object(forKey: key) {
+    private static func migrateLegacyDefaultsIfNeeded(from source: UserDefaults = .standard, to destination: UserDefaults) {
+        let fixedKeys = [deviceIdKey, cursorKey, "ermis_mls_login_time", "ermis_e2e_removed_cursor"]
+        for key in fixedKeys where destination.object(forKey: key) == nil {
+            if let value = source.object(forKey: key) {
                 destination.set(value, forKey: key)
             }
+        }
+        let markerPrefixes = [
+            "ermis_mls_generation_v1:",
+            "ermis_mls_generation_history_v1:",
+            "ermis_mls_generation_join_v1:",
+            "ermis_mls_rebootstrap_checkpoint_v1:",
+            "ermis_mls_legacy_welcome_activation_v1:"
+        ]
+        for (key, value) in source.dictionaryRepresentation()
+            where markerPrefixes.contains(where: { key.hasPrefix($0) }) && destination.object(forKey: key) == nil {
+            destination.set(value, forKey: key)
         }
     }
     
@@ -923,6 +950,14 @@ public class MlsClient {
         guard let identity else { throw ClientError.MlsNoIdentityError() }
         guard let storageRoot = storageFolderURL ?? Self.defaultStorageFolderURL() else {
             throw CocoaError(.fileNoSuchFile)
+        }
+        if let scopeConfig = storageScopeConfig {
+            try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
+            try MlsStorageScope.validateOrStampDirectory(
+                storageRoot,
+                config: scopeConfig,
+                adoptedFromLegacy: false
+            )
         }
         let directory = storageRoot
             .appendingPathComponent("mls", isDirectory: true)

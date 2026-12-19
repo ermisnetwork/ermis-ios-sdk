@@ -374,19 +374,31 @@ public class ErmisClient {
             // an attachment. The cleanup helper is safe when multiple clients share a process.
             try? E2eeAttachmentOriginalDownloadCoordinator.cleanupStalePlaintextAtMainAppLaunch()
         }
-        let deviceIdStore = MlsDeviceIdStore(applicationGroupIdentifier: config.applicationGroupIdentifier,
-                                            storageNamespace: config.localStorageNamespace)
-        let hasStorageNamespace = config.localStorageNamespace?.isEmpty == false
-        let scopedDefaults = config.namespacedUserDefaults
+        let allowLegacyAdoption = config.allowsLegacyProductionStorageAdoption
+        let deviceIdStore = MlsDeviceIdStore(
+            applicationGroupIdentifier: config.applicationGroupIdentifier,
+            storageNamespace: config.effectiveStorageNamespace,
+            allowLegacyProductionFallback: allowLegacyAdoption
+        )
+        let hasExplicitStorageNamespace = config.localStorageNamespace?.isEmpty == false
+        let resolvedDefaults = config.resolvedUserDefaults
+        let legacyDefaultsForMigration: UserDefaults? = allowLegacyAdoption
+            ? (config.applicationGroupIdentifier.flatMap(UserDefaults.init(suiteName:)) ?? .standard)
+            : nil
+        let legacyMlsRoots: [URL] = allowLegacyAdoption
+            ? [config.unscopedMlsStorageFolderURL, config.unscopedLocalStorageFolderURL].compactMap { $0 }
+            : []
         let mlsClient = MlsClient(
             storageFolderURL: config.mlsStorageFolderURL,
-            legacyStorageFolderURLs: [config.resolvedLocalStorageFolderURL].compactMap { $0 },
+            legacyStorageFolderURLs: legacyMlsRoots,
             applicationGroupIdentifier: config.applicationGroupIdentifier,
             deviceIdStore: deviceIdStore,
-            userDefaults: scopedDefaults,
-            importLegacyStorage: !hasStorageNamespace,
-            storageIsolationAvailable: !hasStorageNamespace || (scopedDefaults != nil && config.mlsStorageFolderURL != nil),
-            allowExpiredJoinTreeLeaves: config.e2eeAllowExpiredJoinTreeLeaves
+            userDefaults: resolvedDefaults,
+            importLegacyStorage: allowLegacyAdoption,
+            storageIsolationAvailable: !hasExplicitStorageNamespace || (config.namespacedUserDefaults != nil && config.mlsStorageFolderURL != nil),
+            allowExpiredJoinTreeLeaves: config.e2eeAllowExpiredJoinTreeLeaves,
+            storageScopeConfig: config.storageScopeConfig,
+            legacyDefaultsForMigration: legacyDefaultsForMigration
         )
         let e2eeAttachmentTransferCoordinator: E2eeBackgroundTransferCoordinator?
         if !Bundle.main.isAppExtension,
@@ -547,7 +559,7 @@ public class ErmisClient {
                 if e.connectionStatus == .connected {
                     self.databaseContainer.configureBlockedUsersPersistence(
                         appGroupIdentifier: self.config.applicationGroupIdentifier,
-                        namespace: self.config.localStorageNamespace,
+                        namespace: self.config.effectiveStorageNamespace,
                         userId: self.currentUserId
                     )
                     self.databaseContainer.syncBlockedUsersFromDatabase(currentUserId: self.currentUserId)
@@ -567,7 +579,7 @@ public class ErmisClient {
         if let userId = currentUserId, !userId.isEmpty {
             databaseContainer.configureBlockedUsersPersistence(
                 appGroupIdentifier: config.applicationGroupIdentifier,
-                namespace: config.localStorageNamespace,
+                namespace: config.effectiveStorageNamespace,
                 userId: userId,
                 recomputePreviews: false
             )
@@ -665,7 +677,7 @@ public class ErmisClient {
         authenticationRepository.update(token: token, userInfo: userInfo)
         databaseContainer.configureBlockedUsersPersistence(
             appGroupIdentifier: config.applicationGroupIdentifier,
-            namespace: config.localStorageNamespace,
+            namespace: config.effectiveStorageNamespace,
             userId: token.userId,
             recomputePreviews: false
         )
@@ -680,7 +692,7 @@ public class ErmisClient {
             if let currentUserId {
                 databaseContainer.configureBlockedUsersPersistence(
                     appGroupIdentifier: config.applicationGroupIdentifier,
-                    namespace: config.localStorageNamespace,
+                    namespace: config.effectiveStorageNamespace,
                     userId: currentUserId,
                     recomputePreviews: false
                 )
@@ -725,7 +737,7 @@ public class ErmisClient {
                 if error == nil, let self {
                     self.databaseContainer.configureBlockedUsersPersistence(
                         appGroupIdentifier: self.config.applicationGroupIdentifier,
-                        namespace: self.config.localStorageNamespace,
+                        namespace: self.config.effectiveStorageNamespace,
                         userId: self.currentUserId
                     )
                     self.databaseContainer.syncBlockedUsersFromDatabase(currentUserId: self.currentUserId)

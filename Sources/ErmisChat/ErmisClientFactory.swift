@@ -99,6 +99,11 @@ class ErmisClientFactory {
                     withIntermediateDirectories: true,
                     attributes: nil
                 )
+                try MlsStorageScope.validateOrStampDirectory(
+                    storeURL,
+                    config: config.storageScopeConfig,
+                    adoptedFromLegacy: false
+                )
 
                 let dbFileURL: URL
                 switch config.localStorageScope {
@@ -110,25 +115,30 @@ class ErmisClientFactory {
                 case .inMemory:
                     preconditionFailure("The in-memory scope must not create an on-disk store.")
                 case .user(let userId):
+                    let userNamespace = Self.storageNamespace(apiKey: config.apiKey.apiKeyString, userId: userId)
                     let userFolder = storeURL
                         .appendingPathComponent("users", isDirectory: true)
-                        .appendingPathComponent(Self.storageNamespace(apiKey: config.apiKey.apiKeyString, userId: userId), isDirectory: true)
+                        .appendingPathComponent(userNamespace, isDirectory: true)
                     try FileManager.default.createDirectory(
                         at: userFolder,
                         withIntermediateDirectories: true,
                         attributes: nil
                     )
                     dbFileURL = userFolder.appendingPathComponent("ermis.sqlite")
-                    do {
-                        try migrateLegacyStoreIfOwned(
-                            legacyURL: storeURL.appendingPathComponent(config.apiKey.apiKeyString),
-                            destinationURL: dbFileURL,
-                            userId: userId
-                        )
-                    } catch {
-                        // A transient legacy migration error (e.g. SQLITE_BUSY / extension race)
-                        // must NEVER downgrade the account's real on-disk Core Data store to .inMemory.
-                        log.error("Legacy Core Data migration failed transiently (\(error)); continuing with on-disk account store.", subsystems: .database)
+                    if config.allowsLegacyProductionStorageAdoption,
+                       let unscopedStoreURL = config.unscopedLocalStorageFolderURL {
+                        do {
+                            try adoptLegacyProductionCoreDataStoreIfNeeded(
+                                unscopedStoreURL: unscopedStoreURL,
+                                userNamespace: userNamespace,
+                                destinationURL: dbFileURL,
+                                userId: userId
+                            )
+                        } catch {
+                            // A transient legacy migration error (e.g. SQLITE_BUSY / extension race)
+                            // must NEVER downgrade the account's real on-disk Core Data store to .inMemory.
+                            log.error("Legacy Core Data migration failed transiently (\(error)); continuing with on-disk account store.", subsystems: .database)
+                        }
                     }
                     log.info("mls_storage_checkpoint mode=account_disk result=selected", subsystems: .mls)
                 }
@@ -169,7 +179,53 @@ class ErmisClientFactory {
     }
 
     private func migrationUserDefaults() -> UserDefaults {
-        config.applicationGroupIdentifier.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+        config.resolvedUserDefaults
+    }
+
+    /// Zero-data-loss adoption of pre-v2 unscoped Core Data stores ONLY on `https://api-trieve.ermis.network`.
+    /// Checks the pre-v2 user-scoped store (`users/<userNamespace>/ermis.sqlite`) first, then the
+    /// oldest API-key-only store (`<apiKey>`). Never mutates or deletes pre-v2 source files.
+    private func adoptLegacyProductionCoreDataStoreIfNeeded(
+        unscopedStoreURL: URL,
+        userNamespace: String,
+        destinationURL: URL,
+        userId: UserId
+    ) throws {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: destinationURL.path) else { return }
+
+        let legacyUserStoreURL = unscopedStoreURL
+            .appendingPathComponent("users", isDirectory: true)
+            .appendingPathComponent(userNamespace, isDirectory: true)
+            .appendingPathComponent("ermis.sqlite")
+
+        if fm.fileExists(atPath: legacyUserStoreURL.path) {
+            let lockURL = destinationURL.deletingLastPathComponent().appendingPathComponent(".legacy-v2-adopt.lock")
+            let lockFd = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+            if lockFd >= 0 { flock(lockFd, LOCK_EX) }
+            defer {
+                if lockFd >= 0 {
+                    flock(lockFd, LOCK_UN)
+                    close(lockFd)
+                }
+            }
+            guard !fm.fileExists(atPath: destinationURL.path) else { return }
+            try MlsStorageScope.copySqliteTripleAtomically(from: legacyUserStoreURL, to: destinationURL)
+            if let storeRoot = config.resolvedLocalStorageFolderURL {
+                try? MlsStorageScope.writeMetaAtomic(
+                    MlsStorageScope.buildScopeMeta(config.storageScopeConfig, adoptedFromLegacy: true),
+                    to: storeRoot.appendingPathComponent(MlsStorageScope.metaFileName)
+                )
+            }
+            log.info("Adopted pre-v2 production Core Data store into v2 domain scope.", subsystems: .database)
+            return
+        }
+
+        try migrateLegacyStoreIfOwned(
+            legacyURL: unscopedStoreURL.appendingPathComponent(config.apiKey.apiKeyString),
+            destinationURL: destinationURL,
+            userId: userId
+        )
     }
 
     /// Moves the old API-key-only Core Data store when its CurrentUserDTO proves ownership, or when
