@@ -186,7 +186,7 @@ public class RemoteNotificationHandler {
             let currentUserId = self.client.currentUserId
             let sharedBlocked = BlockedUserFilter.loadSharedBlockedUserIds(
                 appGroupIdentifier: self.client.config.applicationGroupIdentifier,
-                namespace: self.client.config.localStorageNamespace,
+                namespace: self.client.config.effectiveStorageNamespace,
                 userId: currentUserId
             )
             blocked.formUnion(sharedBlocked)
