@@ -162,4 +162,83 @@ final class E2eeScopeEnvelopeIdentityTests: XCTestCase {
         )
         XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(uneditedCipherMismatch, indexOriginal))
     }
+
+    func testGatedTopicRealtimeProtocolMatchesScopeSyncParentCidInBothOrders() throws {
+        // Reproduces P0-3: WebSocket `SendEvent::protocol` on gated topics omits root `parent_cid`,
+        // while `/v1/e2ee/scope_sync` emits `"parent_cid": "<team_cid>"` from `e2ee_sync_index`.
+        let wsProtocol = try envelope(
+            time: messageTime,
+            kind: "protocol",
+            payload: ["epoch": 1, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic"]
+        )
+        let wsProtocolNullParent = try envelope(
+            time: messageTime,
+            kind: "protocol",
+            payload: ["epoch": 1, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic", "parent_cid": .`nil`]
+        )
+        let scopeSyncProtocol = try envelope(
+            time: messageTime,
+            kind: "protocol",
+            payload: ["epoch": 1, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic", "parent_cid": "team:proj:parent-team"]
+        )
+
+        XCTAssertTrue(E2eeScopeEnvelopeIdentity.matches(wsProtocol, scopeSyncProtocol))
+        XCTAssertTrue(E2eeScopeEnvelopeIdentity.matches(scopeSyncProtocol, wsProtocol))
+        XCTAssertTrue(E2eeScopeEnvelopeIdentity.matches(wsProtocolNullParent, scopeSyncProtocol))
+        XCTAssertTrue(E2eeScopeEnvelopeIdentity.matches(scopeSyncProtocol, wsProtocolNullParent))
+    }
+
+    func testProtocolConflictingParentCidClockOrPayloadRemainsRejected() throws {
+        let baseWS = try envelope(
+            time: messageTime,
+            kind: "protocol",
+            payload: ["epoch": 1, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic"]
+        )
+        let parentA = try envelope(
+            time: messageTime,
+            kind: "protocol",
+            payload: ["epoch": 1, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic", "parent_cid": "team:proj:parent-a"]
+        )
+        let parentB = try envelope(
+            time: messageTime,
+            kind: "protocol",
+            payload: ["epoch": 1, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic", "parent_cid": "team:proj:parent-b"]
+        )
+        let differentClock = try envelope(
+            time: eventTime,
+            kind: "protocol",
+            payload: ["epoch": 1, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic", "parent_cid": "team:proj:parent-a"]
+        )
+        let tamperedPayload = try envelope(
+            time: messageTime,
+            kind: "protocol",
+            payload: ["epoch": 2, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic", "parent_cid": "team:proj:parent-a"]
+        )
+        let selfParent = try envelope(
+            time: messageTime,
+            kind: "protocol",
+            payload: ["epoch": 1, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic", "parent_cid": "topic:proj:gated-topic"]
+        )
+        let malformedParent = try envelope(
+            time: messageTime,
+            kind: "protocol",
+            payload: ["epoch": 1, "group_generation": 0, "type": "welcome", "welcome": "AAEC"],
+            root: ["cid": "topic:proj:gated-topic", "parent_cid": 123]
+        )
+
+        XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(parentA, parentB))
+        XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(baseWS, differentClock))
+        XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(baseWS, tamperedPayload))
+        XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(baseWS, selfParent))
+        XCTAssertFalse(E2eeScopeEnvelopeIdentity.matches(baseWS, malformedParent))
+    }
 }
