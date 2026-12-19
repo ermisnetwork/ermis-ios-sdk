@@ -572,4 +572,61 @@ final class EnableEncryptionTests: XCTestCase {
             XCTAssertNil(gatedDTO?.mlsEnabledAt)
         }
     }
+
+    func testEnableEncryptionPolicy2bAllowsTeamWithPendingAndBannedViaSoloBootstrapAndOmitsEmptyWelcome() throws {
+        let h = try makeHarness(cidString: "team:proj:\(UUID().uuidString)") { channel, session in
+            self.insertMember(in: session, channel: channel, userId: "user-a", role: .owner, asMembership: true)
+            self.insertMember(in: session, channel: channel, userId: "user-pending", role: .pending)
+            self.insertMember(in: session, channel: channel, userId: "user-banned", role: .member)
+            channel.members.first(where: { $0.user.userId == "user-banned" })?.isBanned = true
+        }
+        defer { try? FileManager.default.removeItem(at: h.root) }
+
+        // Bellboy Policy 2b /key_packages excludes Pending and Banned -> returns empty members list.
+        let payloadDict: [String: Any] = ["members": [], "outcomes": []]
+        h.api.keyPackagesResponseJSON = try JSONSerialization.data(withJSONObject: payloadDict)
+
+        let exp = expectation(description: "team Policy 2b solo enable succeeds")
+        var receivedError: Error?
+        h.updater.enableEncryption(in: h.cid) { error in
+            receivedError = error
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5)
+
+        XCTAssertNil(receivedError)
+        XCTAssertEqual(h.api.consumeKeyPackagesCount, 1)
+        XCTAssertEqual(h.api.enableEncryptionCount, 1)
+        let enableBody = try XCTUnwrap(h.api.lastEnableBody)
+        XCTAssertEqual(enableBody.epoch, 0)
+        XCTAssertTrue(enableBody.welcome.isEmpty)
+
+        // Encoded JSON omits empty welcome for solo epoch 0 -> 1.
+        let encoded = try JSONEncoder().encode(enableBody)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(json["welcome"], "Solo epoch 0 -> 1 payload must omit empty welcome key")
+
+        let group = try h.client.loadGroup(with: h.cid.rawValue)
+        XCTAssertEqual(group.epoch(), 1)
+    }
+
+    func testEnableEncryptionRejectsNonGatedTopicWithoutNetwork() throws {
+        let h = try makeHarness(cidString: "topic:proj:\(UUID().uuidString)") { channel, session in
+            channel.gate = NSNumber(value: false)
+            self.insertMember(in: session, channel: channel, userId: "user-a", role: .owner, asMembership: true)
+        }
+        defer { try? FileManager.default.removeItem(at: h.root) }
+
+        let exp = expectation(description: "non-gated topic rejected")
+        var receivedError: Error?
+        h.updater.enableEncryption(in: h.cid) { error in
+            receivedError = error
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 3)
+
+        XCTAssertNotNil(receivedError)
+        XCTAssertEqual(h.api.consumeKeyPackagesCount, 0)
+        XCTAssertEqual(h.api.enableEncryptionCount, 0)
+    }
 }

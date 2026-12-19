@@ -57,6 +57,10 @@ open class MessageListViewController: _ViewController,
     private lazy var fileAttachmentSaver = client.attachmentSaver(presentingFrom: self)
     private var expandedMessageStages: [MessageId: MessageExpandStage] = [:]
     private var stage0VisualOverflowSignatures: [MessageId: Int] = [:]
+    /// Ephemeral per-session reveal state for blocked users' messages in non-DM channels.
+    /// Recreating or reopening the channel resets this set so messages automatically re-collapse.
+    private var blockedMessageCollapseState = BlockedMessageCollapseState()
+    private var blockedUsersObserver: NSObjectProtocol?
 
     /// A View used to display the messages.
     open private(set) lazy var listView: MessageListView = components
@@ -198,6 +202,12 @@ open class MessageListViewController: _ViewController,
 
     private var imagePrefetcher = ImagePrefetcher()
 
+    deinit {
+        if let blockedUsersObserver {
+            NotificationCenter.default.removeObserver(blockedUsersObserver)
+        }
+    }
+
     open override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         imagePrefetcher.isPaused = false
@@ -234,6 +244,17 @@ open class MessageListViewController: _ViewController,
         scrollToBottomButton.addTarget(self, action: #selector(didTapScrollToBottomButton), for: .touchUpInside)
         jumpToUnreadMessagesButton.addTarget(self, action: #selector(didTapJumpToUnreadButton))
         jumpToUnreadMessagesButton.addDiscardButtonTarget(self, action: #selector(didTapDiscardJumpToUnreadButton))
+
+        blockedUsersObserver = NotificationCenter.default.addObserver(
+            forName: .ermisBlockedUsersDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.blockedMessageCollapseState.reset()
+            self.cellHeightsCache.removeAll()
+            self.listView.reloadData()
+        }
     }
 
     override open func setUpUI() {
@@ -489,6 +510,10 @@ open class MessageListViewController: _ViewController,
             return false
         }
 
+        if isBlockedMessageCollapsed(at: indexPath) {
+            return false
+        }
+
         let translation = panGestureRecognizer.translation(in: cell)
         return abs(translation.x) > abs(translation.y)
     }
@@ -509,6 +534,10 @@ open class MessageListViewController: _ViewController,
             let cid = dataSource?.channel(for: self)?.cid,
             dataSource?.channel(for: self)?.isGuess != true
         else { return }
+
+        if isBlockedMessageCollapsed(at: indexPath) {
+            return
+        }
 
         if message.isBounced {
             showActions(forDebouncedMessage: message)
@@ -838,11 +867,56 @@ open class MessageListViewController: _ViewController,
         cell.messageContentView?.content = message
         applyFileDownloadPresentations(to: cell, message: message)
 
+        let isBlockedSender = blockedMessageCollapseState.isBlockedGroupMessage(
+            cid: channel.cid.rawValue,
+            senderId: message.author.userId,
+            typeRaw: message.type.rawValue,
+            blockedUserIds: client.blockedUserIds,
+            currentUserId: client.currentUserId
+        )
+        let isRevealed = isBlockedSender && blockedMessageCollapseState.isRevealed(messageId: message.id)
+        cell.configureBlockedMessageBanner(
+            isBlockedSender: isBlockedSender,
+            isRevealed: isRevealed,
+            onToggle: isBlockedSender ? { [weak self] in
+                self?.toggleBlockedMessageReveal(messageId: message.id)
+            } : nil
+        )
+
         /// Process cell decorations
         cell.setDecoration(for: .header, decorationView: delegate?.messageListVC(self, headerViewForMessage: message, at: indexPath))
         cell.setDecoration(for: .footer, decorationView: delegate?.messageListVC(self, footerViewForMessage: message, at: indexPath))
 
         return cell
+    }
+
+    /// Returns `true` when the row at `indexPath` is a blocked user's group/topic message
+    /// that is currently collapsed (not revealed for this view session).
+    open func isBlockedMessageCollapsed(at indexPath: IndexPath) -> Bool {
+        guard let message = dataSource?.messageListVC(self, messageAt: indexPath),
+              let channel = dataSource?.channel(for: self) else {
+            return false
+        }
+        return blockedMessageCollapseState.isCollapsed(
+            cid: channel.cid.rawValue,
+            messageId: message.id,
+            senderId: message.author.userId,
+            typeRaw: message.type.rawValue,
+            blockedUserIds: client.blockedUserIds,
+            currentUserId: client.currentUserId
+        )
+    }
+
+    /// Toggles ephemeral Show/Hide state for a collapsed blocked-user message in a group/topic channel.
+    open func toggleBlockedMessageReveal(messageId: MessageId) {
+        blockedMessageCollapseState.toggleReveal(messageId: messageId)
+        cellHeightsCache[messageId] = nil
+        if let indexPath = getIndexPath(forMessageId: messageId),
+           indexPath.row < listView.numberOfRows(inSection: indexPath.section) {
+            listView.reloadRows(at: [indexPath], with: .automatic)
+        } else {
+            listView.reloadData()
+        }
     }
 
 

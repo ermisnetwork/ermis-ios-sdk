@@ -104,10 +104,11 @@ class InvitedChannelListViewController: ChannelListViewController, EventsControl
     // MARK: - EventsControllerDelegate
 
     open func eventsController(_ controller: EventsController, didReceiveEvent event: Event) {
-        // If member is nil mean that channel is not on DB, need to get channel to show invite
+        // When the current user is invited or re-invited (role == .pending, or channel missing from DB),
+        // fetch & link the channel so it appears in Requests Received immediately without app reload.
         if let memberAddedEvent = event as? MemberAddedEvent,
            memberAddedEvent.memberId == self.controller.client.currentUserId,
-           memberAddedEvent.member == nil {
+           (memberAddedEvent.member == nil || memberAddedEvent.member?.memberRole == .pending) {
             let cid = memberAddedEvent.cid
             self.controller.loadChannelIfNeeded(cid)
         }

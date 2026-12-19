@@ -11,9 +11,12 @@ public extension Notification.Name {
     static let ermisBlockedUsersDidChange = Notification.Name("network.ermis.ermisChat.blockedUsersDidChange")
 }
 
+/// Public alias exposing the thread-safe blocked users store.
+public typealias BlockedUsersStore = BlockedUserStore
+
 /// Thread-safe holder of user IDs blocked by the active user (direction-aware),
 /// with optional shared App Group UserDefaults snapshot persistence for extensions (NSE).
-final class BlockedUserStore {
+public final class BlockedUserStore {
     private struct PersistenceConfig {
         let userDefaults: UserDefaults
         let key: String
@@ -24,13 +27,15 @@ final class BlockedUserStore {
     private var hasAuthoritativeSync = false
     private var persistence: PersistenceConfig?
 
-    var blockedUserIds: Set<UserId> {
+    public init() {}
+
+    public var blockedUserIds: Set<UserId> {
         lock.lock()
         defer { lock.unlock() }
         return storage
     }
 
-    func isBlocked(_ userId: String?) -> Bool {
+    public func isBlocked(_ userId: String?) -> Bool {
         guard let userId, !userId.isEmpty else { return false }
         lock.lock()
         defer { lock.unlock() }
@@ -71,10 +76,10 @@ final class BlockedUserStore {
         return true
     }
 
-    /// Replaces the blocked set. When `authoritative == true` (e.g., `/contacts/list` response),
+    /// Replaces the blocked set. When `authoritative == true` (e.g., `/v1/blocks` or `/contacts/list` response),
     /// subsequent non-authoritative Core Data seeds are ignored until `clear()`.
     @discardableResult
-    func replace(with ids: Set<UserId>, authoritative: Bool = true) -> Bool {
+    public func replace(with ids: Set<UserId>, authoritative: Bool = true) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if authoritative {
@@ -102,7 +107,7 @@ final class BlockedUserStore {
     }
 
     @discardableResult
-    func setBlocked(_ blocked: Bool, for userId: UserId) -> Bool {
+    public func setBlocked(_ blocked: Bool, for userId: UserId) -> Bool {
         guard !userId.isEmpty else { return false }
         lock.lock()
         defer { lock.unlock() }
@@ -119,7 +124,7 @@ final class BlockedUserStore {
     }
 
     @discardableResult
-    func clear(clearPersistedSnapshot: Bool = false) -> Bool {
+    public func clear(clearPersistedSnapshot: Bool = false) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         hasAuthoritativeSync = false
@@ -134,6 +139,79 @@ final class BlockedUserStore {
     private func persistLocked() {
         guard let persistence else { return }
         persistence.userDefaults.set(Array(storage).sorted(), forKey: persistence.key)
+    }
+}
+
+/// Ephemeral per-view-session collapse/reveal state for blocked users' messages in non-DM channels.
+///
+/// Reopening or recreating the message list starts with an empty `revealedMessageIds` set so
+/// previously revealed blocked messages automatically re-collapse.
+public struct BlockedMessageCollapseState: Equatable {
+    public private(set) var revealedMessageIds: Set<MessageId> = []
+
+    public init() {}
+
+    public func isBlockedGroupMessage(
+        cid: String,
+        senderId: String?,
+        typeRaw: String?,
+        blockedUserIds: Set<String>,
+        currentUserId: String?
+    ) -> Bool {
+        BlockedUserFilter.isHiddenBlockedGroupMessage(
+            cid: cid,
+            senderId: senderId,
+            typeRaw: typeRaw,
+            blockedUserIds: blockedUserIds,
+            currentUserId: currentUserId
+        )
+    }
+
+    public func isRevealed(messageId: MessageId) -> Bool {
+        revealedMessageIds.contains(messageId)
+    }
+
+    public func isCollapsed(
+        cid: String,
+        messageId: MessageId,
+        senderId: String?,
+        typeRaw: String?,
+        blockedUserIds: Set<String>,
+        currentUserId: String?
+    ) -> Bool {
+        guard isBlockedGroupMessage(
+            cid: cid,
+            senderId: senderId,
+            typeRaw: typeRaw,
+            blockedUserIds: blockedUserIds,
+            currentUserId: currentUserId
+        ) else {
+            return false
+        }
+        return !revealedMessageIds.contains(messageId)
+    }
+
+    @discardableResult
+    public mutating func toggleReveal(messageId: MessageId) -> Bool {
+        if revealedMessageIds.contains(messageId) {
+            revealedMessageIds.remove(messageId)
+            return false
+        } else {
+            revealedMessageIds.insert(messageId)
+            return true
+        }
+    }
+
+    public mutating func reveal(messageId: MessageId) {
+        revealedMessageIds.insert(messageId)
+    }
+
+    public mutating func hide(messageId: MessageId) {
+        revealedMessageIds.remove(messageId)
+    }
+
+    public mutating func reset() {
+        revealedMessageIds.removeAll()
     }
 }
 

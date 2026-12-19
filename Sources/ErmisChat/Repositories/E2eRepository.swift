@@ -126,6 +126,32 @@ enum E2eeCommitEpochAction: Equatable {
         }
         return .blockGap
     }
+
+    /// Returns `true` when an incoming `external_commit` carries a stale/already-active epoch
+    /// (`eventEpoch <= localEpoch`) and does not represent an in-progress local join receipt.
+    /// Ignoring/superseding such envelopes prevents replayed external commits from wedging
+    /// a healthy MLS session in repairing/epoch_gap state.
+    static func isStaleExternalCommit(
+        protocolType: MLSProtocolType,
+        localEpoch: UInt64,
+        eventEpoch: Int,
+        hasDurableProof: Bool,
+        receiptMatches: Bool,
+        isOwnCommit: Bool,
+        isOperationalGroup: Bool
+    ) -> Bool {
+        guard protocolType == .externalCommit,
+              isOperationalGroup,
+              !hasDurableProof,
+              !receiptMatches,
+              !isOwnCommit else {
+            return false
+        }
+        if eventEpoch <= 0 {
+            return true
+        }
+        return UInt64(eventEpoch) <= localEpoch
+    }
 }
 
 /// Thread-safe admission and sequencing for missing-group bootstrap. A scope remains admitted
@@ -1889,8 +1915,13 @@ class E2eRepository: EventsControllerDelegate {
 
     private func applyRealtimeCommit(_ event: MLSEvent, scope: ChannelId) throws {
         guard let account = mlsClient.userId, let envelope = event.protocolEnvelope,
-              case .protocol(let data) = envelope.event,
-              let targetEpoch = UInt64(exactly: data.epoch), targetEpoch > 0 else {
+              case .protocol(let data) = envelope.event else {
+            throw E2eeSyncApplyError.invalidCommit(reason: "canonical realtime Commit envelope missing")
+        }
+        if data.type == .externalCommit, data.epoch <= 0 {
+            return
+        }
+        guard let targetEpoch = UInt64(exactly: data.epoch), targetEpoch > 0 else {
             throw E2eeSyncApplyError.invalidCommit(reason: "canonical realtime Commit envelope missing")
         }
         guard let generation = UInt64(exactly: data.groupGeneration) else {
@@ -10023,6 +10054,31 @@ class E2eRepository: EventsControllerDelegate {
                 let ciphertextHash = Data(SHA256.hash(data: commitData))
                 guard data.epoch > 0 else {
                     let localEpoch = try self.mlsClient.loadGroup(with: cidString).epoch()
+                    if E2eeCommitEpochAction.isStaleExternalCommit(
+                        protocolType: data.type,
+                        localEpoch: localEpoch,
+                        eventEpoch: data.epoch,
+                        hasDurableProof: false,
+                        receiptMatches: false,
+                        isOwnCommit: false,
+                        isOperationalGroup: !mlsClient.hasNonOperationalGroup(cid: cidString)
+                    ) {
+                        try durableInboxStore.markCommitSuperseded(
+                            accountId: accountId,
+                            scopeCid: cidString,
+                            envelope: envelope,
+                            ciphertextHash: ciphertextHash,
+                            targetEpoch: 0
+                        )
+                        durableApplyLock.lock()
+                        blockedDurableScopes.remove(cidString)
+                        durableApplyLock.unlock()
+                        log.warning(
+                            "[E2eSync] state=stale_external_commit_superseded target_epoch=0 local_epoch=\(localEpoch)",
+                            subsystems: .mls
+                        )
+                        return .cursorAdvancedAtomically
+                    }
                     throw E2eeSyncApplyError.epochMismatch(local: localEpoch, event: data.epoch)
                 }
                 let targetEpoch = UInt64(data.epoch)
@@ -10170,6 +10226,38 @@ class E2eRepository: EventsControllerDelegate {
                         durableApplyLock.unlock()
                         log.warning(
                             "[E2eSync] state=welcome_companion_commit_superseded target_epoch=\(targetEpoch) local_epoch=\(localEpoch)",
+                            subsystems: .mls
+                        )
+                        return .cursorAdvancedAtomically
+                    }
+                    if E2eeCommitEpochAction.isStaleExternalCommit(
+                        protocolType: data.type,
+                        localEpoch: localEpoch,
+                        eventEpoch: data.epoch,
+                        hasDurableProof: existingProof != nil,
+                        receiptMatches: receiptMatches,
+                        isOwnCommit: isOwnCommit,
+                        isOperationalGroup: !mlsClient.hasNonOperationalGroup(cid: cidString)
+                    ),
+                       mlsClient.loadPendingGenerationJoin(cid: cidString) == nil,
+                       (incomingGeneration == 0 || {
+                           guard let marker = mlsClient.loadGenerationMarker(cid: cidString),
+                                 marker.status == "active",
+                                 marker.generation == incomingGeneration else { return false }
+                           return marker.groupId != nil && marker.groupId == data.groupId.map({ Data($0) })
+                       }()) {
+                        try durableInboxStore.markCommitSuperseded(
+                            accountId: accountId,
+                            scopeCid: cidString,
+                            envelope: envelope,
+                            ciphertextHash: ciphertextHash,
+                            targetEpoch: targetEpoch
+                        )
+                        durableApplyLock.lock()
+                        blockedDurableScopes.remove(cidString)
+                        durableApplyLock.unlock()
+                        log.warning(
+                            "[E2eSync] state=stale_external_commit_superseded target_epoch=\(targetEpoch) local_epoch=\(localEpoch)",
                             subsystems: .mls
                         )
                         return .cursorAdvancedAtomically

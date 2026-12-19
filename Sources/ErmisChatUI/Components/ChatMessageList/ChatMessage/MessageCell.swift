@@ -22,6 +22,70 @@ public class MessageCell: _TableViewCell, UIProvider {
         .withoutAutoresizingMaskConstraints
         .withAccessibilityIdentifier(identifier: "headerContainerView")
 
+    /// Collapsible banner displayed for messages sent by a globally blocked user in non-DM channels.
+    internal lazy var blockedBannerContainerView: UIView = {
+        let wrapper = UIView()
+        wrapper.translatesAutoresizingMaskIntoConstraints = false
+        wrapper.isHidden = true
+        wrapper.accessibilityIdentifier = "blockedMessageBannerContainer"
+
+        let pill = UIView()
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        pill.layer.cornerRadius = 14
+        pill.layer.borderWidth = 1
+        pill.layer.borderColor = UIColor.separator.cgColor
+        pill.backgroundColor = UIColor.secondarySystemBackground
+        pill.accessibilityIdentifier = "blockedMessageBannerPill"
+
+        let label = blockedBannerLabel
+        let button = blockedBannerToggleButton
+
+        let stack = UIStackView(arrangedSubviews: [label, button])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 10
+
+        pill.addSubview(stack)
+        wrapper.addSubview(pill)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -6),
+            stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -12),
+            pill.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 4),
+            pill.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -4),
+            pill.leadingAnchor.constraint(greaterThanOrEqualTo: wrapper.leadingAnchor, constant: 16),
+            pill.trailingAnchor.constraint(lessThanOrEqualTo: wrapper.trailingAnchor, constant: -16),
+            pill.centerXAnchor.constraint(equalTo: wrapper.centerXAnchor)
+        ])
+        return wrapper
+    }()
+
+    private lazy var blockedBannerLabel: UILabel = {
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = .preferredFont(forTextStyle: .footnote)
+        label.textColor = .secondaryLabel
+        label.text = "Blocked user message hidden"
+        label.numberOfLines = 1
+        return label
+    }()
+
+    private lazy var blockedBannerToggleButton: UIButton = {
+        let button = UIButton(type: .system)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.setTitle("Show", for: .normal)
+        button.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        button.addTarget(self, action: #selector(handleBlockedBannerToggleTapped), for: .touchUpInside)
+        button.accessibilityIdentifier = "blockedMessageToggleButton"
+        return button
+    }()
+
+    private var onToggleBlockedMessageBanner: (() -> Void)?
+
     /// The message content view the cell is showing.
     public private(set) var messageContentView: MessageContentView?
 
@@ -53,6 +117,7 @@ public class MessageCell: _TableViewCell, UIProvider {
         containerStackView.alignment = .center
 
         containerStackView.addArrangedSubview(headerContainerView)
+        containerStackView.addArrangedSubview(blockedBannerContainerView)
         messageContentView.map { containerStackView.addArrangedSubview($0) }
         containerStackView.addArrangedSubview(footerContainerView)
         contentView.addSubview(containerStackView)
@@ -63,6 +128,11 @@ public class MessageCell: _TableViewCell, UIProvider {
         )
 
         headerContainerView.pin(
+            anchors: [.leading, .trailing],
+            to: containerStackView
+        )
+
+        blockedBannerContainerView.pin(
             anchors: [.leading, .trailing],
             to: containerStackView
         )
@@ -100,6 +170,38 @@ public class MessageCell: _TableViewCell, UIProvider {
 
         headerContainerView.isHidden = true
         footerContainerView.isHidden = true
+        blockedBannerContainerView.isHidden = true
+        messageContentView?.isHidden = false
+        onToggleBlockedMessageBanner = nil
+    }
+
+    /// Configures collapsible banner presentation for messages authored by a blocked user in group/topic channels.
+    public func configureBlockedMessageBanner(
+        isBlockedSender: Bool,
+        isRevealed: Bool,
+        onToggle: (() -> Void)?
+    ) {
+        onToggleBlockedMessageBanner = onToggle
+        guard isBlockedSender else {
+            blockedBannerContainerView.isHidden = true
+            messageContentView?.isHidden = false
+            return
+        }
+        blockedBannerContainerView.isHidden = false
+        if isRevealed {
+            blockedBannerLabel.text = "Blocked user message"
+            blockedBannerToggleButton.setTitle("Hide", for: .normal)
+            messageContentView?.isHidden = false
+        } else {
+            blockedBannerLabel.text = "Blocked user message hidden"
+            blockedBannerToggleButton.setTitle("Show", for: .normal)
+            messageContentView?.isHidden = true
+        }
+        blockedBannerToggleButton.setTitleColor(theme.colors.primary, for: .normal)
+    }
+
+    @objc private func handleBlockedBannerToggleTapped() {
+        onToggleBlockedMessageBanner?()
     }
 
     /// Sets a decoration surrounding the content view

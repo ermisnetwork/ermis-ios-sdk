@@ -1073,10 +1073,16 @@ extension ChannelViewController: ChannelAcceptInvitationViewDelegate {
     }
 
     public func channelAcceptInvitationViewDidSkip(_ view: ChannelAcceptInvitationView) {
-        if channelController.channel?.membership?.memberRole == .pending {
+        if channelController.channel?.membership?.memberRole == .pending,
+           let cid = channelController.cid {
             view.isLoading = true
-            rejectInvitation { _ in
-                view.isLoading = false
+            client.skipInvite(cid: cid) { [weak self] error in
+                DispatchQueue.main.async {
+                    view.isLoading = false
+                    if error == nil {
+                        self?.closed()
+                    }
+                }
             }
         } else {
             closed()

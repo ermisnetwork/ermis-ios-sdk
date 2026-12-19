@@ -469,9 +469,25 @@ extension ChannelListController: EventsControllerDelegate {
         } else if let rejectedSignal = event as? E2eeInviteRejectedSignalEvent,
                   rejectedSignal.targetUserId == client.currentUserId {
             _watchedLinkedCids.mutate { $0.remove(rejectedSignal.cid) }
+        } else if let memberAddedEvent = event as? MemberAddedEvent,
+                  memberAddedEvent.memberId == client.currentUserId,
+                  (memberAddedEvent.member == nil || memberAddedEvent.member?.memberRole == .pending) {
+            // Re-invited to an existing normal or E2EE group: drop stale watch-dedup cache
+            // and fetch/re-link the channel so it appears in Requests Received immediately.
+            _watchedLinkedCids.mutate { $0.remove(memberAddedEvent.cid) }
+            loadChannel(with: memberAddedEvent.cid)
+        } else if let canceledEvent = event as? NotificationInviteCanceledEvent,
+                  canceledEvent.targetUserId == client.currentUserId {
+            _watchedLinkedCids.mutate { $0.remove(canceledEvent.cid) }
+            if let channel = dataStore.channel(cid: canceledEvent.cid) {
+                worker.unlink(channel: channel, with: query)
+            }
         } else if let removedEvent = event as? MemberRemovedEvent,
                   removedEvent.member.userId == client.currentUserId {
             _watchedLinkedCids.mutate { $0.remove(removedEvent.cid) }
+            if let channel = dataStore.channel(cid: removedEvent.cid) {
+                worker.unlink(channel: channel, with: query)
+            }
         } else if let messageNewEvent = event as? MessageNewEvent {
             linkChannelIfNeeded(messageNewEvent.channel)
         } else if let messageNewEvent = event as? NotificationMessageNewEvent {

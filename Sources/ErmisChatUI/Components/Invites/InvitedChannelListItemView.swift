@@ -105,6 +105,24 @@ class InvitedChannelListItemView: _View, UIProvider, SwiftUIRepresentable {
         .withBidirectionalLanguagesSupport
         .withAccessibilityIdentifier(identifier: "titleLabel")
 
+    /// Unclipped E2EE badge pill shown on encrypted group/channel invitations.
+    open private(set) lazy var e2eeBadgeLabel: UILabel = {
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.text = " E2EE "
+        label.font = .systemFont(ofSize: 10, weight: .semibold)
+        label.textAlignment = .center
+        label.textColor = UIColor(red: 0.02, green: 0.47, blue: 0.34, alpha: 1.0)
+        label.backgroundColor = UIColor(red: 0.06, green: 0.72, blue: 0.51, alpha: 0.16)
+        label.layer.cornerRadius = 6
+        label.layer.masksToBounds = true
+        label.isHidden = true
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.accessibilityIdentifier = "invitedChannelE2eeBadge"
+        return label
+    }()
+
     open private(set) lazy var subtitleContainer: UIStackView = UIStackView()
         .withoutAutoresizingMaskConstraints
         .withAccessibilityIdentifier(identifier: "topContainer")
@@ -217,8 +235,10 @@ class InvitedChannelListItemView: _View, UIProvider, SwiftUIRepresentable {
         super.setUpUI()
 
         topContainer.addArrangedSubviews([
-            titleLabel.flexible(axis: .horizontal)
+            titleLabel.flexible(axis: .horizontal),
+            e2eeBadgeLabel
         ])
+        e2eeBadgeLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 16).isActive = true
 
         subtitleContainer.axis = .horizontal
         subtitleContainer.spacing = 4
@@ -267,6 +287,7 @@ class InvitedChannelListItemView: _View, UIProvider, SwiftUIRepresentable {
         subtitleLabel.text = subtitleText
         timestampLabel.text = timestampText
         avatarView.content = .init(from: content?.channel)
+        e2eeBadgeLabel.isHidden = !(content?.channel.mlsEnabled ?? false)
 
         rejectButton.setTitle(content?.channel.isDirectMessageChannel == true ? L10n.ui("ui.skip") : L10n.ui("ui.decline"), for: .normal)
     }
