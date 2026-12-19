@@ -62,6 +62,12 @@ class EventPayload: Decodable {
         case epoch
         case hash
         case version
+        case senderId = "sender_id"
+        case receiverId = "receiver_id"
+        case otherId = "other_id"
+        case status
+        case targetUserId = "target_user_id"
+        case canceledBy = "canceled_by"
     }
 
     let eventType: EventType
@@ -118,6 +124,13 @@ class EventPayload: Decodable {
     let epoch: Int?
     let hash: String?
     let version: Int?
+    let senderId: String?
+    let receiverId: String?
+    let otherId: String?
+    let status: String?
+    let targetUserId: String?
+    let canceledBy: String?
+    let friendRequestMessage: String?
 
     init(
         eventType: EventType,
@@ -171,7 +184,14 @@ class EventPayload: Decodable {
         attemptCount: Int? = nil,
         epoch: Int? = nil,
         hash: String? = nil,
-        version: Int? = nil
+        version: Int? = nil,
+        senderId: String? = nil,
+        receiverId: String? = nil,
+        otherId: String? = nil,
+        status: String? = nil,
+        targetUserId: String? = nil,
+        canceledBy: String? = nil,
+        friendRequestMessage: String? = nil
     ) {
         self.eventType = eventType
         self.connectionId = connectionId
@@ -225,6 +245,13 @@ class EventPayload: Decodable {
         self.epoch = epoch
         self.hash = hash
         self.version = version
+        self.senderId = senderId
+        self.receiverId = receiverId
+        self.otherId = otherId
+        self.status = status
+        self.targetUserId = targetUserId
+        self.canceledBy = canceledBy
+        self.friendRequestMessage = friendRequestMessage
     }
 
     required init(from decoder: Decoder) throws {
@@ -241,7 +268,13 @@ class EventPayload: Decodable {
         createdBy = try container.decodeIfPresent(UserPayload.self, forKey: .createdBy)
         memberContainer = try container.decodeIfPresent(MemberContainerPayload.self, forKey: .memberContainer)
         channel = try? container.decodeIfPresent(ChannelDetailPayload.self, forKey: .channel)
-        message = try container.decodeIfPresent(MessagePayload.self, forKey: .message)
+        if eventType.isFriendRequestEvent {
+            message = nil
+            friendRequestMessage = try container.decodeIfPresent(String.self, forKey: .message)
+        } else {
+            message = try container.decodeIfPresent(MessagePayload.self, forKey: .message)
+            friendRequestMessage = nil
+        }
         reaction = try container.decodeIfPresent(MessageReactionPayload.self, forKey: .reaction)
         watcherCount = try container.decodeIfPresent(Int.self, forKey: .watcherCount)
         unreadCount = try? UnreadCount(from: decoder)
@@ -286,6 +319,12 @@ class EventPayload: Decodable {
         epoch = try container.decodeIfPresent(Int.self, forKey: .epoch)
         hash = try container.decodeIfPresent(String.self, forKey: .hash)
         version = try container.decodeIfPresent(Int.self, forKey: .version)
+        senderId = try container.decodeIfPresent(String.self, forKey: .senderId)
+        receiverId = try container.decodeIfPresent(String.self, forKey: .receiverId)
+        otherId = try container.decodeIfPresent(String.self, forKey: .otherId)
+        status = try container.decodeIfPresent(String.self, forKey: .status)
+        targetUserId = try container.decodeIfPresent(String.self, forKey: .targetUserId)
+        canceledBy = try container.decodeIfPresent(String.self, forKey: .canceledBy)
     }
 
     func event() throws -> Event {

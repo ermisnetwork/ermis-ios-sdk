@@ -76,11 +76,27 @@ struct DefaultRequestDecoder: RequestDecoder {
             throw ClientError(with: ermisApiError)
         }
 
-        // Handler http error.
+        // Handler http error (including USS ErrorDetail JSON `{ "error": "...", "description": "..." }`).
         guard httpResponse.statusCode < 300 else {
-            throw ErmisApiError.init(type: .unknown,
-                                     statusCode: httpResponse.statusCode,
-                                     message: "Http status code \(httpResponse.statusCode) is not valid.")
+            var resolvedMessage = "Http status code \(httpResponse.statusCode) is not valid."
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let errorCode = (json["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let description = (json["description"] as? String ?? json["message"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                switch (errorCode, description) {
+                case let (code?, desc?) where !code.isEmpty && !desc.isEmpty && code != desc:
+                    resolvedMessage = "\(code): \(desc)"
+                case let (_, desc?) where !desc.isEmpty:
+                    resolvedMessage = desc
+                case let (code?, _) where !code.isEmpty:
+                    resolvedMessage = code
+                default:
+                    break
+                }
+            }
+            throw ErmisApiError(type: .unknown,
+                                statusCode: httpResponse.statusCode,
+                                message: resolvedMessage)
         }
 
         if let responseAsData = data as? ResponseType {

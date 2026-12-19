@@ -312,7 +312,7 @@ class DefaultRequestEncoder: RequestEncoder {
         case .get:
             guard let body = endpoint.body else { return }
             try encodeRequestQuery(with: body, to: &request)
-        case .post, .patch, .delete:
+        case .post, .put, .patch, .delete:
             if let data = endpoint.body as? Data {
                 request.httpBody = try E2eeLegacyRequestBodyNormalizer.normalizeIfNeeded(
                     data,

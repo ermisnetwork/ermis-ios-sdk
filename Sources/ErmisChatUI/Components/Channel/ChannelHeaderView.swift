@@ -48,6 +48,33 @@ open class ChannelHeaderView: _View, UIProvider, ChannelControllerDelegate {
         .withoutAutoresizingMaskConstraints
         .withAccessibilityIdentifier(identifier: "titleContainerView")
 
+    /// Compact unclipped E2EE badge pill shown next to the channel title when E2EE is enabled.
+    open private(set) lazy var e2eeBadgeLabel: UILabel = {
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.text = " E2EE "
+        label.font = .systemFont(ofSize: 10, weight: .semibold)
+        label.textAlignment = .center
+        label.textColor = UIColor(red: 0.02, green: 0.47, blue: 0.34, alpha: 1.0)
+        label.backgroundColor = UIColor(red: 0.06, green: 0.72, blue: 0.51, alpha: 0.16)
+        label.layer.cornerRadius = 6
+        label.layer.masksToBounds = true
+        label.isHidden = true
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.accessibilityIdentifier = "channelHeaderE2eeBadge"
+        return label
+    }()
+
+    private lazy var titleRowStackView: UIStackView = {
+        let stack = UIStackView(arrangedSubviews: [titleContainerView, e2eeBadgeLabel])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 6
+        return stack
+    }()
+
     override open func setUp() {
         super.setUp()
 
@@ -57,7 +84,7 @@ open class ChannelHeaderView: _View, UIProvider, ChannelControllerDelegate {
     override open func setUpUI() {
         super.setUpUI()
         addSubview(channelAvatarView)
-        addSubview(titleContainerView)
+        addSubview(titleRowStackView)
 
         if isCenterAlignment {
             channelAvatarView.leadingAnchor.pin(greaterThanOrEqualTo: self.leadingAnchor, constant: 8).isActive = true
@@ -69,14 +96,15 @@ open class ChannelHeaderView: _View, UIProvider, ChannelControllerDelegate {
         channelAvatarView.pin(anchors: [.width, .height], to: 32)
 
         if isCenterAlignment {
-            titleContainerView.pin(anchors: [.centerX], to: self)
+            titleRowStackView.pin(anchors: [.centerX], to: self)
         } else {
-            titleContainerView.pin(anchors: [.trailing], to: self, constant: -8)
+            titleRowStackView.pin(anchors: [.trailing], to: self, constant: -8)
         }
 
-        titleContainerView.pin(anchors: [.top], to: self, constant: 0)
-        titleContainerView.pin(anchors: [.centerY], to: self)
-        titleContainerView.leadingAnchor.pin(equalTo: channelAvatarView.trailingAnchor, constant: 10).isActive = true
+        titleRowStackView.pin(anchors: [.top], to: self, constant: 0)
+        titleRowStackView.pin(anchors: [.centerY], to: self)
+        titleRowStackView.leadingAnchor.pin(equalTo: channelAvatarView.trailingAnchor, constant: 10).isActive = true
+        e2eeBadgeLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 16).isActive = true
 
         titleContainerView.containerView.alignment = .leading
     }
@@ -85,6 +113,9 @@ open class ChannelHeaderView: _View, UIProvider, ChannelControllerDelegate {
         super.contentDidChanged()
 
         titleContainerView.content = .init(title: titleText, subtitle: subtitleText)
+        let isE2ee = (channelController?.channel?.mlsEnabled == true)
+            || (channelController?.channel?.parent?.mlsEnabled == true)
+        e2eeBadgeLabel.isHidden = !isE2ee
         
         if let parentChannel = channelController?.channel?.parent {
             channelAvatarView.content = .init(from: parentChannel)

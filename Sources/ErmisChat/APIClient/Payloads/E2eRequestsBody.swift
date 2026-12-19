@@ -469,7 +469,9 @@ public struct EnableEncryptionRequestBody: Encodable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeE2eeBytes(self.commit, forKey: .commit)
-        try container.encodeE2eeBytes(self.welcome, forKey: .welcome)
+        if !self.welcome.isEmpty {
+            try container.encodeE2eeBytes(self.welcome, forKey: .welcome)
+        }
         try container.encodeE2eeBytes(self.ratchetTree, forKey: .ratchetTree)
         try container.encode(self.epoch, forKey: .epoch)
         try container.encodeE2eeBytes(self.groupInfo, forKey: .groupInfo)

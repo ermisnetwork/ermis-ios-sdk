@@ -1132,7 +1132,8 @@ class ChannelUpdater: Worker {
 
     func enableEncryption(in cid: ChannelId, completion: ((Error?) -> Void)? = nil) {
         var precheckError: Error?
-        var requiredRecipientIds: [String] = []
+        var requiredRecipientIds: [String]? = nil
+        let isDirect = cid.type == .messaging
         database.viewContext.performAndWait {
             guard let dto = ChannelDTO.load(cid: cid, context: self.database.viewContext) else {
                 return
@@ -1141,7 +1142,11 @@ class ChannelUpdater: Worker {
                 precheckError = ClientError.Unexpected("E2EE is already enabled on this channel.")
                 return
             }
-            if dto.membership?.isBlocked == true {
+            if cid.type == .topic && dto.gate?.boolValue != true {
+                precheckError = ClientError.Unexpected("Non-gated topics inherit E2EE from their parent channel. Enable E2EE on the parent channel instead.")
+                return
+            }
+            if dto.membership?.isBlocked == true || dto.members.contains(where: { $0.isBlocked }) {
                 precheckError = ClientError.Unexpected("Unblock this conversation before enabling E2EE.")
                 return
             }
@@ -1150,11 +1155,26 @@ class ChannelUpdater: Worker {
                 precheckError = ClientError.Unexpected("Only channel owners can enable E2EE.")
                 return
             }
-            if dto.members.contains(where: { !$0.isJoined }) {
-                precheckError = ClientError.Unexpected("All members must accept their invites before enabling E2EE.")
-                return
+            if isDirect {
+                if dto.members.contains(where: { !$0.isJoined }) {
+                    precheckError = ClientError.Unexpected("All members must accept their invites before enabling E2EE.")
+                    return
+                }
+                let ids = dto.members.map(\.user.userId)
+                requiredRecipientIds = ids.isEmpty ? nil : ids
+            } else {
+                // Policy 2b (Zero ghost leaf): Team / gated Topic allows Pending & Banned members
+                // (Bellboy /key_packages excludes them; Pending joins via External Join after Accept),
+                // while rejecting Rejected / Skipped / unknown roles.
+                let hasDisallowedRole = dto.members.contains(where: { member in
+                    !member.isJoined && member.channelRoleRaw != MemberRole.pending.rawValue
+                })
+                if hasDisallowedRole {
+                    precheckError = ClientError.Unexpected("Resolve declined invitations before enabling E2EE.")
+                    return
+                }
+                requiredRecipientIds = nil
             }
-            requiredRecipientIds = dto.members.map(\.user.userId)
         }
         if let precheckError {
             completion?(precheckError)
@@ -1164,7 +1184,7 @@ class ChannelUpdater: Worker {
         e2eRepository.consumeKeyPackages(
             in: cid,
             targetUserIds: [],
-            requiredRecipientIds: requiredRecipientIds.isEmpty ? nil : requiredRecipientIds,
+            requiredRecipientIds: requiredRecipientIds,
             completion: { [weak self] result in
                 guard let self else {
                     return
@@ -1172,7 +1192,10 @@ class ChannelUpdater: Worker {
                 switch result {
                 case .success(let keyPackages):
                     do {
-                        let (commitBundle, ratchetTree, groupInfo, epoch) = try e2eRepository.addMember(to: cid, memberKeypackages: keyPackages)
+                        let (commitBundle, ratchetTree, groupInfo, epoch) = try e2eRepository.createChannelMlsBundle(
+                            for: cid,
+                            memberKeypackages: keyPackages
+                        )
                         // Enable e2e
                         let body = EnableEncryptionRequestBody(commit: commitBundle.commit,
                                                                welcome: commitBundle.welcome ?? Data(),

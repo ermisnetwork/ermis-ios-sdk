@@ -85,6 +85,22 @@ open class ChannelListItemView: _View, UIProvider, PreviewMessageProvider, Swift
         .withBidirectionalLanguagesSupport
         .withAccessibilityIdentifier(identifier: "titleLabel")
 
+    /// Unclipped E2EE badge pill displayed beside the title when end-to-end encryption is enabled.
+    open private(set) lazy var e2eeBadgeLabel: UILabel = {
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.text = " E2EE "
+        label.font = .systemFont(ofSize: 10, weight: .semibold)
+        label.textAlignment = .center
+        label.layer.cornerRadius = 6
+        label.layer.masksToBounds = true
+        label.isHidden = true
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.accessibilityIdentifier = "channelListE2eeBadge"
+        return label
+    }()
+
     open private(set) lazy var subtitleContainer: UIStackView = UIStackView()
         .withoutAutoresizingMaskConstraints
         .withAccessibilityIdentifier(identifier: "topContainer")
@@ -325,6 +341,8 @@ open class ChannelListItemView: _View, UIProvider, PreviewMessageProvider, Swift
         backgroundColor = contentBackgroundColor
 
         titleLabel.font = theme.fonts.body.semiBold
+        e2eeBadgeLabel.textColor = UIColor(red: 0.02, green: 0.47, blue: 0.34, alpha: 1.0)
+        e2eeBadgeLabel.backgroundColor = UIColor(red: 0.06, green: 0.72, blue: 0.51, alpha: 0.16)
 
         channelStatusImageView.tintColor = theme.colors.error
 
@@ -356,8 +374,9 @@ open class ChannelListItemView: _View, UIProvider, PreviewMessageProvider, Swift
         super.setUpUI()
 
         topContainer.addArrangedSubviews([
-            titleLabel.flexible(axis: .horizontal), channelStatusImageView, timestampLabel
+            titleLabel.flexible(axis: .horizontal), e2eeBadgeLabel, channelStatusImageView, timestampLabel
         ])
+        e2eeBadgeLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 16).isActive = true
 
 
         channelStatusImageView.pin(anchors: [.width, .height], to: 20)
@@ -451,6 +470,7 @@ open class ChannelListItemView: _View, UIProvider, PreviewMessageProvider, Swift
             )
         }
         updateChannelStatusImageView()
+        e2eeBadgeLabel.isHidden = !(content?.channel.mlsEnabled ?? false)
         setSyncErrorBadgeVisible(content?.hasSyncError ?? false)
     }
 

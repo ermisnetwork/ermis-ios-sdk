@@ -154,6 +154,32 @@ public extension EventType {
     /// When a user rejected a direct invitation
     static let notificationInviteMessagingRejected: Self = "notification.invite_messaging_rejected"
 
+    /// When a pending group invitation was canceled by owner/moderator
+    static let notificationInviteCanceled: Self = "notification.invite_canceled"
+
+    /// PA2 Social Graph realtime events
+    static let friendRequestReceived: Self = "friend.request_received"
+    static let friendRequestCreated: Self = "friend.request_created"
+    static let friendRequestSent: Self = "friend.request_sent"
+    static let friendRequestAccepted: Self = "friend.request_accepted"
+    static let friendRequestDeclined: Self = "friend.request_declined"
+    static let friendRequestCanceled: Self = "friend.request_canceled"
+    static let friendRemoved: Self = "friend.removed"
+
+    var isFriendRequestEvent: Bool {
+        switch self {
+        case .friendRequestReceived,
+             .friendRequestCreated,
+             .friendRequestSent,
+             .friendRequestAccepted,
+             .friendRequestDeclined,
+             .friendRequestCanceled:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// When a user was removed from a channel.
     static let notificationRemovedFromChannel: Self = "notification.removed_from_channel"
 
@@ -248,6 +274,17 @@ extension EventType {
             return try NotificationInviteRejectedEventDTO(from: response)
         case .notificationInviteMessagingRejected:
             return try NotificationInviteMessagingRejectedEventDTO(from: response)
+        case .notificationInviteCanceled:
+            return try NotificationInviteCanceledEvent(from: response)
+        case .friendRequestReceived,
+             .friendRequestCreated,
+             .friendRequestSent,
+             .friendRequestAccepted,
+             .friendRequestDeclined,
+             .friendRequestCanceled:
+            return try FriendRequestEvent(from: response)
+        case .friendRemoved:
+            return try FriendRemovedEvent(from: response)
         case .notificationChannelDeleted: return try NotificationChannelDeletedEventDTO(from: response)
         case .callSignal: return try CallSignalEventDTO(from: response)
         default:

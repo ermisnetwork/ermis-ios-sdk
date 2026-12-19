@@ -555,6 +555,34 @@ public class ErmisClient {
                         self.refreshBlockedUsers()
                     }
                 }
+            case let e as FriendRequestEvent:
+                DispatchQueue.main.async { [weak self] in
+                    NotificationCenter.default.post(name: .ermisFriendRequestsDidChange, object: self)
+                    if e.eventType == .friendRequestAccepted {
+                        NotificationCenter.default.post(name: .ermisFriendsDidChange, object: self)
+                    }
+                }
+            case is FriendRemovedEvent:
+                DispatchQueue.main.async { [weak self] in
+                    NotificationCenter.default.post(name: .ermisFriendsDidChange, object: self)
+                }
+            case is NotificationInviteCanceledEvent:
+                DispatchQueue.main.async { [weak self] in
+                    NotificationCenter.default.post(name: .ermisGroupInvitesDidChange, object: self)
+                }
+            case let e as MemberAddedEvent:
+                if e.memberId == self.currentUserId,
+                   (e.member == nil || e.member?.memberRole == .pending) {
+                    DispatchQueue.main.async { [weak self] in
+                        NotificationCenter.default.post(name: .ermisGroupInvitesDidChange, object: self)
+                    }
+                }
+            case let e as MemberRemovedEvent:
+                if e.member.userId == self.currentUserId {
+                    DispatchQueue.main.async { [weak self] in
+                        NotificationCenter.default.post(name: .ermisGroupInvitesDidChange, object: self)
+                    }
+                }
             case let e as ConnectionStatusUpdated:
                 if e.connectionStatus == .connected {
                     self.databaseContainer.configureBlockedUsersPersistence(
@@ -1475,6 +1503,11 @@ public class ErmisClient {
         })
     }
 
+    /// Thread-safe global blocked-users store hydrated via PA2 `GET /v1/blocks` (with legacy fallback).
+    public var blockedUsersStore: BlockedUsersStore {
+        databaseContainer.blockedUserStore
+    }
+
     /// Returns the set of user IDs currently blocked by the active user (direction-aware).
     public var blockedUserIds: Set<UserId> {
         databaseContainer.blockedUserStore.blockedUserIds
@@ -1485,15 +1518,15 @@ public class ErmisClient {
         databaseContainer.blockedUserStore.isBlocked(userId)
     }
 
-    /// Refreshes the blocked user ID set from `/contacts/list` (enforcing directionality)
-    /// and updates cached group previews & observers when the set changes.
+    /// Refreshes the blocked user ID set from PA2 `GET /v1/blocks` (falling back to legacy
+    /// `/contacts/list` when talking to an older backend) and updates cached group previews & observers.
     public func refreshBlockedUsers(completion: ((Set<UserId>) -> Void)? = nil) {
         guard let currentUserId = currentUserId, !currentUserId.isEmpty else {
             completion?([])
             return
         }
         let activeProjectId = projectId
-        apiClient.request(endpoint: .getFriendContacts(projectId: activeProjectId)) { [weak self] result in
+        apiClient.request(endpoint: .getBlockedUsers(projectId: activeProjectId)) { [weak self] result in
             guard let self else {
                 completion?([])
                 return
@@ -1504,16 +1537,34 @@ public class ErmisClient {
             }
             switch result {
             case let .success(payload):
-                let contacts = payload.projectUserIds[activeProjectId]
-                    ?? payload.projectUserIds.values.flatMap { $0 }
-                let blocked = BlockedUserFilter.extractBlockedUserIds(
-                    from: contacts,
-                    currentUserId: currentUserId
-                )
+                let blocked = Set(payload.blocks.map(\.blockedId).filter { !$0.isEmpty && $0 != currentUserId })
                 self.databaseContainer.updateBlockedUserIds(blocked, authoritative: true)
                 completion?(blocked)
             case .failure:
-                completion?(self.blockedUserIds)
+                // Graceful fallback for older backends without PA2 `/v1/blocks`.
+                self.apiClient.request(endpoint: .getFriendContacts(projectId: activeProjectId)) { [weak self] legacyResult in
+                    guard let self else {
+                        completion?([])
+                        return
+                    }
+                    guard self.currentUserId == currentUserId else {
+                        completion?(self.blockedUserIds)
+                        return
+                    }
+                    switch legacyResult {
+                    case let .success(payload):
+                        let contacts = payload.projectUserIds[activeProjectId]
+                            ?? payload.projectUserIds.values.flatMap { $0 }
+                        let blocked = BlockedUserFilter.extractBlockedUserIds(
+                            from: contacts,
+                            currentUserId: currentUserId
+                        )
+                        self.databaseContainer.updateBlockedUserIds(blocked, authoritative: true)
+                        completion?(blocked)
+                    case .failure:
+                        completion?(self.blockedUserIds)
+                    }
+                }
             }
         }
     }

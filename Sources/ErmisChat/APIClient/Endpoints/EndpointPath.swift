@@ -9,6 +9,18 @@ enum EndpointPath: Codable {
     case mlsControl(String)
     case sync
     case friendContacts
+    case v1Friends
+    case v1Friend(String)
+    case v1FriendRequests
+    case v1FriendRequestAccept(String)
+    case v1FriendRequestDecline(String)
+    case v1FriendRequestCancel(String)
+    case v1Blocks
+    case v1Block(String)
+    case v1UserPrivacy
+    case v1SentInvites
+    case userDiscovery
+    case userByInviteCode(String)
     case users
     case usersSearch
     case userBatch
@@ -148,6 +160,30 @@ enum EndpointPath: Codable {
             return "sync"
         case .friendContacts:
             return "contacts/list"
+        case .v1Friends:
+            return "v1/friends"
+        case .v1Friend(let userId):
+            return "v1/friends/\(userId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userId)"
+        case .v1FriendRequests:
+            return "v1/friends/requests"
+        case .v1FriendRequestAccept(let requestId):
+            return "v1/friends/requests/\(requestId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? requestId)/accept"
+        case .v1FriendRequestDecline(let requestId):
+            return "v1/friends/requests/\(requestId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? requestId)/decline"
+        case .v1FriendRequestCancel(let requestId):
+            return "v1/friends/requests/\(requestId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? requestId)"
+        case .v1Blocks:
+            return "v1/blocks"
+        case .v1Block(let userId):
+            return "v1/blocks/\(userId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userId)"
+        case .v1UserPrivacy:
+            return "v1/users/me/privacy"
+        case .v1SentInvites:
+            return "v1/invites/sent"
+        case .userDiscovery:
+            return "uss/v1/users/me/discovery"
+        case .userByInviteCode(let code):
+            return "uss/v1/users/by-invite/\(code.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? code)"
         case .users:
             return "uss/v1/users"
         case .usersSearch:

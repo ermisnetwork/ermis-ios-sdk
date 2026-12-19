@@ -48,25 +48,24 @@ struct MemberEventMiddleware: EventMiddleware {
                     break
                 }
 
-                guard let member = channel.members.first(where: { $0.user.userId == event.member.userId }) else {
-                    break
-                }
+                let currentUserId = session.currentUser?.user(of: event.cid.projectId)?.userId
+                let member = channel.members.first(where: { $0.user.userId == event.member.userId })
 
                 // Mark channel as unread
                 session.markChannelAsUnread(cid: event.cid, by: event.member.userId)
 
                 // We remove the member from the channel
-                if event.cid.type == .team, event.payload.channel == nil, member.isJoined {
-                    channel.memberCount = max(0, channel.memberCount - 1)
+                if let member {
+                    if event.cid.type == .team, event.payload.channel == nil, member.isJoined {
+                        channel.memberCount = max(0, channel.memberCount - 1)
+                    }
+                    channel.members.remove(member)
+                    member.queries.removeAll()
                 }
-                channel.members.remove(member)
-                if let membership = channel.membership, membership.user.userId == event.member.userId {
+                if currentUserId == event.member.userId || channel.membership?.user.userId == event.member.userId {
                     channel.membership = nil
+                    channel.queries.removeAll()
                 }
-
-                // If there are any MemberListQueries observing this channel,
-                // we need to update them too
-                member.queries.removeAll()
 
             case let event as MemberPromotedEventDTO:
                 guard let channel = session.channel(cid: event.cid) else {
@@ -188,6 +187,21 @@ struct MemberEventMiddleware: EventMiddleware {
                 channel.membership = member
 
                 insertMemberToMemberListQueries(channel, member)
+
+            case let event as NotificationInviteCanceledEvent:
+                let currentUserId = session.currentUser?.user(of: event.cid.projectId)?.userId
+                let affectedCids = [event.cid] + event.topicCids
+                for affectedCid in affectedCids {
+                    guard let channel = session.channel(cid: affectedCid) else { continue }
+                    if let member = channel.members.first(where: { $0.user.userId == event.targetUserId }) {
+                        channel.members.remove(member)
+                        member.queries.removeAll()
+                    }
+                    if currentUserId == event.targetUserId || channel.membership?.user.userId == event.targetUserId {
+                        channel.membership = nil
+                        channel.queries.removeAll()
+                    }
+                }
 
             default:
                 break

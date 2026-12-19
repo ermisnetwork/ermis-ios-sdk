@@ -1763,7 +1763,10 @@ private extension ChannelController {
                     sortAscending: sortAscending,
                     deletedMessagesVisibility: deletedMessageVisibility ?? .alwaysHidden,
                     shouldShowShadowedMessages: shouldShowShadowedMessages ?? false,
-                    blockedUserIds: client.blockedUserIds,
+                    // PA2 Group Block: keep blocked users' messages in the group timeline so
+                    // ErmisChatUI renders collapsible "Blocked user message hidden [Show]" banners
+                    // while previews, unread counts, pinned banners, search & notifications remain suppressed.
+                    blockedUserIds: [],
                     currentUserId: client.currentUserId
                 ),
                 itemCreator: { try $0.asModel() as ChatMessage }
