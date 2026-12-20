@@ -419,6 +419,10 @@ public class MlsClient {
             .contains(where: { userDefaults.bool(forKey: $0) }) {
             userDefaults.set(true, forKey: markerKey)
         }
+        let destinationExistedBeforeMigration = FileManager.default.fileExists(atPath: destinationURL.path)
+        let adoptedLegacySource = (!destinationExistedBeforeMigration && importLegacyStorage)
+            ? legacyCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) })
+            : nil
         let migrator = MlsProviderStoreMigrator(defaults: userDefaults)
         let resolvedURL = try migrator.resolveDatabaseURL(
             legacyCandidates: legacyCandidates,
@@ -429,6 +433,26 @@ public class MlsClient {
             log.warning(
                 "MLS provider migration did not complete; continuing with verified legacy store"
             )
+        } else if let legacySource = adoptedLegacySource {
+            if let scopeConfig = storageScopeConfig {
+                try? MlsStorageScope.writeMetaAtomic(
+                    MlsStorageScope.buildScopeMeta(scopeConfig, adoptedFromLegacy: true),
+                    to: storageRoot.appendingPathComponent(MlsStorageScope.metaFileName)
+                )
+            }
+            let legacyCheckpointsURL = legacySource
+                .deletingPathExtension()
+                .appendingPathExtension("receive-checkpoints.sqlite")
+            let destCheckpointsURL = destinationURL
+                .deletingPathExtension()
+                .appendingPathExtension("receive-checkpoints.sqlite")
+            if FileManager.default.fileExists(atPath: legacyCheckpointsURL.path),
+               !FileManager.default.fileExists(atPath: destCheckpointsURL.path) {
+                try? MlsStorageScope.copySqliteTripleAtomically(
+                    from: legacyCheckpointsURL,
+                    to: destCheckpointsURL
+                )
+            }
         }
 
         let provider = try Provider.newWithPath(dbPath: resolvedURL.path)
