@@ -96,6 +96,39 @@ class ChannelUpdater: Worker {
         }
     }
 
+    private func verifiedRemovalRoster(
+        cid: ChannelId,
+        targets: Set<UserId>,
+        completion: @escaping (Result<(ghosts: [String], allTargetsNonActive: Bool), Error>) -> Void
+    ) {
+        let query = ChannelQuery(cid: cid, pageSize: 0, membersLimit: 100)
+        apiClient.request(endpoint: .updateChannel(query: query)) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let payload):
+                guard let members = payload.channel.members,
+                      payload.channel.memberCount <= 100,
+                      members.count >= payload.channel.memberCount else {
+                    completion(.failure(ClientError.Unexpected("Incomplete channel membership roster")))
+                    return
+                }
+                let allTargetsNonActive = !targets.isEmpty && targets.allSatisfy { uid in
+                    guard let role = members.first(where: { $0.userId == uid })?.role else { return false }
+                    return role == .pending || role == .rejected || role == .skipped
+                }
+                let active = Set(members.filter { member in
+                    guard let role = member.role else { return true }
+                    return role != .rejected && role != .skipped
+                }.map(\.userId))
+                let queued = self.e2eRepository.getPendingRemoveMemberUserIds(channelCid: cid.rawValue)
+                let ghosts = Set(queued).subtracting(active).sorted()
+                completion(.success((ghosts: ghosts, allTargetsNonActive: allTargetsNonActive)))
+            }
+        }
+    }
+
     /// Makes a channel query call to the backend and updates the local storage with the results.
     ///
     /// - Parameters:
@@ -620,13 +653,21 @@ class ChannelUpdater: Worker {
                 e2eRepository?.endMembershipPreparation(cid: cid)
                 completion?(error)
             }
-            verifiedPendingGhosts(cid: cid) { [weak self] roster in
+            verifiedRemovalRoster(cid: cid, targets: userIds) { [weak self] roster in
                 guard let self else {
                     finishPreparation(ClientError.Unexpected("ChannelUpdater deallocated"))
                     return
                 }
                 do {
-                    try self.e2eRepository.prepareMembershipRemove(cid: cid, targets: userIds, ghosts: roster.get())
+                    let verified = try roster.get()
+                    if verified.allTargetsNonActive && !self.e2eRepository.hasAnyMemberLeaf(userIds: userIds, in: cid) {
+                        let body = LeaveChannelRequestBody(removeMembers: Array(userIds), selfRemove: false)
+                        self.apiClient.request(endpoint: .removeMembers(cid: cid, userIds: userIds, mlsBody: body)) {
+                            finishPreparation($0.error)
+                        }
+                        return
+                    }
+                    try self.e2eRepository.prepareMembershipRemove(cid: cid, targets: userIds, ghosts: verified.ghosts)
                     try self.e2eRepository.resumeMembershipMutation(cid: cid, action: "remove", targets: userIds,
                         completion: finishPreparation)
                 } catch { finishPreparation(error) }

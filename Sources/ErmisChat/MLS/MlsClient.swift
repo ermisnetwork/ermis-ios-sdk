@@ -1397,7 +1397,19 @@ public class MlsClient {
         let (provider, identity) = try generationContext(for: group)
         traceRemovalLeaves(userIds, group: group)
         log.debug("TTTTT AAAA BEFORE REMOVE USER, EPOCH: \(group.epoch())")
-        let commitBundle = try group.removeUsers(provider: provider, sender: identity, userIds: userIds)
+        let usersWithLeaves = userIds.filter { !group.membersByUserId(userId: $0).isEmpty }
+        let commitBundle: CommitBundle
+        if usersWithLeaves.isEmpty {
+            // Active target had no local leaf (e.g., accepted deferred invite before External Join);
+            // advance epoch with self-update so Bellboy records mls_excluded cleanly.
+            commitBundle = try group.commitSelfUpdateWithRemovals(
+                provider: provider,
+                sender: identity,
+                removeUserIds: []
+            )
+        } else {
+            commitBundle = try group.removeUsers(provider: provider, sender: identity, userIds: usersWithLeaves)
+        }
         try group.saveState(provider: provider)
         log.debug("TTTTT AAAA AFTER REMOVE USER, EPOCH: \(group.epoch())")
         return commitBundle
