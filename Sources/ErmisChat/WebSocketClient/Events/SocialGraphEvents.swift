@@ -53,6 +53,28 @@ public struct FriendRemovedEvent: Event, Equatable {
     }
 }
 
+/// Multi-device self-sync WebSocket event emitted ONLY to the blocker's own sessions
+/// when a user is globally blocked (`user.blocked`) or unblocked (`user.unblocked`).
+public struct UserBlockEvent: Event, Equatable {
+    public let eventType: EventType
+    public let projectId: String
+    public let blockerId: UserId
+    public let blockedId: UserId
+    public let createdAt: Date
+
+    public var isBlocked: Bool {
+        eventType == .userBlocked
+    }
+
+    init(from response: EventPayload) throws {
+        self.eventType = response.eventType
+        self.projectId = response.projectId
+        self.blockerId = try response.value(at: \.blockerId)
+        self.blockedId = try response.value(at: \.blockedId)
+        self.createdAt = response.createdAt ?? Date()
+    }
+}
+
 /// Realtime WebSocket event emitted when a pending group invitation is canceled (`notification.invite_canceled`).
 public struct NotificationInviteCanceledEvent: ChannelSpecificEvent, Equatable {
     public let cid: ChannelId
