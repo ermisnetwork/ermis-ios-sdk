@@ -6745,8 +6745,9 @@ class E2eRepository: EventsControllerDelegate {
                (try? installedGenerationWelcomeBoundary(for: cidString)) != nil {
                 retryPendingGroupApplications(in: cid)
             }
+            let canRebaseReady = (try? mlsClient.membershipMutationStore().load(cid: cidString))?.canRebase == true
             membershipRequestLock.lock()
-            let due = Date().timeIntervalSince(membershipLastAttempt[cidString] ?? .distantPast) >= 30
+            let due = canRebaseReady || Date().timeIntervalSince(membershipLastAttempt[cidString] ?? .distantPast) >= 30
             membershipRequestLock.unlock()
             if due, let cid = try? ChannelId(cid: cidString) {
                 _ = try? resumeMembershipMutation(cid: cid, completion: { _ in })
@@ -10767,6 +10768,18 @@ class E2eRepository: EventsControllerDelegate {
             // ChannelUpdater now fetches a complete roster before creating the replacement.
             return false
         }
+        if record.canRebase == true, action == nil, targets == nil {
+            try performMlsMutation(cidString: cid.rawValue) {
+                let store = try self.mlsClient.membershipMutationStore()
+                guard let current = try store.load(cid: cid.rawValue), current.commit == record.commit,
+                      current.canRebase == true else { return }
+                try store.remove(cid: cid.rawValue)
+                try? store.finishIntent(cid: cid.rawValue)
+            }
+            traceMembershipMutation(record, stage: "retired_superseded_after_sync")
+            completion(nil)
+            return false
+        }
         if record.needsEpochSync == true {
             completion(ClientError.Unexpected("Membership mutation requires canonical epoch sync"))
             // Sync completion may observe this record; only an explicit retry requests another sync.
@@ -10784,7 +10797,7 @@ class E2eRepository: EventsControllerDelegate {
             if let error, Self.isMembershipEpochStale(error) {
                 do { try self.markMembershipEpochStale(cid: cid) } catch { result = error }
             } else if let error, record.action == "add", Self.isMembershipAlreadyExistsOrInvited(error) {
-                try? self.abortRejectedMembershipMutation(cid: cid, expectedCommit: record.commit)
+                try? self.abortRejectedMembershipMutation(cid: cid, expectedCommit: record.commit, stage: "aborted_already_exists_or_invited")
                 // Only attribute the generic server error to a specific user when the batch had a
                 // single target. For multi-user batches the backend error does not identify which
                 // target conflicted, so leave `pendingUserIds` empty rather than misclassifying
@@ -10795,6 +10808,8 @@ class E2eRepository: EventsControllerDelegate {
                     activeMemberUserIds: [],
                     underlyingError: error
                 )
+            } else if let error, Self.isDefiniteTerminalMembershipRejection(error, action: record.action) {
+                try? self.abortRejectedMembershipMutation(cid: cid, expectedCommit: record.commit, stage: "aborted_terminal_rejection")
             }
             if result == nil {
                 do {
@@ -10816,7 +10831,9 @@ class E2eRepository: EventsControllerDelegate {
             self.membershipRequestsInFlight.remove(cid.rawValue)
             self.membershipRequestLock.unlock()
             let hash = SHA256.hash(data: record.commit).prefix(6).map { String(format: "%02x", $0) }.joined()
-            log.info("mls_membership_trace stage=\(result == nil ? "settled" : "retained") action=\(record.action) epoch=\(record.epoch) commit_hash=\(hash)", subsystems: .mls)
+            let stillStaged = (try? self.mlsClient.membershipMutationStore().load(cid: cid.rawValue)) != nil
+            let stage = result == nil ? "settled" : (stillStaged ? "retained" : "aborted")
+            log.info("mls_membership_trace stage=\(stage) action=\(record.action) epoch=\(record.epoch) commit_hash=\(hash)", subsystems: .mls)
             completion(result)
             if result != nil, self.membershipMutationSender == nil { self.performE2eChannelSync(cid: cid) }
         }
@@ -10842,21 +10859,90 @@ class E2eRepository: EventsControllerDelegate {
         return true
     }
 
-    private static func isMembershipEpochStale(_ error: Error) -> Bool {
+    static func isMembershipEpochStale(_ error: Error) -> Bool {
         let api = (error as? ErmisApiError) ?? ((error as? ClientError)?.underlyingError as? ErmisApiError)
         guard let api, [400, 409].contains(api.httpStatusCode) else { return false }
-        return api.message.hasPrefix("epoch_stale:")
+        return api.message.lowercased().contains("epoch_stale:")
     }
 
-    private static func isMembershipAlreadyExistsOrInvited(_ error: Error) -> Bool {
+    static func isMembershipAlreadyExistsOrInvited(_ error: Error) -> Bool {
         let api = (error as? ErmisApiError) ?? ((error as? ClientError)?.underlyingError as? ErmisApiError)
         guard let api else { return false }
         if api.type == .alreadyIsMember { return true }
         guard [400, 409].contains(api.httpStatusCode) else { return false }
-        return api.message.contains("member_already_exists_or_invited")
+        let normalized = api.message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.contains("member_already_exists_or_invited")
+            || normalized.contains("already_a_member")
+            || normalized.contains("already a member")
+            || normalized.contains("already is a member")
+            || normalized.contains("add_members must not be empty")
     }
 
-    private func abortRejectedMembershipMutation(cid: ChannelId, expectedCommit: Data) throws {
+    static func isDefiniteTerminalMembershipRejection(_ error: Error, action: String) -> Bool {
+        let api = (error as? ErmisApiError) ?? ((error as? ClientError)?.underlyingError as? ErmisApiError)
+        guard let api else { return false }
+        let normalized = api.message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        // Never abort epoch_stale or transition-pending retries.
+        if normalized.contains("mls_transition_pending") || normalized.contains("epoch_stale") {
+            return false
+        }
+        if action == "add", isMembershipAlreadyExistsOrInvited(error) {
+            return true
+        }
+        // Only HTTP 400 pre-commit validation errors are definite terminal rejections.
+        // HTTP 403/401/408/429/5xx must always retain the staged artifact.
+        guard api.httpStatusCode == 400 else { return false }
+        let commonMarkers = [
+            "channel not found",
+            "you are not a member of this channel",
+            "you are banned from this channel",
+            "you don't have permision to",
+            "you don't have permission to",
+            "you have to accept invite first",
+            "non-gated topic uses parent mls group",
+            "mls generation, groupid, or epoch does not match",
+        ]
+        if commonMarkers.contains(where: { normalized.contains($0) }) { return true }
+        if action == "remove" {
+            let removeMarkers = [
+                "you can't remove member outside of this channel",
+                "you can't remove owner",
+                "you can't remove moder",
+                "you can't remove members from a direct or general channel",
+                "you can only leave this channel",
+                "you can't remove member while leaving",
+                "remove_members fields is empty",
+                "self_remove can only be used when leaving yourself",
+            ]
+            if removeMarkers.contains(where: { normalized.contains($0) }) { return true }
+        }
+        return false
+    }
+
+    func clearMembershipMutationIntent(cid: ChannelId) {
+        try? performMlsMutation(cidString: cid.rawValue) {
+            let store = try self.mlsClient.membershipMutationStore()
+            if (try store.load(cid: cid.rawValue)) == nil {
+                try? store.finishIntent(cid: cid.rawValue)
+            }
+        }
+    }
+
+    func queuePendingRemoveMembers(userIds: Set<UserId>, in cid: ChannelId) {
+        guard !userIds.isEmpty else { return }
+        try? database.writeAndWait { session in
+            for userId in userIds {
+                session.savePendingRemoveMember(userId: userId, channelCid: cid.rawValue)
+            }
+        }
+    }
+
+    private func abortRejectedMembershipMutation(
+        cid: ChannelId,
+        expectedCommit: Data,
+        stage: String = "aborted_already_exists_or_invited"
+    ) throws {
         try performMlsMutation(cidString: cid.rawValue) {
             let store = try self.mlsClient.membershipMutationStore()
             guard let current = try store.load(cid: cid.rawValue),
@@ -10867,7 +10953,7 @@ class E2eRepository: EventsControllerDelegate {
             }
             try store.remove(cid: cid.rawValue)
             try? store.finishIntent(cid: cid.rawValue)
-            self.traceMembershipMutation(current, stage: "aborted_already_exists_or_invited")
+            self.traceMembershipMutation(current, stage: stage)
         }
     }
 
