@@ -165,6 +165,8 @@ public extension EventType {
     static let friendRequestDeclined: Self = "friend.request_declined"
     static let friendRequestCanceled: Self = "friend.request_canceled"
     static let friendRemoved: Self = "friend.removed"
+    static let userBlocked: Self = "user.blocked"
+    static let userUnblocked: Self = "user.unblocked"
 
     var isFriendRequestEvent: Bool {
         switch self {
@@ -285,6 +287,9 @@ extension EventType {
             return try FriendRequestEvent(from: response)
         case .friendRemoved:
             return try FriendRemovedEvent(from: response)
+        case .userBlocked,
+             .userUnblocked:
+            return try UserBlockEvent(from: response)
         case .notificationChannelDeleted: return try NotificationChannelDeletedEventDTO(from: response)
         case .callSignal: return try CallSignalEventDTO(from: response)
         default:

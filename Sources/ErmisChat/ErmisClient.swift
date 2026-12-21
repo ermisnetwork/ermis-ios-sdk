@@ -544,6 +544,19 @@ public class ErmisClient {
                 DispatchQueue.main.async { [weak self] in
                     NotificationCenter.default.post(name: .ermisFriendsDidChange, object: self)
                 }
+            case let e as UserBlockEvent:
+                if let currentUserId = self.currentUserId,
+                   !e.blockedId.isEmpty,
+                   e.blockerId == currentUserId {
+                    self.databaseContainer.setUserBlocked(e.isBlocked, userId: e.blockedId)
+                    self.refreshBlockedUsers()
+                    if e.isBlocked {
+                        DispatchQueue.main.async { [weak self] in
+                            NotificationCenter.default.post(name: .ermisFriendsDidChange, object: self)
+                            NotificationCenter.default.post(name: .ermisFriendRequestsDidChange, object: self)
+                        }
+                    }
+                }
             case is NotificationInviteCanceledEvent:
                 DispatchQueue.main.async { [weak self] in
                     NotificationCenter.default.post(name: .ermisGroupInvitesDidChange, object: self)

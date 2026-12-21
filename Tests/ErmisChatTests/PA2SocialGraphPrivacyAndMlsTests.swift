@@ -404,6 +404,26 @@ final class PA2SocialGraphPrivacyAndMlsTests: XCTestCase {
         XCTAssertEqual(removedEvent?.userId, "alice")
         XCTAssertEqual(removedEvent?.otherId, "bob")
 
+        let userBlockedJson = Data("""
+        {"type":"user.blocked","cid":"*","project_id":"p1","blocker_id":"alice","blocked_id":"carol","created_at":"2026-12-20T12:00:00.000Z"}
+        """.utf8)
+        let userBlockedPayload = try wsDecoder.decode(EventPayload.self, from: userBlockedJson)
+        let userBlockedEvent = try userBlockedPayload.event() as? UserBlockEvent
+        XCTAssertEqual(userBlockedEvent?.eventType, .userBlocked)
+        XCTAssertEqual(userBlockedEvent?.isBlocked, true)
+        XCTAssertEqual(userBlockedEvent?.blockerId, "alice")
+        XCTAssertEqual(userBlockedEvent?.blockedId, "carol")
+
+        let userUnblockedJson = Data("""
+        {"type":"user.unblocked","cid":"*","project_id":"p1","blocker_id":"alice","blocked_id":"carol","created_at":"2026-12-20T12:01:00.000Z"}
+        """.utf8)
+        let userUnblockedPayload = try wsDecoder.decode(EventPayload.self, from: userUnblockedJson)
+        let userUnblockedEvent = try userUnblockedPayload.event() as? UserBlockEvent
+        XCTAssertEqual(userUnblockedEvent?.eventType, .userUnblocked)
+        XCTAssertEqual(userUnblockedEvent?.isBlocked, false)
+        XCTAssertEqual(userUnblockedEvent?.blockerId, "alice")
+        XCTAssertEqual(userUnblockedEvent?.blockedId, "carol")
+
         let inviteCanceledJson = Data("""
         {"type":"notification.invite_canceled","cid":"team:p1:grp1","target_user_id":"bob","canceled_by":"alice","topic_cids":[],"created_at":"2026-12-18T12:10:00.000Z"}
         """.utf8)

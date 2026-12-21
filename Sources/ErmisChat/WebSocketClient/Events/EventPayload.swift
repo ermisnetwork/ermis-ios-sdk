@@ -65,6 +65,8 @@ class EventPayload: Decodable {
         case senderId = "sender_id"
         case receiverId = "receiver_id"
         case otherId = "other_id"
+        case blockerId = "blocker_id"
+        case blockedId = "blocked_id"
         case status
         case targetUserId = "target_user_id"
         case canceledBy = "canceled_by"
@@ -127,6 +129,8 @@ class EventPayload: Decodable {
     let senderId: String?
     let receiverId: String?
     let otherId: String?
+    let blockerId: String?
+    let blockedId: String?
     let status: String?
     let targetUserId: String?
     let canceledBy: String?
@@ -188,6 +192,8 @@ class EventPayload: Decodable {
         senderId: String? = nil,
         receiverId: String? = nil,
         otherId: String? = nil,
+        blockerId: String? = nil,
+        blockedId: String? = nil,
         status: String? = nil,
         targetUserId: String? = nil,
         canceledBy: String? = nil,
@@ -248,6 +254,8 @@ class EventPayload: Decodable {
         self.senderId = senderId
         self.receiverId = receiverId
         self.otherId = otherId
+        self.blockerId = blockerId
+        self.blockedId = blockedId
         self.status = status
         self.targetUserId = targetUserId
         self.canceledBy = canceledBy
@@ -322,6 +330,8 @@ class EventPayload: Decodable {
         senderId = try container.decodeIfPresent(String.self, forKey: .senderId)
         receiverId = try container.decodeIfPresent(String.self, forKey: .receiverId)
         otherId = try container.decodeIfPresent(String.self, forKey: .otherId)
+        blockerId = try container.decodeIfPresent(String.self, forKey: .blockerId)
+        blockedId = try container.decodeIfPresent(String.self, forKey: .blockedId)
         status = try container.decodeIfPresent(String.self, forKey: .status)
         targetUserId = try container.decodeIfPresent(String.self, forKey: .targetUserId)
         canceledBy = try container.decodeIfPresent(String.self, forKey: .canceledBy)
