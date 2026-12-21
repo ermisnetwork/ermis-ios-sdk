@@ -621,4 +621,110 @@ final class MlsMembershipMutationTests: XCTestCase {
         }
     }
 
+    func testDefiniteTerminalRemove400AbortsStagedMutationAndRestoresReadiness() throws {
+        try fixture { f in
+            let record = try stage(f)
+            XCTAssertNotNil(try f.client.membershipMutationStore().load(cid: f.cid.rawValue))
+            f.repository.membershipMutationSender = { retry, settle in
+                XCTAssertEqual(retry.commit, record.commit)
+                settle(ErmisApiError(type: .inputNotCorrect, statusCode: 400, message: "you can't remove member outside of this channel"))
+            }
+            let done = expectation(description: "terminal 400 remove aborted")
+            try f.repository.resumeMembershipMutation(cid: f.cid) { error in
+                XCTAssertNotNil(error)
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 5)
+            XCTAssertNil(try f.client.membershipMutationStore().load(cid: f.cid.rawValue))
+            XCTAssertFalse(try f.client.membershipMutationStore().hasIntent(cid: f.cid.rawValue))
+            let group = try f.client.loadGroup(with: f.cid.rawValue)
+            XCTAssertFalse(group.hasPendingCommit())
+            XCTAssertTrue(group.isOperational())
+            XCTAssertEqual(group.epoch(), UInt64(record.epoch))
+
+            // Channel is unblocked and can immediately stage & commit a subsequent mutation.
+            try f.repository.prepareMembershipRemove(cid: f.cid, targets: ["target"], ghosts: [])
+            f.repository.membershipMutationSender = { _, settle in settle(nil) }
+            let nextDone = expectation(description: "subsequent mutation succeeds after terminal 400 abort")
+            try f.repository.resumeMembershipMutation(cid: f.cid) { error in
+                XCTAssertNil(error)
+                nextDone.fulfill()
+            }
+            wait(for: [nextDone], timeout: 5)
+            XCTAssertEqual(try f.client.loadGroup(with: f.cid.rawValue).epoch(), UInt64(record.epoch + 1))
+            XCTAssertNil(try f.client.membershipMutationStore().load(cid: f.cid.rawValue))
+        }
+    }
+
+    func testBackgroundResumeRetiresSupersededCanRebaseMutationWithoutUserRetap() throws {
+        try fixture { f in
+            let losing = try stage(f)
+            f.repository.membershipMutationSender = { _, settle in
+                settle(ErmisApiError(type: .inputNotCorrect, statusCode: 400, message: "epoch_stale: membership epoch"))
+            }
+            let rejected = expectation(description: "stale rejected")
+            try f.repository.resumeMembershipMutation(cid: f.cid) { error in
+                XCTAssertNotNil(error)
+                rejected.fulfill()
+            }
+            wait(for: [rejected], timeout: 5)
+
+            let winner = try f.peerGroup.commitMemberRemovals(provider: f.peerProvider, sender: f.peerIdentity, removeUserIds: ["ghost"])
+            try f.peerGroup.mergePendingCommit(provider: f.peerProvider)
+            let epoch = losing.epoch + 1
+            XCTAssertFalse(try f.repository.reconcileMembershipProtocolBeforeApply(cid: f.cid, epoch: epoch, commit: winner.commit))
+            let group = try f.client.loadGroup(with: f.cid.rawValue)
+            _ = try f.repository.persistCanonicalMembershipProtocol(cid: f.cid, group: group, epoch: epoch, commit: winner.commit)
+            try f.repository.markMembershipCanonicalPersisted(cid: f.cid, epoch: epoch, commit: winner.commit)
+            let store = try f.client.membershipMutationStore()
+            XCTAssertEqual(try store.load(cid: f.cid.rawValue)?.canRebase, true)
+
+            f.repository.membershipMutationSender = { _, _ in
+                XCTFail("Superseded canRebase record must be retired without resending")
+            }
+            let done = expectation(description: "background resume retires superseded canRebase")
+            let handled = try f.repository.resumeMembershipMutation(cid: f.cid) { error in
+                XCTAssertNil(error)
+                done.fulfill()
+            }
+            XCTAssertFalse(handled)
+            wait(for: [done], timeout: 5)
+            XCTAssertNil(try store.load(cid: f.cid.rawValue))
+            XCTAssertFalse(store.hasIntent(cid: f.cid.rawValue))
+            let afterGroup = try f.client.loadGroup(with: f.cid.rawValue)
+            XCTAssertFalse(afterGroup.hasPendingCommit())
+            XCTAssertTrue(afterGroup.isOperational())
+            XCTAssertEqual(afterGroup.epoch(), UInt64(epoch))
+        }
+    }
+
+    func testDefiniteTerminalMembershipRejectionClassifierMatrix() {
+        let terminalRemove = [
+            "you can't remove member outside of this channel",
+            "you can't remove owner",
+            "you can't remove moder",
+            "you can't remove members from a direct or general channel",
+            "you can only leave this channel",
+            "MLS generation, GroupId, or epoch does not match the expected transition state",
+        ]
+        for message in terminalRemove {
+            let err = ErmisApiError(type: .inputNotCorrect, statusCode: 400, message: message)
+            XCTAssertTrue(E2eRepository.isDefiniteTerminalMembershipRejection(err, action: "remove"), message)
+        }
+        let retained: [(String, Int, String)] = [
+            ("remove", 400, "mls_transition_pending: retry later"),
+            ("remove", 403, "permission_denied"),
+            ("remove", 403, "you can't remove member outside of this channel"),
+            ("remove", 400, "epoch_stale: expected 4, got 3"),
+            ("remove", 409, "epoch_stale: membership epoch"),
+            ("remove", 500, "internal server error"),
+            ("remove", 400, ""),
+            ("add", 400, "you can't remove member outside of this channel"),
+        ]
+        for (action, status, message) in retained {
+            let err = ErmisApiError(type: .inputNotCorrect, statusCode: status, message: message)
+            XCTAssertFalse(E2eRepository.isDefiniteTerminalMembershipRejection(err, action: action), "\(action) \(status) \(message)")
+        }
+    }
+
 }

@@ -99,7 +99,7 @@ class ChannelUpdater: Worker {
     private func verifiedRemovalRoster(
         cid: ChannelId,
         targets: Set<UserId>,
-        completion: @escaping (Result<(ghosts: [String], allTargetsNonActive: Bool), Error>) -> Void
+        completion: @escaping (Result<(ghosts: [String], allTargetsNonActive: Bool, allTargetsAbsent: Bool), Error>) -> Void
     ) {
         let query = ChannelQuery(cid: cid, pageSize: 0, membersLimit: 100)
         apiClient.request(endpoint: .updateChannel(query: query)) { [weak self] result in
@@ -114,6 +114,10 @@ class ChannelUpdater: Worker {
                     completion(.failure(ClientError.Unexpected("Incomplete channel membership roster")))
                     return
                 }
+                let presentTargets = targets.filter { uid in
+                    members.contains(where: { $0.userId == uid })
+                }
+                let allTargetsAbsent = !targets.isEmpty && presentTargets.isEmpty
                 let allTargetsNonActive = !targets.isEmpty && targets.allSatisfy { uid in
                     guard let role = members.first(where: { $0.userId == uid })?.role else { return false }
                     return role == .pending || role == .rejected || role == .skipped
@@ -124,7 +128,7 @@ class ChannelUpdater: Worker {
                 }.map(\.userId))
                 let queued = self.e2eRepository.getPendingRemoveMemberUserIds(channelCid: cid.rawValue)
                 let ghosts = Set(queued).subtracting(active).sorted()
-                completion(.success((ghosts: ghosts, allTargetsNonActive: allTargetsNonActive)))
+                completion(.success((ghosts: ghosts, allTargetsNonActive: allTargetsNonActive, allTargetsAbsent: allTargetsAbsent)))
             }
         }
     }
@@ -484,6 +488,7 @@ class ChannelUpdater: Worker {
                                 // Send a membership-only add_members request (omitting all 5 MLS fields)
                                 // so Bellboy adds them as Pending invites without mutating MLS epoch;
                                 // they will External Join via GET /group_info after accepting.
+                                self.e2eRepository.clearMembershipMutationIntent(cid: cid)
                                 self.apiClient.request(
                                     endpoint: .addMembers(
                                         cid: cid,
@@ -660,7 +665,17 @@ class ChannelUpdater: Worker {
                 }
                 do {
                     let verified = try roster.get()
+                    if verified.allTargetsAbsent {
+                        let ghostTargets = userIds.filter { self.e2eRepository.hasAnyMemberLeaf(userIds: [$0], in: cid) }
+                        if !ghostTargets.isEmpty {
+                            self.e2eRepository.queuePendingRemoveMembers(userIds: ghostTargets, in: cid)
+                        }
+                        self.e2eRepository.clearMembershipMutationIntent(cid: cid)
+                        finishPreparation(nil)
+                        return
+                    }
                     if verified.allTargetsNonActive && !self.e2eRepository.hasAnyMemberLeaf(userIds: userIds, in: cid) {
+                        self.e2eRepository.clearMembershipMutationIntent(cid: cid)
                         let body = LeaveChannelRequestBody(removeMembers: Array(userIds), selfRemove: false)
                         self.apiClient.request(endpoint: .removeMembers(cid: cid, userIds: userIds, mlsBody: body)) {
                             finishPreparation($0.error)
