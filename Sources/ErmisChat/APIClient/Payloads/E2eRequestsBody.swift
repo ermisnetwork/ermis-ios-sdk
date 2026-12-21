@@ -313,6 +313,10 @@ public struct AddMembersRequestBody: Encodable {
     public let epoch: Int
     /// TLS-serialized GroupInfo bytes.
     public let groupInfo: [UInt8]
+    /// Authoritative MLS group generation (optional for backward compatibility).
+    public let groupGeneration: Int?
+    /// Authoritative MLS GroupId bytes when `groupGeneration > 0`.
+    public let groupId: [UInt8]?
 
     public init(
         addMembers: [String],
@@ -320,7 +324,9 @@ public struct AddMembersRequestBody: Encodable {
         welcome: Data,
         ratchetTree: Data,
         epoch: Int,
-        groupInfo: Data
+        groupInfo: Data,
+        groupGeneration: Int? = nil,
+        groupId: Data? = nil
     ) {
         self.addMembers = addMembers
         self.commit = commit.uint8Array
@@ -328,6 +334,8 @@ public struct AddMembersRequestBody: Encodable {
         self.ratchetTree = ratchetTree.uint8Array
         self.epoch = epoch
         self.groupInfo = groupInfo.uint8Array
+        self.groupGeneration = groupGeneration
+        self.groupId = groupId?.uint8Array
     }
 
     enum CodingKeys: String, CodingKey {
@@ -337,6 +345,8 @@ public struct AddMembersRequestBody: Encodable {
         case ratchetTree = "ratchet_tree"
         case epoch
         case groupInfo = "group_info"
+        case groupGeneration = "group_generation"
+        case groupId = "group_id"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -347,6 +357,10 @@ public struct AddMembersRequestBody: Encodable {
         try container.encodeE2eeBytes(ratchetTree, forKey: .ratchetTree)
         try container.encode(epoch, forKey: .epoch)
         try container.encodeE2eeBytes(groupInfo, forKey: .groupInfo)
+        try container.encodeIfPresent(groupGeneration, forKey: .groupGeneration)
+        if let groupId {
+            try container.encodeE2eeBytes(groupId, forKey: .groupId)
+        }
     }
 }
 
@@ -361,19 +375,27 @@ public struct RemoveMembersRequestBody: Encodable {
     public let epoch: Int
     /// TLS-serialized GroupInfo bytes.
     public let groupInfo: [UInt8]
+    /// Authoritative MLS group generation (optional for backward compatibility).
+    public let groupGeneration: Int?
+    /// Authoritative MLS GroupId bytes when `groupGeneration > 0`.
+    public let groupId: [UInt8]?
 
     public init(
         removeMembers: [String],
         selfRemove: Bool,
         commit: Data,
         epoch: Int,
-        groupInfo: Data
+        groupInfo: Data,
+        groupGeneration: Int? = nil,
+        groupId: Data? = nil
     ) {
         self.removeMembers = removeMembers
         self.selfRemove = selfRemove
         self.commit = commit.uint8Array
         self.epoch = epoch
         self.groupInfo = groupInfo.uint8Array
+        self.groupGeneration = groupGeneration
+        self.groupId = groupId?.uint8Array
     }
 
     enum CodingKeys: String, CodingKey {
@@ -382,6 +404,8 @@ public struct RemoveMembersRequestBody: Encodable {
         case commit
         case epoch
         case groupInfo = "group_info"
+        case groupGeneration = "group_generation"
+        case groupId = "group_id"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -391,6 +415,10 @@ public struct RemoveMembersRequestBody: Encodable {
         try container.encodeE2eeBytes(commit, forKey: .commit)
         try container.encode(epoch, forKey: .epoch)
         try container.encodeE2eeBytes(groupInfo, forKey: .groupInfo)
+        try container.encodeIfPresent(groupGeneration, forKey: .groupGeneration)
+        if let groupId {
+            try container.encodeE2eeBytes(groupId, forKey: .groupId)
+        }
     }
 }
 

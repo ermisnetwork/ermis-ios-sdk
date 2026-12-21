@@ -10696,6 +10696,13 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
+    func hasAnyMemberLeaf(userIds: Set<String>, in cid: ChannelId) -> Bool {
+        (try? performMlsMutation(cidString: cid.rawValue) {
+            let group = try self.mlsClient.loadGroup(with: cid.rawValue)
+            return userIds.contains { !group.membersByUserId(userId: $0).isEmpty }
+        }) ?? true
+    }
+
     func prepareMembershipRemove(cid: ChannelId, targets: Set<String>, ghosts: [String]) throws {
         try performMlsMutation(cidString: cid.rawValue) {
             let store = try self.mlsClient.membershipMutationStore()
@@ -10817,13 +10824,17 @@ class E2eRepository: EventsControllerDelegate {
         if let sender = membershipMutationSender { sender(record, settle); return true }
         guard mlsClient.userId == record.accountId else { settle(ClientError.Unexpected("MLS account changed")); return true }
         let endpoint: Endpoint<EmptyResponse>
+        let generation = groupGeneration(for: cid)
+        let wireGroupId: Data? = generation > 0 ? record.groupId : nil
         if record.action == "add" {
             let body = AddMembersRequestBody(addMembers: record.targets, commit: record.commit, welcome: record.welcome,
-                ratchetTree: record.ratchetTree, epoch: record.epoch, groupInfo: record.groupInfo)
+                ratchetTree: record.ratchetTree, epoch: record.epoch, groupInfo: record.groupInfo,
+                groupGeneration: generation, groupId: wireGroupId)
             endpoint = .addMembers(cid: cid, userIds: Set(record.targets), mlsBody: body)
         } else {
             let body = RemoveMembersRequestBody(removeMembers: record.targets, selfRemove: false,
-                commit: record.commit, epoch: record.epoch, groupInfo: record.groupInfo)
+                commit: record.commit, epoch: record.epoch, groupInfo: record.groupInfo,
+                groupGeneration: generation, groupId: wireGroupId)
             endpoint = .removeMembers(cid: cid, userIds: Set(record.targets), mlsBody: body)
         }
         traceMembershipMutation(record, stage: "request")
