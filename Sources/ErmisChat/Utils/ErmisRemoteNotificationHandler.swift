@@ -9,10 +9,25 @@ import UserNotifications
 public class MessageNotificationContent {
     public let message: ChatMessage
     public let channel: Channel?
+    public let channelName: String?
+    public let parentChannelName: String?
+    public let parentCid: ChannelId?
+    public let isE2ee: Bool
 
-    public init(message: ChatMessage, channel: Channel?) {
+    public init(
+        message: ChatMessage,
+        channel: Channel?,
+        channelName: String? = nil,
+        parentChannelName: String? = nil,
+        parentCid: ChannelId? = nil,
+        isE2ee: Bool = false
+    ) {
         self.message = message
         self.channel = channel
+        self.channelName = channelName
+        self.parentChannelName = parentChannelName
+        self.parentCid = parentCid
+        self.isE2ee = isE2ee
     }
 }
 
@@ -39,17 +54,39 @@ public struct PushNotificationContent {
     public var cid: ChannelId?
     public var message: ChatMessage?
     public var channel: Channel?
+    public var channelName: String?
+    public var parentChannelName: String?
+    public var parentCid: ChannelId?
+    public var isE2ee: Bool
     public var user: ChatUser?
     public var reactionType: MessageReactionType?
     public var event: Event?
     public var content: UNNotificationContent
     public var isSuppressed: Bool
 
-    public init(type: PushNotificationContentType = .addedToChannel, cid: ChannelId? = nil, message: ChatMessage? = nil, channel: Channel? = nil, user: ChatUser? = nil, reactionType: MessageReactionType? = nil, event: Event? = nil, content: UNNotificationContent, isSuppressed: Bool = false) {
+    public init(
+        type: PushNotificationContentType = .addedToChannel,
+        cid: ChannelId? = nil,
+        message: ChatMessage? = nil,
+        channel: Channel? = nil,
+        channelName: String? = nil,
+        parentChannelName: String? = nil,
+        parentCid: ChannelId? = nil,
+        isE2ee: Bool = false,
+        user: ChatUser? = nil,
+        reactionType: MessageReactionType? = nil,
+        event: Event? = nil,
+        content: UNNotificationContent,
+        isSuppressed: Bool = false
+    ) {
         self.type = type
         self.cid = cid
         self.message = message
         self.channel = channel
+        self.channelName = channelName
+        self.parentChannelName = parentChannelName
+        self.parentCid = parentCid
+        self.isE2ee = isE2ee
         self.user = user
         self.reactionType = reactionType
         self.event = event
@@ -166,6 +203,34 @@ public class RemoteNotificationHandler {
             return
         }
 
+        let rawPayload = (try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any]) ?? [:]
+        let rawChannel = rawPayload["channel"] as? [String: Any]
+        let payloadChannelName = ((rawPayload["channel_name"] as? String) ?? (rawChannel?["name"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let payloadParentCidString = ((rawPayload["parent_cid"] as? String) ?? (rawChannel?["parent_cid"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let payloadParentChannelName = ((rawPayload["parent_channel_name"] as? String) ?? (rawChannel?["parent_channel_name"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func resolveChannelContext(for channel: Channel?) -> (channelName: String?, parentCid: ChannelId?, parentChannelName: String?) {
+            let dbChannelName = channel?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedChannelName = (dbChannelName?.isEmpty == false ? dbChannelName : nil)
+                ?? (payloadChannelName?.isEmpty == false ? payloadChannelName : nil)
+
+            let resolvedParentCid: ChannelId? = channel?.parentCid
+                ?? payloadParentCidString.flatMap { $0.isEmpty ? nil : (try? ChannelId(cid: $0)) }
+
+            var resolvedParentName = (payloadParentChannelName?.isEmpty == false ? payloadParentChannelName : nil)
+            if resolvedParentName == nil, let resolvedParentCid {
+                let dbParentName = self.getChannel(with: resolvedParentCid)?.name?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let dbParentName, !dbParentName.isEmpty {
+                    resolvedParentName = dbParentName
+                }
+            }
+            return (resolvedChannelName, resolvedParentCid, resolvedParentName)
+        }
+
         let persistToDatabase = !shouldSkipDatabasePersistence(for: event)
 
         // If the main app is active and connected via WebSocket, it will receive and process this
@@ -230,6 +295,7 @@ public class RemoteNotificationHandler {
                 ) { user in
                     if !persistToDatabase {
                         let channel = self.getChannel(with: event.cid)
+                        let channelCtx = resolveChannelContext(for: channel)
                         let message = self.makeTransientMessage(
                             from: event.message,
                             cid: event.cid,
@@ -240,6 +306,10 @@ public class RemoteNotificationHandler {
                                                            cid: event.cid,
                                                            message: message,
                                                            channel: channel,
+                                                           channelName: channelCtx.channelName,
+                                                           parentChannelName: channelCtx.parentChannelName,
+                                                           parentCid: channelCtx.parentCid,
+                                                           isE2ee: isE2ee,
                                                            user: user,
                                                            event: event,
                                                            content: self.content))
@@ -251,12 +321,17 @@ public class RemoteNotificationHandler {
                                                              syncOwnReactions: false,
                                                              cache: nil).asModel()
                         let channel = try? session.channel(cid: event.cid)?.asModel()
+                        let channelCtx = resolveChannelContext(for: channel)
 
                         if let message {
                             completion(PushNotificationContent(type: .message,
                                                                cid: event.cid,
                                                                message: message,
                                                                channel: channel,
+                                                               channelName: channelCtx.channelName,
+                                                               parentChannelName: channelCtx.parentChannelName,
+                                                               parentCid: channelCtx.parentCid,
+                                                               isE2ee: isE2ee,
                                                                user: user,
                                                                event: event,
                                                                content: self.content))
@@ -311,8 +386,14 @@ public class RemoteNotificationHandler {
                         return
                     }
                     let reactionType = event.reaction.type
+                    let channel = self.getChannel(with: event.cid)
+                    let channelCtx = resolveChannelContext(for: channel)
                     completion(.init(type: .reactionNew,
                                      cid: event.cid,
+                                     channel: channel,
+                                     channelName: channelCtx.channelName,
+                                     parentChannelName: channelCtx.parentChannelName,
+                                     parentCid: channelCtx.parentCid,
                                      user: user, reactionType: reactionType,
                                      event: event,
                                      content: self.content))
@@ -394,6 +475,7 @@ public class RemoteNotificationHandler {
                 ) { user in
                     if !persistToDatabase {
                         let channel = self.getChannel(with: event.cid)
+                        let channelCtx = resolveChannelContext(for: channel)
                         let message = self.makeTransientMessage(
                             from: event.message,
                             cid: event.cid,
@@ -404,6 +486,10 @@ public class RemoteNotificationHandler {
                                          cid: event.cid,
                                          message: message,
                                          channel: channel,
+                                         channelName: channelCtx.channelName,
+                                         parentChannelName: channelCtx.parentChannelName,
+                                         parentCid: channelCtx.parentCid,
+                                         isE2ee: isE2ee,
                                          user: user,
                                          event: event,
                                          content: self.content))
@@ -420,10 +506,15 @@ public class RemoteNotificationHandler {
                         }
 
                         let channel = try? session.channel(cid: event.cid)?.asModel()
+                        let channelCtx = resolveChannelContext(for: channel)
                         completion(.init(type: .message,
                                          cid: event.cid,
                                          message: message,
                                          channel: channel,
+                                         channelName: channelCtx.channelName,
+                                         parentChannelName: channelCtx.parentChannelName,
+                                         parentCid: channelCtx.parentCid,
+                                         isE2ee: isE2ee,
                                          user: user,
                                          event: event,
                                          content: self.content))

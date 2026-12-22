@@ -368,9 +368,8 @@ open class ChannelListItemView: _View, UIProvider, PreviewMessageProvider, Swift
         super.setUpUI()
 
         topContainer.addArrangedSubviews([
-            titleLabel.flexible(axis: .horizontal), e2eeBadgeLabel, channelStatusImageView, timestampLabel
+            titleLabel.flexible(axis: .horizontal), channelStatusImageView, timestampLabel
         ])
-        e2eeBadgeLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 16).isActive = true
 
 
         channelStatusImageView.pin(anchors: [.width, .height], to: 20)
@@ -464,7 +463,7 @@ open class ChannelListItemView: _View, UIProvider, PreviewMessageProvider, Swift
             )
         }
         updateChannelStatusImageView()
-        e2eeBadgeLabel.isHidden = !(content?.channel.mlsEnabled ?? false)
+        e2eeBadgeLabel.isHidden = true
         setSyncErrorBadgeVisible(content?.hasSyncError ?? false)
     }
 
