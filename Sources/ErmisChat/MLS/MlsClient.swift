@@ -826,11 +826,48 @@ public class MlsClient {
         return providerDatabaseURL?.path
     }
 
+    internal var primaryProviderForTesting: Provider? {
+        provider
+    }
+
+    private func liveProvider(forPath path: String) -> Provider? {
+        if path == providerDatabaseURL?.path {
+            return provider
+        }
+        providerStateLock.lock()
+        if let existing = generationProviders[path] {
+            providerStateLock.unlock()
+            return existing
+        }
+        providerStateLock.unlock()
+        guard FileManager.default.fileExists(atPath: path),
+              let opened = try? Provider.newWithPath(dbPath: path) else {
+            return nil
+        }
+        providerStateLock.lock()
+        if let existing = generationProviders[path] {
+            providerStateLock.unlock()
+            return existing
+        }
+        generationProviders[path] = opened
+        providerStateLock.unlock()
+        return opened
+    }
+
     @discardableResult
     func captureReceiveCheckpoint(cid: String, group: Group) -> Bool {
         guard let store = receiveCheckpointStore,
-              let path = activeProviderPath(for: group, cid: cid) else { return false }
-        return store.capture(cid: cid, groupId: group.groupId(), providerPath: path, epoch: group.epoch())
+              let path = activeProviderPath(for: group, cid: cid),
+              let activeProvider = (try? generationProvider(for: group)) ?? liveProvider(forPath: path) else {
+            return false
+        }
+        return store.capture(
+            cid: cid,
+            groupId: group.groupId(),
+            provider: activeProvider,
+            providerPath: path,
+            epoch: group.epoch()
+        )
     }
 
     func commitReceiveCheckpoint(cid: String) {
@@ -841,7 +878,14 @@ public class MlsClient {
     func rollbackReceiveCheckpointIfSafe(cid: String, group: Group) -> Bool {
         guard let store = receiveCheckpointStore,
               let path = activeProviderPath(for: group, cid: cid) else { return false }
-        let rolledBack = store.rollbackIfSafe(cid: cid, expectedGroupId: group.groupId(), expectedProviderPath: path)
+        let rolledBack = store.rollbackIfSafe(
+            cid: cid,
+            expectedGroupId: group.groupId(),
+            expectedProviderPath: path,
+            resolveProvider: { [weak self] targetPath in
+                self?.liveProvider(forPath: targetPath)
+            }
+        )
         if rolledBack { invalidateGroupEpoch(cid: cid) }
         return rolledBack
     }
@@ -854,7 +898,10 @@ public class MlsClient {
         let rolledBack = store.rollbackIfSafe(
             cid: cid,
             expectedGroupId: pending.groupId,
-            expectedProviderPath: activePath
+            expectedProviderPath: activePath,
+            resolveProvider: { [weak self] targetPath in
+                self?.liveProvider(forPath: targetPath)
+            }
         )
         if rolledBack { invalidateGroupEpoch(cid: cid) }
         if rolledBack {
@@ -883,9 +930,12 @@ public class MlsClient {
     ) -> Bool {
         guard let store = lkgBackupStore,
               let checkpointStore = receiveCheckpointStore,
-              let path = activeProviderPath(for: group, cid: cid) else { return false }
+              let path = activeProviderPath(for: group, cid: cid),
+              let activeProvider = (try? generationProvider(for: group)) ?? liveProvider(forPath: path) else {
+            return false
+        }
         let groupId = group.groupId()
-        guard let snapshotData = checkpointStore.exportGroupSnapshotData(providerPath: path, groupId: groupId) else {
+        guard let snapshotData = checkpointStore.exportGroupSnapshotData(provider: activeProvider, groupId: groupId) else {
             return false
         }
         let fence = checkpointStore.currentOutboundFence(cid: cid, groupId: groupId)
@@ -927,8 +977,15 @@ public class MlsClient {
             owner: owner,
             currentOutboundFence: fence,
             expectedGroupId: resolvedGroupId
-        ) { providerPath, groupId, snapshotBytes in
-            checkpointStore.restoreGroupSnapshotData(providerPath: providerPath, groupId: groupId, payload: snapshotBytes)
+        ) { [weak self] providerPath, groupId, snapshotBytes in
+            guard let targetProvider = self?.liveProvider(forPath: providerPath) else {
+                return false
+            }
+            return checkpointStore.restoreGroupSnapshotData(
+                provider: targetProvider,
+                groupId: groupId,
+                payload: snapshotBytes
+            )
         }
         if result.restored {
             invalidateGroupEpoch(cid: cid)

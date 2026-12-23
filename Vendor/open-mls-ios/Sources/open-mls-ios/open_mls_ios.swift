@@ -1685,11 +1685,15 @@ public protocol ProviderProtocol : AnyObject {
 
     func deleteIdentity() throws
 
+    func exportGroupSnapshotJson(groupId: Data) throws  -> Data?
+
     func groupCount() throws  -> UInt32
 
     func keyPackageUploadProviderId() throws  -> String
 
     func loadIdentity() throws  -> Data?
+
+    func restoreGroupSnapshotJson(groupId: Data, payload: Data) throws  -> Bool
 
     func saveGroupStatesBatch(groups: [Group]) throws
 
@@ -1783,6 +1787,14 @@ open func deleteIdentity()throws  {try rustCallWithError(FfiConverterTypeMlsErro
 }
 }
 
+open func exportGroupSnapshotJson(groupId: Data)throws  -> Data? {
+    return try  FfiConverterOptionData.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
+    uniffi_openmls_uniffi_fn_method_provider_export_group_snapshot_json(self.uniffiClonePointer(),
+        FfiConverterData.lower(groupId),$0
+    )
+})
+}
+
 open func groupCount()throws  -> UInt32 {
     return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
     uniffi_openmls_uniffi_fn_method_provider_group_count(self.uniffiClonePointer(),$0
@@ -1800,6 +1812,15 @@ open func keyPackageUploadProviderId()throws  -> String {
 open func loadIdentity()throws  -> Data? {
     return try  FfiConverterOptionData.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
     uniffi_openmls_uniffi_fn_method_provider_load_identity(self.uniffiClonePointer(),$0
+    )
+})
+}
+
+open func restoreGroupSnapshotJson(groupId: Data, payload: Data)throws  -> Bool {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
+    uniffi_openmls_uniffi_fn_method_provider_restore_group_snapshot_json(self.uniffiClonePointer(),
+        FfiConverterData.lower(groupId),
+        FfiConverterData.lower(payload),$0
     )
 })
 }
@@ -4504,6 +4525,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_openmls_uniffi_checksum_method_provider_delete_identity() != 37957) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_openmls_uniffi_checksum_method_provider_export_group_snapshot_json() != 56039) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_openmls_uniffi_checksum_method_provider_group_count() != 2809) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4511,6 +4535,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_openmls_uniffi_checksum_method_provider_load_identity() != 59798) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_openmls_uniffi_checksum_method_provider_restore_group_snapshot_json() != 41938) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_openmls_uniffi_checksum_method_provider_save_group_states_batch() != 42165) {

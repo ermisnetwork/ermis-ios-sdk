@@ -11,6 +11,8 @@ public extension Notification.Name {
     static let ermisFriendsDidChange = Notification.Name("network.ermis.ermisChat.friendsDidChange")
     /// Posted when pending/sent group invitations change via cancel/re-invite/removal or WebSocket event.
     static let ermisGroupInvitesDidChange = Notification.Name("network.ermis.ermisChat.groupInvitesDidChange")
+    /// PA4 Phase 2 & 3: Posted when cached user display names or avatars change via snapshot or WS update.
+    static let ermisUserProfilesDidUpdate = Notification.Name("network.ermis.ermisChat.userProfilesDidUpdate")
 }
 
 /// Realtime WebSocket event for PA2 friend request lifecycle updates

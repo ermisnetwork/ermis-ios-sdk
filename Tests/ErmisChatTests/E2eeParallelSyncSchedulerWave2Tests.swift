@@ -875,15 +875,21 @@ final class E2eeParallelSyncSchedulerWave2Tests: XCTestCase {
             try sender.encrypt(inputData: Data("{\"text\":\"wal-msg-\(idx)\"}".utf8), in: senderGroup)
         }
 
-        // 1. Capture receive checkpoint + export standalone LKG snapshot while WAL DB is live.
+        // 1. Capture receive checkpoint + export standalone LKG snapshot while WAL DB is live
+        //    via the native `Provider` connection (zero cross-engine WAL unlink hazard).
         XCTAssertTrue(receiver.captureReceiveCheckpoint(cid: cid, group: receiverGroup))
+        let receiverProvider = try XCTUnwrap(receiver.primaryProviderForTesting)
         let standaloneStore = try MlsReceiveCheckpointStore(
             databaseURL: root.appendingPathComponent("standalone-wal-cp.sqlite")
         )
         defer { standaloneStore.close() }
         let exportedSnapshot = try XCTUnwrap(
-            standaloneStore.exportGroupSnapshotData(providerPath: providerDbPath, groupId: receiverGroup.groupId()),
+            standaloneStore.exportGroupSnapshotData(provider: receiverProvider, groupId: receiverGroup.groupId()),
             "MlsReceiveCheckpointStore must export a consistent snapshot from a live WAL-mode Provider DB"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: providerDbPath + "-wal"),
+            "OpenMLS WAL sidecar must remain linked on disk after native snapshot export"
         )
 
         // 2. Decrypt batch via Wave 2 lock-free API and commit via WAL SAVEPOINT (`saveStatesBatch`).
@@ -909,11 +915,15 @@ final class E2eeParallelSyncSchedulerWave2Tests: XCTestCase {
         // 5. Restore exported JSON snapshot directly via `restoreGroupSnapshotData` against live WAL DB.
         XCTAssertTrue(
             standaloneStore.restoreGroupSnapshotData(
-                providerPath: providerDbPath,
+                provider: receiverProvider,
                 groupId: receiverGroup.groupId(),
                 payload: exportedSnapshot
             ),
             "MlsReceiveCheckpointStore must atomically restore snapshot rows into live WAL-mode Provider DB"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: providerDbPath + "-wal"),
+            "OpenMLS WAL sidecar must remain linked on disk after native snapshot restore"
         )
         let restoredFromSnapshot = try receiver.loadGroup(with: cid)
         let thirdPass = try receiver.decryptApplicationBatchDeferred(ciphertexts: ciphertexts, in: restoredFromSnapshot)

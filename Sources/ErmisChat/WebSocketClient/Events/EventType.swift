@@ -26,6 +26,8 @@ public extension EventType {
     static let userPresenceChanged: Self = "user.presence.changed"
     /// When a user was updated.
     static let userUpdated: Self = "user.updated"
+    /// PA4 Phase 3: Ephemeral Bellboy broadcast when a user's display name or avatar changed.
+    static let userProfileUpdated: Self = "user.profile.updated"
     /// When a user starts watching a channel.
     static let userStartWatching: Self = "user.watching.start"
     /// When a user stops watching a channel.
@@ -201,6 +203,7 @@ extension EventType {
 
         case .userPresenceChanged: return try UserPresenceChangedEventDTO(from: response)
         case .userUpdated: return try UserUpdatedEventDTO(from: response)
+        case .userProfileUpdated: return try UserProfileUpdatedEventDTO(from: response)
         case .userStartWatching, .userStopWatching: return try UserWatchingEventDTO(from: response)
         case .userStartTyping, .userStopTyping: return try TypingEventDTO(from: response)
         case .userBanned:

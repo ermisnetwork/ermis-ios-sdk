@@ -1,5 +1,6 @@
 import Foundation
 import SQLite3
+import open_mls_ios
 
 /// Receive-only pre-batch OpenMLS group state checkpoint store.
 ///
@@ -175,15 +176,22 @@ final class MlsReceiveCheckpointStore {
         return next
     }
 
-    /// Captures a receive-only pre-save snapshot for `groupId` in `providerPath`.
+    /// Captures a receive-only pre-save snapshot for `groupId` using the live OpenMLS `provider`
+    /// connection (never opens `openmls.db` via system `sqlite3_open_v2`, avoiding cross-engine
+    /// WAL unlink/locking hazards).
     @discardableResult
-    func capture(cid: String, groupId: Data, providerPath: String, epoch: UInt64) -> Bool {
+    func capture(
+        cid: String,
+        groupId: Data,
+        provider: Provider,
+        providerPath: String,
+        epoch: UInt64
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let db, FileManager.default.fileExists(atPath: providerPath) else { return false }
-        guard let snapshot = readGroupSnapshot(providerPath: providerPath, groupId: groupId),
-              !snapshot.groupData.isEmpty,
-              let payload = try? JSONEncoder().encode(snapshot) else {
+        guard let db,
+              let payload = try? provider.exportGroupSnapshotJson(groupId: groupId),
+              !payload.isEmpty else {
             return false
         }
         guard execLocked(db, "BEGIN IMMEDIATE") else { return false }
@@ -257,7 +265,8 @@ final class MlsReceiveCheckpointStore {
     func rollbackIfSafe(
         cid: String,
         expectedGroupId: Data? = nil,
-        expectedProviderPath: String? = nil
+        expectedProviderPath: String? = nil,
+        resolveProvider: (String) -> Provider?
     ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -296,43 +305,40 @@ final class MlsReceiveCheckpointStore {
             return false
         }
         guard FileManager.default.fileExists(atPath: providerPath),
-              let snapshot = try? JSONDecoder().decode(GroupSnapshot.self, from: payload),
-              !snapshot.groupData.isEmpty else {
+              !payload.isEmpty else {
             deleteCheckpointLocked(db, cid: cid)
             return false
         }
+        guard let targetProvider = resolveProvider(providerPath) else {
+            return false
+        }
 
-        let restored = writeGroupSnapshot(providerPath: providerPath, groupId: groupId, snapshot: snapshot)
+        let restored = (try? targetProvider.restoreGroupSnapshotJson(groupId: groupId, payload: payload)) == true
         if restored {
             deleteCheckpointLocked(db, cid: cid)
         }
         return restored
     }
 
-    /// Exports the exact 4-table OpenMLS SQLite snapshot as JSON data for rolling LKG backup.
-    func exportGroupSnapshotData(providerPath: String, groupId: Data) -> Data? {
+    /// Exports the exact 4-table OpenMLS SQLite snapshot as JSON data for rolling LKG backup
+    /// through the live native `provider` connection (zero cross-engine WAL overlap).
+    func exportGroupSnapshotData(provider: Provider, groupId: Data) -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        guard FileManager.default.fileExists(atPath: providerPath),
-              let snapshot = readGroupSnapshot(providerPath: providerPath, groupId: groupId),
-              !snapshot.groupData.isEmpty else {
+        guard let data = try? provider.exportGroupSnapshotJson(groupId: groupId), !data.isEmpty else {
             return nil
         }
-        return try? JSONEncoder().encode(snapshot)
+        return data
     }
 
-    /// Atomically restores a verified JSON snapshot into the 4 OpenMLS SQLite tables.
+    /// Atomically restores a verified JSON snapshot into the 4 OpenMLS SQLite tables
+    /// through the live native `provider` connection (`SAVEPOINT` atomic).
     @discardableResult
-    func restoreGroupSnapshotData(providerPath: String, groupId: Data, payload: Data) -> Bool {
+    func restoreGroupSnapshotData(provider: Provider, groupId: Data, payload: Data) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard FileManager.default.fileExists(atPath: providerPath),
-              !payload.isEmpty,
-              let snapshot = try? JSONDecoder().decode(GroupSnapshot.self, from: payload),
-              !snapshot.groupData.isEmpty else {
-            return false
-        }
-        return writeGroupSnapshot(providerPath: providerPath, groupId: groupId, snapshot: snapshot)
+        guard !payload.isEmpty else { return false }
+        return (try? provider.restoreGroupSnapshotJson(groupId: groupId, payload: payload)) == true
     }
 
     // MARK: - Private SQLite Helpers
@@ -410,262 +416,6 @@ final class MlsReceiveCheckpointStore {
 
     private static func groupFenceKey(_ groupId: Data) -> String {
         "gid:" + groupId.map { String(format: "%02X", $0) }.joined()
-    }
-
-    private func readGroupSnapshot(providerPath: String, groupId: Data) -> GroupSnapshot? {
-        let storageGroupId = Self.encodeOpenMlsGroupIdBlob(groupId)
-        var handle: OpaquePointer?
-        // SQLite WAL databases require read-write access to map/create the `-shm` index when
-        // opening a fresh connection (pure `SQLITE_OPEN_READONLY` can fail with SQLITE_CANTOPEN
-        // if `-shm` is absent). Open read-write with `PRAGMA query_only = ON` and fall back to
-        // `SQLITE_OPEN_READONLY` only for read-only filesystems.
-        var opened = sqlite3_open_v2(providerPath, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK
-        if opened, let openmlsDb = handle {
-            _ = execLocked(openmlsDb, "PRAGMA query_only = ON;")
-        } else {
-            if let handle { sqlite3_close(handle) }
-            handle = nil
-            opened = sqlite3_open_v2(providerPath, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
-        }
-        guard opened, let openmlsDb = handle else {
-            if let handle { sqlite3_close(handle) }
-            return nil
-        }
-        defer { sqlite3_close(openmlsDb) }
-        sqlite3_busy_timeout(openmlsDb, 5_000)
-
-        // Wrap all 4 table reads in one MVCC WAL read transaction so the snapshot is atomic.
-        let beganTx = execLocked(openmlsDb, "BEGIN DEFERRED")
-        defer {
-            if beganTx {
-                _ = execLocked(openmlsDb, "COMMIT")
-            }
-        }
-
-        var groupData: [GroupDataRow] = []
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(
-            openmlsDb,
-            "SELECT provider_version, data_type, group_data FROM openmls_group_data WHERE group_id = ?",
-            -1,
-            &stmt,
-            nil
-        ) == SQLITE_OK, let stmt {
-            bindBlob(stmt, index: 1, data: storageGroupId)
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                groupData.append(GroupDataRow(
-                    providerVersion: sqlite3_column_int64(stmt, 0),
-                    dataType: String(cString: sqlite3_column_text(stmt, 1)),
-                    groupData: readBlob(stmt, column: 2)
-                ))
-            }
-            sqlite3_finalize(stmt)
-        }
-
-        var epochKeyPairs: [EpochKeyPairRow] = []
-        stmt = nil
-        if sqlite3_prepare_v2(
-            openmlsDb,
-            "SELECT provider_version, epoch_id, leaf_index, key_pairs FROM openmls_epoch_keys_pairs WHERE group_id = ?",
-            -1,
-            &stmt,
-            nil
-        ) == SQLITE_OK, let stmt {
-            bindBlob(stmt, index: 1, data: storageGroupId)
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                epochKeyPairs.append(EpochKeyPairRow(
-                    providerVersion: sqlite3_column_int64(stmt, 0),
-                    epochId: readBlob(stmt, column: 1),
-                    leafIndex: sqlite3_column_int64(stmt, 2),
-                    keyPairs: readBlob(stmt, column: 3)
-                ))
-            }
-            sqlite3_finalize(stmt)
-        }
-
-        var proposals: [ProposalRow] = []
-        stmt = nil
-        if sqlite3_prepare_v2(
-            openmlsDb,
-            "SELECT provider_version, proposal_ref, proposal FROM openmls_proposals WHERE group_id = ?",
-            -1,
-            &stmt,
-            nil
-        ) == SQLITE_OK, let stmt {
-            bindBlob(stmt, index: 1, data: storageGroupId)
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                proposals.append(ProposalRow(
-                    providerVersion: sqlite3_column_int64(stmt, 0),
-                    proposalRef: readBlob(stmt, column: 1),
-                    proposal: readBlob(stmt, column: 2)
-                ))
-            }
-            sqlite3_finalize(stmt)
-        }
-
-        var ownLeafNodes: [OwnLeafNodeRow] = []
-        stmt = nil
-        if sqlite3_prepare_v2(
-            openmlsDb,
-            "SELECT provider_version, leaf_node FROM openmls_own_leaf_nodes WHERE group_id = ?",
-            -1,
-            &stmt,
-            nil
-        ) == SQLITE_OK, let stmt {
-            bindBlob(stmt, index: 1, data: storageGroupId)
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                ownLeafNodes.append(OwnLeafNodeRow(
-                    providerVersion: sqlite3_column_int64(stmt, 0),
-                    leafNode: readBlob(stmt, column: 1)
-                ))
-            }
-            sqlite3_finalize(stmt)
-        }
-
-        return GroupSnapshot(
-            groupData: groupData,
-            epochKeyPairs: epochKeyPairs,
-            proposals: proposals,
-            ownLeafNodes: ownLeafNodes
-        )
-    }
-
-    private func writeGroupSnapshot(providerPath: String, groupId: Data, snapshot: GroupSnapshot) -> Bool {
-        let storageGroupId = Self.encodeOpenMlsGroupIdBlob(groupId)
-        var handle: OpaquePointer?
-        guard sqlite3_open_v2(providerPath, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-              let openmlsDb = handle else {
-            if let handle { sqlite3_close(handle) }
-            return false
-        }
-        defer { sqlite3_close(openmlsDb) }
-        sqlite3_busy_timeout(openmlsDb, 5_000)
-
-        guard execLocked(openmlsDb, "BEGIN IMMEDIATE") else { return false }
-        let deleteTables = [
-            "DELETE FROM openmls_group_data WHERE group_id = ?",
-            "DELETE FROM openmls_epoch_keys_pairs WHERE group_id = ?",
-            "DELETE FROM openmls_proposals WHERE group_id = ?",
-            "DELETE FROM openmls_own_leaf_nodes WHERE group_id = ?"
-        ]
-        for sql in deleteTables {
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(openmlsDb, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-            bindBlob(stmt, index: 1, data: storageGroupId)
-            let ok = sqlite3_step(stmt) == SQLITE_DONE
-            sqlite3_finalize(stmt)
-            if !ok {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-        }
-
-        for row in snapshot.groupData {
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(
-                openmlsDb,
-                "INSERT INTO openmls_group_data (provider_version, group_id, data_type, group_data) VALUES (?, ?, ?, ?)",
-                -1,
-                &stmt,
-                nil
-            ) == SQLITE_OK, let stmt else {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-            sqlite3_bind_int64(stmt, 1, row.providerVersion)
-            bindBlob(stmt, index: 2, data: storageGroupId)
-            sqlite3_bind_text(stmt, 3, row.dataType, -1, Self.sqliteTransient)
-            bindBlob(stmt, index: 4, data: row.groupData)
-            let ok = sqlite3_step(stmt) == SQLITE_DONE
-            sqlite3_finalize(stmt)
-            if !ok {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-        }
-
-        for row in snapshot.epochKeyPairs {
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(
-                openmlsDb,
-                "INSERT INTO openmls_epoch_keys_pairs (provider_version, group_id, epoch_id, leaf_index, key_pairs) VALUES (?, ?, ?, ?, ?)",
-                -1,
-                &stmt,
-                nil
-            ) == SQLITE_OK, let stmt else {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-            sqlite3_bind_int64(stmt, 1, row.providerVersion)
-            bindBlob(stmt, index: 2, data: storageGroupId)
-            bindBlob(stmt, index: 3, data: row.epochId)
-            sqlite3_bind_int64(stmt, 4, row.leafIndex)
-            bindBlob(stmt, index: 5, data: row.keyPairs)
-            let ok = sqlite3_step(stmt) == SQLITE_DONE
-            sqlite3_finalize(stmt)
-            if !ok {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-        }
-
-        for row in snapshot.proposals {
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(
-                openmlsDb,
-                "INSERT INTO openmls_proposals (provider_version, group_id, proposal_ref, proposal) VALUES (?, ?, ?, ?)",
-                -1,
-                &stmt,
-                nil
-            ) == SQLITE_OK, let stmt else {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-            sqlite3_bind_int64(stmt, 1, row.providerVersion)
-            bindBlob(stmt, index: 2, data: storageGroupId)
-            bindBlob(stmt, index: 3, data: row.proposalRef)
-            bindBlob(stmt, index: 4, data: row.proposal)
-            let ok = sqlite3_step(stmt) == SQLITE_DONE
-            sqlite3_finalize(stmt)
-            if !ok {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-        }
-
-        for row in snapshot.ownLeafNodes {
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(
-                openmlsDb,
-                "INSERT INTO openmls_own_leaf_nodes (provider_version, group_id, leaf_node) VALUES (?, ?, ?)",
-                -1,
-                &stmt,
-                nil
-            ) == SQLITE_OK, let stmt else {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-            sqlite3_bind_int64(stmt, 1, row.providerVersion)
-            bindBlob(stmt, index: 2, data: storageGroupId)
-            bindBlob(stmt, index: 3, data: row.leafNode)
-            let ok = sqlite3_step(stmt) == SQLITE_DONE
-            sqlite3_finalize(stmt)
-            if !ok {
-                _ = execLocked(openmlsDb, "ROLLBACK")
-                return false
-            }
-        }
-
-        return execLocked(openmlsDb, "COMMIT")
-    }
-
-    /// Matches `openmls-bindings` `JsonCodec` serialization of `openmls::group::GroupId { value: VLBytes { vec } }`.
-    private static func encodeOpenMlsGroupIdBlob(_ rawGroupId: Data) -> Data {
-        let bytes = rawGroupId.map { String($0) }.joined(separator: ",")
-        return Data("{\"value\":{\"vec\":[\(bytes)]}}".utf8)
     }
 
     private func execLocked(_ handle: OpaquePointer, _ sql: String) -> Bool {

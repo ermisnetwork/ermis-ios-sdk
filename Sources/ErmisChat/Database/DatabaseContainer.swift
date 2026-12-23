@@ -23,11 +23,12 @@ class DatabaseContainer: NSPersistentContainer {
         let context = newBackgroundContext()
         context.automaticallyMergesChangesFromParent = true
         context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-        context.perform { [localCachingSettings, deletedMessageVisibility, shouldShowShadowedMessages, blockedUserStore] in
+        context.perform { [localCachingSettings, deletedMessageVisibility, shouldShowShadowedMessages, blockedUserStore, profileSnapshotVersionStore] in
             context.localCachingSettings = localCachingSettings
             context.deletedMessagesVisibility = deletedMessageVisibility
             context.shouldShowShadowedMessages = shouldShowShadowedMessages
             context.blockedUserStore = blockedUserStore
+            context.profileSnapshotVersionStore = profileSnapshotVersionStore
         }
         return context
     }()
@@ -44,11 +45,12 @@ class DatabaseContainer: NSPersistentContainer {
         let context = newBackgroundContext()
         context.automaticallyMergesChangesFromParent = true
         context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-        context.perform { [localCachingSettings, deletedMessageVisibility, shouldShowShadowedMessages, blockedUserStore] in
+        context.perform { [localCachingSettings, deletedMessageVisibility, shouldShowShadowedMessages, blockedUserStore, profileSnapshotVersionStore] in
             context.localCachingSettings = localCachingSettings
             context.deletedMessagesVisibility = deletedMessageVisibility
             context.shouldShowShadowedMessages = shouldShowShadowedMessages
             context.blockedUserStore = blockedUserStore
+            context.profileSnapshotVersionStore = profileSnapshotVersionStore
         }
         return context
     }()
@@ -58,6 +60,7 @@ class DatabaseContainer: NSPersistentContainer {
     private let deletedMessageVisibility: ErmisClientConfig.DeletedMessageVisibility?
     private let shouldShowShadowedMessages: Bool?
     let blockedUserStore = BlockedUserStore()
+    let profileSnapshotVersionStore = ProfileSnapshotVersionStore()
 
     static var cachedModel: NSManagedObjectModel?
 
@@ -166,12 +169,14 @@ class DatabaseContainer: NSPersistentContainer {
             viewContext.deletedMessagesVisibility = deletedMessagesVisibility
             viewContext.shouldShowShadowedMessages = shouldShowShadowedMessages
             viewContext.blockedUserStore = blockedUserStore
+            viewContext.profileSnapshotVersionStore = profileSnapshotVersionStore
         } else {
-            viewContext.perform { [viewContext, localCachingSettings, deletedMessagesVisibility, shouldShowShadowedMessages, blockedUserStore] in
+            viewContext.perform { [viewContext, localCachingSettings, deletedMessagesVisibility, shouldShowShadowedMessages, blockedUserStore, profileSnapshotVersionStore] in
                 viewContext.localCachingSettings = localCachingSettings
                 viewContext.deletedMessagesVisibility = deletedMessagesVisibility
                 viewContext.shouldShowShadowedMessages = shouldShowShadowedMessages
                 viewContext.blockedUserStore = blockedUserStore
+                viewContext.profileSnapshotVersionStore = profileSnapshotVersionStore
             }
         }
 
@@ -242,6 +247,10 @@ class DatabaseContainer: NSPersistentContainer {
             guard let self else { return }
             NotificationCenter.default.post(name: .ermisBlockedUsersDidChange, object: self)
         }
+    }
+
+    func clearProfileSnapshotVersions() {
+        profileSnapshotVersionStore.clear()
     }
 
     func syncBlockedUsersFromDatabase(currentUserId: String?, recomputePreviews: Bool = true) {

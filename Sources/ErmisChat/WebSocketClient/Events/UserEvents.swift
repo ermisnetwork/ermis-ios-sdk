@@ -64,6 +64,43 @@ class UserUpdatedEventDTO: EventDTO {
     }
 }
 
+/// PA4 Phase 3: Ephemeral Bellboy broadcast when a user's display name or avatar changed.
+public struct UserProfileUpdatedEvent: Event {
+    public let user: ChatUser
+    public let version: Int64
+    public let createdAt: Date?
+}
+
+class UserProfileUpdatedEventDTO: EventDTO {
+    let userId: UserId
+    let projectId: String
+    let name: String?
+    let avatar: String?
+    let version: Int64
+    let createdAt: Date?
+    let payload: EventPayload
+
+    init(from response: EventPayload) throws {
+        userId = try response.value(at: \.userId)
+        projectId = response.getProjectId()
+        name = response.profileName
+        avatar = response.profileAvatar
+        version = response.snapshotVersion ?? 0
+        createdAt = response.createdAt
+        payload = response
+    }
+
+    func toDomainEvent(session: DatabaseSession) -> Event? {
+        let resolvedProjectId = projectId.isEmpty ? (session.currentUser?.users.first?.projectId ?? "") : projectId
+        guard let userDTO = session.user(id: userId, projectId: resolvedProjectId) else { return nil }
+        return try? UserProfileUpdatedEvent(
+            user: userDTO.asModel(),
+            version: version,
+            createdAt: createdAt
+        )
+    }
+}
+
 // MARK: - User Watching
 
 /// Triggered when a user starts/stops watching a channel

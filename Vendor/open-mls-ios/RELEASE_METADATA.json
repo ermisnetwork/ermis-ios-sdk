@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "package_version": "0.2.0-local-pfsync-wave2-20261216",
+  "package_version": "0.2.1-local-pa4-native-snapshot-20261223",
   "openmls_source_repository": "immutable QA handoff source archive, see IOS_ATOMIC_SEND_PROVENANCE.json",
-  "openmls_source_revision": "3f48fbabac54e11be06795ab382a706bc646d0c8",
+  "openmls_source_revision": "37b9b7e7f25327c6c2b48b1443cbb18d27f8fcc5",
   "cargo_lock_sha256": "ce58625488f14f67b8391802e066191dd5ea2f4bed846a1f5cebecd6d46f6c0b",
   "minimum_ios_version": "15.0",
   "slices": [
@@ -42,33 +42,36 @@
     "structured_decrypt_errors",
     "sqlite_wal_mode",
     "decrypt_application_batch_deferred",
-    "save_group_states_batch"
+    "save_group_states_batch",
+    "export_group_snapshot_json",
+    "restore_group_snapshot_json"
   ],
   "intentionally_not_exposed": [
     "sender_data_peek"
   ],
-  "verification_status": "PF-SYNC Wave 2: SQLite WAL + lock-free batch decrypt + batch save built for device & simulator; Wave 2 iOS SDK verification pending",
-  "openmls_source_manifest_sha256": "c099c6e6f4b882344c4f271f4aa0886b07a35e972532401cdb045995f0fbcfc8",
+  "verification_status": "PA4 native Provider snapshot export/restore (eliminating cross-engine WAL unlink hazard); built for device & simulator",
+  "openmls_source_manifest_sha256": "de7abbde0feb66feef4b2a6dee936f4e649c6481df6308fb021965b73c83a24c",
   "producer": {
     "repository": "openmls",
     "branch": "feat/epoch-archive",
-    "head": "3f48fbabac54e11be06795ab382a706bc646d0c8",
-    "qa_run": "20261216T034146Z-f354ef8d64a0",
+    "head": "37b9b7e7f25327c6c2b48b1443cbb18d27f8fcc5",
+    "qa_run": "20261222T164459Z-499bd199eb44",
     "uncommitted": true,
-    "source_manifest_sha256": "c099c6e6f4b882344c4f271f4aa0886b07a35e972532401cdb045995f0fbcfc8",
-    "tracked_diff_sha256": "e9a0d934158258a0d05967b518db013a4fb6825f456cc7246ca5b5b8cb401d61",
+    "source_manifest_sha256": "de7abbde0feb66feef4b2a6dee936f4e649c6481df6308fb021965b73c83a24c",
+    "tracked_diff_sha256": "8a78dacc8238e85beec7d46ac70c6764bda04d55ac4b5349dd4a1d71020271e4",
     "cargo_lock_sha256": "ce58625488f14f67b8391802e066191dd5ea2f4bed846a1f5cebecd6d46f6c0b"
   },
   "verification": {
-    "qa_run": "20261216T034146Z-f354ef8d64a0",
+    "qa_run": "20261222T164459Z-499bd199eb44",
     "producer_build": "PASS_DEVICE_AND_SIMULATOR",
-    "host_core_uniffi": "78 PASS, 0 FAIL",
-    "consumer_build": "PENDING_WAVE2",
-    "physical_device_runtime": "PENDING_PHASE4"
+    "host_core_uniffi": "79 PASS, 0 FAIL (43 core + 36 uniffi)",
+    "ios_simulator_xctests": "21 PASS, 0 FAIL (E2eeParallelSyncSchedulerWave2Tests 8/8, MlsLkgBackupAndReconcileTests 3/3, MlsReceiveCheckpointTests 3/3, NseE2eeLiteReaderTests 4/4, PA4ProfileSnapshotsTests 3/3)",
+    "consumer_build": "PASS (Uhm.app 02554d452db1ebcc92f0526a4a0745055cea0a69ed1ddba06b079dfee981879d, NSE.appex 51a9eed0b5e8b8701b478ba962fd902f49aaa8b33dd344479aaec02e2e9a6884)",
+    "physical_device_runtime": "PASS (iPhone 13 Pro Max 00008110-000578EC11F2401E <-> OPPO f9e14d35: live WAL preserved, 7/7 E2EE decrypts incl. 3/3 post-Android-force-stop & terminated-app NSE toggle-OFF push, 0 already_consumed)"
   },
   "verification_evidence": ".task-artifacts/qa/runs/20261102T030130Z-6d4de0c70768/physical-native-process-crash-evidence.json",
   "ios_atomic_send_run": "20261102T030130Z-6d4de0c70768",
   "uncommitted_producer_checkpoint": true,
   "device_runtime_verification": "PASS_NATIVE_FIXTURE_ONLY",
-  "openmls_tracked_diff_sha256": "e9a0d934158258a0d05967b518db013a4fb6825f456cc7246ca5b5b8cb401d61"
+  "openmls_tracked_diff_sha256": "8a78dacc8238e85beec7d46ac70c6764bda04d55ac4b5349dd4a1d71020271e4"
 }

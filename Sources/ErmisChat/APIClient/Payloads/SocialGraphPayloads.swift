@@ -4,6 +4,31 @@
 
 import Foundation
 
+public struct UserProfileSnapshotPayload: Codable, Equatable {
+    public let name: String?
+    public let avatar: String?
+    public let v: Int64
+
+    public init(name: String? = nil, avatar: String? = nil, v: Int64 = 0) {
+        self.name = name
+        self.avatar = avatar
+        self.v = v
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case avatar
+        case v
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
+        self.avatar = try container.decodeIfPresent(String.self, forKey: .avatar)
+        self.v = try container.decodeIfPresent(Int64.self, forKey: .v) ?? 0
+    }
+}
+
 public struct FriendItemPayload: Codable, Equatable {
     public let userId: String
     public let since: String
@@ -20,11 +45,25 @@ public struct ListFriendsPayload: Codable, Equatable {
     public let friends: [FriendItemPayload]
     public let nextCursor: String?
     public let total: Int
+    public let users: [String: UserProfileSnapshotPayload]?
 
     enum CodingKeys: String, CodingKey {
         case friends
         case nextCursor = "next_cursor"
         case total
+        case users
+    }
+
+    public init(
+        friends: [FriendItemPayload],
+        nextCursor: String? = nil,
+        total: Int,
+        users: [String: UserProfileSnapshotPayload]? = nil
+    ) {
+        self.friends = friends
+        self.nextCursor = nextCursor
+        self.total = total
+        self.users = users
     }
 }
 
@@ -55,10 +94,22 @@ public struct FriendRequestPayload: Codable, Equatable {
 public struct ListFriendRequestsPayload: Codable, Equatable {
     public let requests: [FriendRequestPayload]
     public let nextCursor: String?
+    public let users: [String: UserProfileSnapshotPayload]?
 
     enum CodingKeys: String, CodingKey {
         case requests
         case nextCursor = "next_cursor"
+        case users
+    }
+
+    public init(
+        requests: [FriendRequestPayload],
+        nextCursor: String? = nil,
+        users: [String: UserProfileSnapshotPayload]? = nil
+    ) {
+        self.requests = requests
+        self.nextCursor = nextCursor
+        self.users = users
     }
 }
 
@@ -121,6 +172,15 @@ public struct BlockedUserPayload: Codable, Equatable {
 
 public struct ListBlocksPayload: Codable, Equatable {
     public let blocks: [BlockedUserPayload]
+    public let users: [String: UserProfileSnapshotPayload]?
+
+    public init(
+        blocks: [BlockedUserPayload],
+        users: [String: UserProfileSnapshotPayload]? = nil
+    ) {
+        self.blocks = blocks
+        self.users = users
+    }
 }
 
 public struct BlockActionPayload: Codable, Equatable {
@@ -209,6 +269,15 @@ public struct SentGroupInvitePayload: Codable, Equatable {
 
 public struct ListSentGroupInvitesPayload: Codable, Equatable {
     public let invites: [SentGroupInvitePayload]
+    public let users: [String: UserProfileSnapshotPayload]?
+
+    public init(
+        invites: [SentGroupInvitePayload],
+        users: [String: UserProfileSnapshotPayload]? = nil
+    ) {
+        self.invites = invites
+        self.users = users
+    }
 }
 
 public struct CancelGroupInviteBody: Encodable {

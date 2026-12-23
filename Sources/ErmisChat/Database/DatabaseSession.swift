@@ -21,6 +21,15 @@ protocol UserDatabaseSession {
                    projectId: String,
                    query: UserListQuery?) -> [UserDTO]
 
+    /// PA4 Phase 2 & 3: Monotonically merges Bellboy `users` profile snapshots or `user.profile.updated`
+    /// updates without overwriting non-snapshot fields (`email`, `phone`, `language`, `teams`).
+    @discardableResult
+    func mergeProfileSnapshots(
+        _ snapshots: [String: UserProfileSnapshotPayload],
+        projectId: String,
+        cache: PreWarmedCache?
+    ) -> [UserDTO]
+
     /// Saves the provided query to the DB. Return's the matching `UserListQueryDTO` if the save was successful. Throws an error
     /// if the save fails.
     @discardableResult

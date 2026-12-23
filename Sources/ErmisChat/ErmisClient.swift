@@ -583,6 +583,9 @@ public class ErmisClient {
                     )
                     self.databaseContainer.syncBlockedUsersFromDatabase(currentUserId: self.currentUserId)
                     self.refreshBlockedUsers()
+                    if !Bundle.main.isAppExtension {
+                        self.consumeNseE2eePlaintextHandoffJournal()
+                    }
                 }
             default:
                 break
@@ -602,6 +605,9 @@ public class ErmisClient {
                 userId: userId,
                 recomputePreviews: false
             )
+            if !Bundle.main.isAppExtension {
+                consumeNseE2eePlaintextHandoffJournal()
+            }
         }
         e2eeAttachmentTransferCoordinator?.configureCompletionClient(
             apiClient,
@@ -761,6 +767,9 @@ public class ErmisClient {
                     )
                     self.databaseContainer.syncBlockedUsersFromDatabase(currentUserId: self.currentUserId)
                     self.refreshBlockedUsers()
+                    if !Bundle.main.isAppExtension {
+                        self.consumeNseE2eePlaintextHandoffJournal()
+                    }
                 }
                 completion?(error)
             }
@@ -889,6 +898,7 @@ public class ErmisClient {
         activeChannelControllers.removeAllObjects()
         activeChannelListControllers.removeAllObjects()
         databaseContainer.clearBlockedUsers(clearPersistedSnapshot: true)
+        databaseContainer.clearProfileSnapshotVersions()
         clearChannelAttachmentsCaches()
         E2eeAttachmentPreviewCache.shared.clear()
         if case .purgeCurrentUser = localDataPolicy {
@@ -1511,6 +1521,34 @@ public class ErmisClient {
 
     /// Refreshes the blocked user ID set from PA2 `GET /v1/blocks` (falling back to legacy
     /// `/contacts/list` when talking to an older backend) and updates cached group previews & observers.
+    /// PA4 Phase 4B: Consumes any plaintext handoff entries written by the iOS NSE Lite Reader
+    /// into Core Data `MessageDecryptDTO` so already-decrypted push notifications never show
+    /// "Encrypted message unavailable" when the user opens the channel.
+    public func consumeNseE2eePlaintextHandoffJournal(completion: (() -> Void)? = nil) {
+        guard let userId = currentUserId, !userId.isEmpty,
+              let storageRoot = config.mlsStorageFolderURL else {
+            completion?()
+            return
+        }
+        let journal = NseE2eePlaintextHandoffJournal(storageRootURL: storageRoot, userId: userId)
+        let entries = journal.consumeAll()
+        guard !entries.isEmpty else {
+            completion?()
+            return
+        }
+        databaseContainer.write { session in
+            for entry in entries {
+                _ = try? session.saveMessageDecrypt(
+                    payload: entry.payload,
+                    messageId: entry.messageId,
+                    ciphertextHash: entry.ciphertextSha256Data
+                )
+            }
+        } completion: { _ in
+            completion?()
+        }
+    }
+
     public func refreshBlockedUsers(completion: ((Set<UserId>) -> Void)? = nil) {
         guard let currentUserId = currentUserId, !currentUserId.isEmpty else {
             completion?([])

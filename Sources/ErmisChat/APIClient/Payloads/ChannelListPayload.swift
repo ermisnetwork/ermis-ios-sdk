@@ -7,19 +7,34 @@ import Foundation
 struct ChannelListPayload {
     /// A list of channels response (see `ChannelQuery`).
     let channels: [ChannelPayload]
+    let users: [String: UserProfileSnapshotPayload]?
     var sessionOwner: (() throws -> Void)? = nil
     var metadataComplete = true
+
+    init(
+        channels: [ChannelPayload],
+        users: [String: UserProfileSnapshotPayload]? = nil,
+        sessionOwner: (() throws -> Void)? = nil,
+        metadataComplete: Bool = true
+    ) {
+        self.channels = channels
+        self.users = users
+        self.sessionOwner = sessionOwner
+        self.metadataComplete = metadataComplete
+    }
 }
 
 extension ChannelListPayload: Decodable {
     enum CodingKeys: String, CodingKey {
         case channels
+        case users
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let channels = try container.decodeArrayIgnoringFailures([ChannelPayload].self, forKey: .channels)
-        self.init(channels: channels)
+        let users = try container.decodeIfPresent([String: UserProfileSnapshotPayload].self, forKey: .users)
+        self.init(channels: channels, users: users)
         let count = try container.nestedUnkeyedContainer(forKey: .channels).count
         metadataComplete = count == channels.count && channels.allSatisfy(\.metadataComplete)
     }
@@ -45,7 +60,36 @@ struct ChannelPayload {
     let isPinned: Bool?
     
     let topics: [ChannelPayload]?
+    let users: [String: UserProfileSnapshotPayload]?
     var metadataComplete = true
+
+    init(
+        channel: ChannelDetailPayload,
+        watcherCount: Int?,
+        watchers: [UserPayload]?,
+        membership: MemberPayload?,
+        messages: [MessagePayload],
+        pinnedMessages: [MessagePayload]?,
+        channelReads: [ChannelReadPayload],
+        isHidden: Bool?,
+        isPinned: Bool?,
+        topics: [ChannelPayload]?,
+        users: [String: UserProfileSnapshotPayload]? = nil,
+        metadataComplete: Bool = true
+    ) {
+        self.channel = channel
+        self.watcherCount = watcherCount
+        self.watchers = watchers
+        self.membership = membership
+        self.messages = messages
+        self.pinnedMessages = pinnedMessages
+        self.channelReads = channelReads
+        self.isHidden = isHidden
+        self.isPinned = isPinned
+        self.topics = topics
+        self.users = users
+        self.metadataComplete = metadataComplete
+    }
 }
 
 extension ChannelPayload {
@@ -70,11 +114,13 @@ extension ChannelPayload: Decodable {
         case hidden
         case isPinned = "is_pinned"
         case topics
+        case users
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let topics = try container.decodeArrayIfPresentIgnoringFailures([ChannelPayload].self, forKey: .topics)
+        let users = try container.decodeIfPresent([String: UserProfileSnapshotPayload].self, forKey: .users)
 
         self.init(
             channel: try container.decode(ChannelDetailPayload.self, forKey: .channel),
@@ -86,7 +132,8 @@ extension ChannelPayload: Decodable {
             channelReads: try container.decodeArrayIfPresentIgnoringFailures([ChannelReadPayload].self, forKey: .channelReads) ?? [],
             isHidden: try container.decodeIfPresent(Bool.self, forKey: .hidden),
             isPinned: try container.decodeIfPresent(Bool.self, forKey: .isPinned),
-            topics: topics
+            topics: topics,
+            users: users
         )
         if container.contains(.topics), try !container.decodeNil(forKey: .topics) {
             metadataComplete = try container.nestedUnkeyedContainer(forKey: .topics).count == topics?.count

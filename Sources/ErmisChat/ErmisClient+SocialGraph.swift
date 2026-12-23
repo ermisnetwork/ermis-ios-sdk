@@ -11,10 +11,15 @@ public extension ErmisClient {
         limit: Int? = nil,
         completion: @escaping (Result<ListFriendsPayload, Error>) -> Void
     ) {
+        let activeProjectId = projectId
         apiClient.request(
-            endpoint: .getFriends(projectId: projectId, cursor: cursor, limit: limit),
-            completion: completion
-        )
+            endpoint: .getFriends(projectId: activeProjectId, cursor: cursor, limit: limit)
+        ) { [weak self] result in
+            if case let .success(payload) = result, let users = payload.users, !users.isEmpty {
+                self?.persistProfileSnapshots(users, projectId: activeProjectId)
+            }
+            completion(result)
+        }
     }
 
     func listFriends(
@@ -31,15 +36,20 @@ public extension ErmisClient {
         limit: Int? = nil,
         completion: @escaping (Result<ListFriendRequestsPayload, Error>) -> Void
     ) {
+        let activeProjectId = projectId
         apiClient.request(
             endpoint: .getFriendRequests(
-                projectId: projectId,
+                projectId: activeProjectId,
                 direction: direction,
                 cursor: cursor,
                 limit: limit
-            ),
-            completion: completion
-        )
+            )
+        ) { [weak self] result in
+            if case let .success(payload) = result, let users = payload.users, !users.isEmpty {
+                self?.persistProfileSnapshots(users, projectId: activeProjectId)
+            }
+            completion(result)
+        }
     }
 
     func listFriendRequests(
@@ -150,10 +160,14 @@ public extension ErmisClient {
     func getBlockedUsers(
         completion: @escaping (Result<ListBlocksPayload, Error>) -> Void
     ) {
-        apiClient.request(endpoint: .getBlockedUsers(projectId: projectId)) { [weak self] result in
+        let activeProjectId = projectId
+        apiClient.request(endpoint: .getBlockedUsers(projectId: activeProjectId)) { [weak self] result in
             if case let .success(payload) = result {
                 let ids = Set(payload.blocks.map(\.blockedId))
                 self?.databaseContainer.updateBlockedUserIds(ids, authoritative: true)
+                if let users = payload.users, !users.isEmpty {
+                    self?.persistProfileSnapshots(users, projectId: activeProjectId)
+                }
             }
             completion(result)
         }
@@ -296,10 +310,30 @@ public extension ErmisClient {
         limit: Int? = nil,
         completion: @escaping (Result<ListSentGroupInvitesPayload, Error>) -> Void
     ) {
+        let activeProjectId = projectId
         apiClient.request(
-            endpoint: .getSentGroupInvites(projectId: projectId, limit: limit),
-            completion: completion
-        )
+            endpoint: .getSentGroupInvites(projectId: activeProjectId, limit: limit)
+        ) { [weak self] result in
+            if case let .success(payload) = result, let users = payload.users, !users.isEmpty {
+                self?.persistProfileSnapshots(users, projectId: activeProjectId)
+            }
+            completion(result)
+        }
+    }
+
+    internal func persistProfileSnapshots(
+        _ snapshots: [String: UserProfileSnapshotPayload],
+        projectId: String
+    ) {
+        guard !snapshots.isEmpty else { return }
+        databaseContainer.write { session in
+            let updated = session.mergeProfileSnapshots(snapshots, projectId: projectId, cache: nil)
+            if !updated.isEmpty {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .ermisUserProfilesDidUpdate, object: self)
+                }
+            }
+        }
     }
 
     func listSentGroupInvites(

@@ -32,6 +32,7 @@ final class DefaultConnectionRecoveryHandler: ConnectionRecoveryHandler {
     private let reconnectionTimerType: Timer.Type
     private var reconnectionStrategy: RetryStrategy
     private var reconnectionTimer: TimerControl?
+    private var heartbeatTimer: RepeatingTimerControl?
     private let keepConnectionAliveInBackground: Bool
 
     // MARK: - Init
@@ -61,6 +62,8 @@ final class DefaultConnectionRecoveryHandler: ConnectionRecoveryHandler {
     deinit {
         unsubscribeFromNotifications()
         cancelReconnectionTimer()
+        stopHeartbeatTimer()
+        extensionLifecycle.setAppState(isReceivingEvents: false)
     }
 }
 
@@ -154,9 +157,11 @@ extension DefaultConnectionRecoveryHandler {
 
         case .connected:
             extensionLifecycle.setAppState(isReceivingEvents: true)
+            startHeartbeatTimer()
             reconnectionStrategy.resetConsecutiveFailures()
 
         case .disconnected:
+            stopHeartbeatTimer()
             extensionLifecycle.setAppState(isReceivingEvents: false)
             scheduleReconnectionTimerIfNeeded()
         case .initialized, .waitingForConnectionId, .disconnecting:
@@ -168,6 +173,23 @@ extension DefaultConnectionRecoveryHandler {
 // MARK: - Disconnection
 
 private extension DefaultConnectionRecoveryHandler {
+    func startHeartbeatTimer() {
+        stopHeartbeatTimer()
+        let timer = reconnectionTimerType.scheduleRepeating(
+            timeInterval: NotificationExtensionLifecycle.heartbeatInterval,
+            queue: .global(qos: .utility)
+        ) { [weak self] in
+            self?.extensionLifecycle.refreshHeartbeat()
+        }
+        timer.resume()
+        heartbeatTimer = timer
+    }
+
+    func stopHeartbeatTimer() {
+        heartbeatTimer?.suspend()
+        heartbeatTimer = nil
+    }
+
     func disconnectIfNeeded() {
         guard canBeDisconnected else { return }
 

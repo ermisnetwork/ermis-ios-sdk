@@ -305,7 +305,10 @@ private extension ChannelListUpdater {
                     queryDTO.channels.removeAll()
                     channels = session.saveChannelList(payload: payload, query: query).compactMap { try? $0.asModel() }
                 } else {
-                    let part = ChannelListPayload(channels: batch.element)
+                    let part = ChannelListPayload(
+                        channels: batch.element,
+                        users: batch.offset == 0 ? payload.users : nil
+                    )
                     channels += session.saveChannelList(payload: part, query: query).compactMap { try? $0.asModel() }
                 }
             }, completion: { error in

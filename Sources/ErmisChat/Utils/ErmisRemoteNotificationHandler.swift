@@ -197,8 +197,7 @@ public class RemoteNotificationHandler {
     }
 
     private func getContent(from payload: String, completion: @escaping (PushNotificationContent) -> Void) {
-        guard let jsonData = payload.data(using: .utf8),
-              let event = try? eventDecoder.decode(from: jsonData) else {
+        guard let jsonData = payload.data(using: .utf8) else {
             completion(PushNotificationContent(type: .unknown, content: content))
             return
         }
@@ -211,6 +210,11 @@ public class RemoteNotificationHandler {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let payloadParentChannelName = ((rawPayload["parent_channel_name"] as? String) ?? (rawChannel?["parent_channel_name"] as? String))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let payloadSenderName = (rawPayload["sender_name"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let payloadSenderAvatar = (rawPayload["sender_avatar"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let payloadIsE2ee = (rawPayload["is_e2ee"] as? Bool) == true
 
         func resolveChannelContext(for channel: Channel?) -> (channelName: String?, parentCid: ChannelId?, parentChannelName: String?) {
             let dbChannelName = channel?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -229,6 +233,63 @@ public class RemoteNotificationHandler {
                 }
             }
             return (resolvedChannelName, resolvedParentCid, resolvedParentName)
+        }
+
+        // Bellboy push payloads simplify `channel` to `{cid, name, image, parent_cid}`, which can fail full
+        // ChannelDetailPayload decoding for channel.created / channel.deleted. Fall back to raw JSON metadata
+        // so NSE always localizes invitation/deletion notifications instead of leaving English APNs fallbacks.
+        guard let event = try? eventDecoder.decode(from: jsonData) else {
+            let rawType = (rawPayload["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawCidString: String? = {
+                if let cid = rawPayload["cid"] as? String, !cid.isEmpty { return cid }
+                if let cid = rawChannel?["cid"] as? String, !cid.isEmpty { return cid }
+                if let chType = rawPayload["channel_type"] as? String,
+                   let chId = rawPayload["channel_id"] as? String,
+                   !chType.isEmpty, !chId.isEmpty {
+                    return "\(chType):\(chId)"
+                }
+                return nil
+            }()
+            let rawCid = rawCidString.flatMap { try? ChannelId(cid: $0) }
+            let dbChannel = rawCid.flatMap { self.getChannel(with: $0) }
+            let channelCtx = resolveChannelContext(for: dbChannel)
+
+            switch rawType {
+            case "channel.created", "notification.invited", "notification.added_to_channel":
+                completion(PushNotificationContent(type: .addedToChannel,
+                                                   cid: rawCid,
+                                                   channel: dbChannel,
+                                                   channelName: channelCtx.channelName,
+                                                   parentChannelName: channelCtx.parentChannelName,
+                                                   parentCid: channelCtx.parentCid,
+                                                   content: content))
+            case "member.added":
+                let addedUserId = (rawPayload["member"] as? [String: Any])?["user_id"] as? String
+                if let currentUserId = self.client.currentUserId,
+                   let addedUserId,
+                   addedUserId != currentUserId {
+                    completion(PushNotificationContent(type: .unknown, cid: rawCid, content: content))
+                } else {
+                    completion(PushNotificationContent(type: .addedToChannel,
+                                                       cid: rawCid,
+                                                       channel: dbChannel,
+                                                       channelName: channelCtx.channelName,
+                                                       parentChannelName: channelCtx.parentChannelName,
+                                                       parentCid: channelCtx.parentCid,
+                                                       content: content))
+                }
+            case "channel.deleted":
+                completion(PushNotificationContent(type: .channelDelete,
+                                                   cid: rawCid,
+                                                   channel: dbChannel,
+                                                   channelName: channelCtx.channelName,
+                                                   parentChannelName: channelCtx.parentChannelName,
+                                                   parentCid: channelCtx.parentCid,
+                                                   content: content))
+            default:
+                completion(PushNotificationContent(type: .unknown, cid: rawCid, content: content))
+            }
+            return
         }
 
         let persistToDatabase = !shouldSkipDatabasePersistence(for: event)
@@ -286,11 +347,13 @@ public class RemoteNotificationHandler {
                                                        isSuppressed: true))
                     return
                 }
-                let isE2ee = isE2eeMessageEvent(payload: event.message, cid: event.cid)
-                // Get user's name first
+                let isE2ee = payloadIsE2ee || isE2eeMessageEvent(payload: event.message, cid: event.cid)
+                // Get user's name first (prefers Bellboy PA4 push payload -> CoreData -> API fallback)
                 getUserInfo(
                     userId: event.user.userId,
                     projectId: event.cid.projectId,
+                    payloadSenderName: payloadSenderName,
+                    payloadSenderAvatar: payloadSenderAvatar,
                     persistToDatabase: persistToDatabase
                 ) { user in
                     if !persistToDatabase {
@@ -345,17 +408,54 @@ public class RemoteNotificationHandler {
                 }
             case let event as NotificationChannelCreatedEventDTO:
                 let channel = getChannel(with: event.channel.cid)
+                let channelCtx = resolveChannelContext(for: channel)
                 completion(.init(type: .addedToChannel,
                                  cid: event.channel.cid,
                                  channel: channel,
+                                 channelName: channelCtx.channelName,
+                                 parentChannelName: channelCtx.parentChannelName,
+                                 parentCid: channelCtx.parentCid,
+                                 event: event,
+                                 content: self.content))
+            case let event as NotificationInvitedEventDTO:
+                let channel = getChannel(with: event.cid)
+                let channelCtx = resolveChannelContext(for: channel)
+                completion(.init(type: .addedToChannel,
+                                 cid: event.cid,
+                                 channel: channel,
+                                 channelName: channelCtx.channelName,
+                                 parentChannelName: channelCtx.parentChannelName,
+                                 parentCid: channelCtx.parentCid,
+                                 event: event,
+                                 content: self.content))
+            case let event as MemberAddedEventDTO:
+                if let currentUserId = self.client.currentUserId, event.member.userId != currentUserId {
+                    completion(PushNotificationContent(type: .unknown,
+                                                       cid: event.cid,
+                                                       event: event,
+                                                       content: self.content))
+                    return
+                }
+                let channel = getChannel(with: event.cid)
+                let channelCtx = resolveChannelContext(for: channel)
+                completion(.init(type: .addedToChannel,
+                                 cid: event.cid,
+                                 channel: channel,
+                                 channelName: channelCtx.channelName,
+                                 parentChannelName: channelCtx.parentChannelName,
+                                 parentCid: channelCtx.parentCid,
                                  event: event,
                                  content: self.content))
             case let event as NotificationChannelDeletedEventDTO:
                 let channel = getChannel(with: event.channel.cid)
+                let channelCtx = resolveChannelContext(for: channel)
 
                 completion(.init(type: .channelDelete,
                                  cid: event.cid,
                                  channel: channel,
+                                 channelName: channelCtx.channelName,
+                                 parentChannelName: channelCtx.parentChannelName,
+                                 parentCid: channelCtx.parentCid,
                                  event: event,
                                  content: self.content))
             case let event as ReactionNewEventDTO:
@@ -376,6 +476,8 @@ public class RemoteNotificationHandler {
                 getUserInfo(
                     userId: event.user.userId,
                     projectId: event.cid.projectId,
+                    payloadSenderName: payloadSenderName,
+                    payloadSenderAvatar: payloadSenderAvatar,
                     persistToDatabase: persistToDatabase
                 ) { user in
                     guard let user else {
@@ -412,6 +514,12 @@ public class RemoteNotificationHandler {
                                      channel: channel,
                                      event: event,
                                      content: content))
+                } else {
+                    completion(.init(type: .unknown,
+                                     cid: event.cid,
+                                     channel: channel,
+                                     event: event,
+                                     content: content))
                 }
             case let event as MemberBannedEventDTO:
                 let channel = getChannel(with: event.cid)
@@ -428,12 +536,19 @@ public class RemoteNotificationHandler {
                                  event: event,
                                  content: content))
             case let event as NotificationInviteAcceptedEventDTO:
+                let fallbackContent = self.content
                 getUserInfo(
                     userId: event.member.userId,
                     projectId: event.cid.projectId,
+                    payloadSenderName: payloadSenderName,
+                    payloadSenderAvatar: payloadSenderAvatar,
                     persistToDatabase: persistToDatabase
                 ) { [weak self] user in
                     guard let self else {
+                        completion(PushNotificationContent(type: .unknown,
+                                                           cid: event.cid,
+                                                           event: event,
+                                                           content: fallbackContent))
                         return
                     }
                     guard let user else {
@@ -466,11 +581,13 @@ public class RemoteNotificationHandler {
                                                        isSuppressed: true))
                     return
                 }
-                let isE2ee = isE2eeMessageEvent(payload: event.message, cid: event.cid)
-                // Get user'name first
+                let isE2ee = payloadIsE2ee || isE2eeMessageEvent(payload: event.message, cid: event.cid)
+                // Get user's name first (prefers Bellboy PA4 push payload -> CoreData -> API fallback)
                 getUserInfo(
                     userId: event.user.userId,
                     projectId: event.cid.projectId,
+                    payloadSenderName: payloadSenderName,
+                    payloadSenderAvatar: payloadSenderAvatar,
                     persistToDatabase: persistToDatabase
                 ) { user in
                     if !persistToDatabase {
@@ -661,38 +778,106 @@ public class RemoteNotificationHandler {
         }
     }
 
+    private func makePayloadUser(
+        userId: String,
+        projectId: String,
+        name: String?,
+        imageURL: URL?,
+        fallback: ChatUser?
+    ) -> ChatUser {
+        ChatUser(
+            id: userId,
+            projectId: projectId,
+            name: name ?? fallback?.name,
+            imageURL: imageURL ?? fallback?.imageURL,
+            phone: fallback?.phone,
+            email: fallback?.email,
+            isOnline: fallback?.isOnline ?? false,
+            isBanned: fallback?.isBanned ?? false,
+            isFlaggedByCurrentUser: fallback?.isFlaggedByCurrentUser ?? false,
+            userRole: fallback?.userRole ?? UserRole(rawValue: "user"),
+            createdAt: fallback?.userCreatedAt,
+            updatedAt: fallback?.userUpdatedAt,
+            deactivatedAt: fallback?.userDeactivatedAt,
+            lastActiveAt: fallback?.lastActiveAt,
+            teams: fallback?.teams ?? [],
+            language: fallback?.language
+        )
+    }
+
     private func getUserInfo(
         userId: String,
         projectId: String,
+        payloadSenderName: String? = nil,
+        payloadSenderAvatar: String? = nil,
         persistToDatabase: Bool = true,
         completion: @escaping (ChatUser?) -> Void
     ) {
+        let resolvedPayloadName = payloadSenderName.flatMap { $0.isEmpty ? nil : $0 }
+        let resolvedPayloadAvatar = payloadSenderAvatar.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+
         let cachedUser: ChatUser? = database.backgroundReadOnlyContext.performAndWait {
-            guard let user = self.database.backgroundReadOnlyContext.user(id: userId, projectId: projectId),
-                  !user.name.isEmptyOrNil else {
+            guard let user = self.database.backgroundReadOnlyContext.user(id: userId, projectId: projectId) else {
                 return nil
             }
             return try? user.asModel()
         }
-        if let cachedUser {
-            completion(cachedUser)
+
+        // Priority 1: Bellboy PA4 server-enriched sender profile in push payload (0 ms network, immune to expired JWT).
+        if let resolvedPayloadName {
+            let user = makePayloadUser(
+                userId: userId,
+                projectId: projectId,
+                name: resolvedPayloadName,
+                imageURL: resolvedPayloadAvatar,
+                fallback: cachedUser
+            )
+            completion(user)
             return
         }
-        // Get user name if don't have in db
+
+        // Priority 2: Local CoreData user cache.
+        if let cachedUser, !(cachedUser.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            if let resolvedPayloadAvatar, cachedUser.imageURL == nil {
+                completion(makePayloadUser(
+                    userId: userId,
+                    projectId: projectId,
+                    name: cachedUser.name,
+                    imageURL: resolvedPayloadAvatar,
+                    fallback: cachedUser
+                ))
+            } else {
+                completion(cachedUser)
+            }
+            return
+        }
+
+        // Priority 3: Network fallback when neither push payload nor local cache has sender name.
         client.apiClient.request(endpoint: .getUserInfo(id: userId, projectId: projectId)) { result in
             switch result {
             case .success(let user):
                 if !persistToDatabase {
-                    completion(self.makeTransientUser(from: user, projectId: projectId))
+                    let transient = self.makeTransientUser(from: user, projectId: projectId)
+                    completion(transient)
                     return
                 }
                 self.database.write { session in
                     let userDto = try? session.saveUser(payload: user, projectId: projectId)
-                    let user = try? userDto?.asModel()
-                    completion(user)
+                    let saved = try? userDto?.asModel()
+                    completion(saved)
                 }
             case .failure:
-                completion(nil)
+                if cachedUser != nil || resolvedPayloadAvatar != nil {
+                    completion(self.makePayloadUser(
+                        userId: userId,
+                        projectId: projectId,
+                        name: cachedUser?.name,
+                        imageURL: resolvedPayloadAvatar,
+                        fallback: cachedUser
+                    ))
+                } else {
+                    completion(nil)
+                }
             }
         }
     }

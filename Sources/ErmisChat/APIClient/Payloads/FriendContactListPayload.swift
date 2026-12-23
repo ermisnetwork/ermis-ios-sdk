@@ -7,14 +7,17 @@ import Foundation
 public class FriendContactListPayload: Decodable {
 
     public let projectUserIds: [String: [FriendContactPayload]]
+    public let users: [String: UserProfileSnapshotPayload]?
 
     enum CodingKeys: String, CodingKey {
         case projectUserIds = "project_id_user_ids"
+        case users
     }
 
     required public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.projectUserIds = try container.decode([String: [FriendContactPayload]].self, forKey: .projectUserIds)
+        self.users = try container.decodeIfPresent([String: UserProfileSnapshotPayload].self, forKey: .users)
     }
 
 }
