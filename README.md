@@ -1375,3 +1375,15 @@ Channel-list profile hydration (2026-11-19): root/topic UI starts the existing b
 
 
 Uhm session readiness (2026-11-20): the complete main root query can opt into `sessionReadinessProjectId` (local-only). Root rows/profile hydration remain independent. E2eRepository uses existing metadata pagination, complete nested non-gated topics and authorized topic enumeration, then continues every eligible scope through its serialized bootstrap/admission/receipt path. `sessionSyncProgress` exposes `isChannelReadiness`, nullable `totalChannels`, verified `readyChannels` and partial/blocked counts separately from legacy job tickets. ErmisChatUI's existing `SessionProgressPresenter` can attach to list/topic/chat hosts; dismissal never cancels work. Model9 adds optional canonical scope/gate metadata; keep a Model9-capable reader for rollback, never reset/downgrade a migrated store. [Canonical implementation, costs and verification gates](../../bellboy/docs/todo/e2ee_mls_lifetime_ownership_recovery_plan.md#2026-11-20--ios-full-session-inventory-and-readiness-progress-480f).
+
+### DirectOwner DM & Stranger Inbox (Model 11 — 2026-12-23)
+
+Direct messages under Bellboy's default `direct_owner` mode include an optional `inbox_bucket` (`"primary" | "stranger"`, default `"primary"`) on every `MemberPayload`.
+
+- **Model & DTO surface:**
+  - `ChannelMember.inboxBucket: String?` and `ChannelMember.isStrangerInboxBucket: Bool` (included in `ChannelMember.isEqual(to:)`).
+  - `Channel.isStrangerInbox: Bool` — `true` iff `isDirectMessageChannel`, own `membership` is not blocked/banned, role is active (not `.pending`/`.skipped`/`.rejected`), and `membership.isStrangerInboxBucket == true`.
+  - When referencing the DM peer against Social Graph APIs (`listFriends`, `listFriendRequests`, `sendFriendRequest`, `listBlockedUsers`, `blockUserGlobal`), always use `channel.directUserMembership?.userId` (raw user ID), **never** `member.id` (which is the CoreData composite `<userId><projectId>` key).
+- **Realtime promotion (`member.updated`):** `MemberEventMiddleware` updates `channel.membership` and marks `ChannelDTO` dirty (`willChangeValue`/`didChangeValue` on `\.updatedAt`) so `ChannelListController`'s `NSFetchedResultsController` immediately moves promoted DMs from the Stranger folder back into the primary list.
+- **CoreData lightweight migration (v10 → v11):** `ErmisChatModel 11.xcdatamodel` adds optional `MemberDTO.inboxBucket: String?`. Keep a Model11-capable reader for rollback; never downgrade or wipe a migrated store.
+- **Host UI contract (`ErmisChannelListViewController` / `ErmisChannelViewController`):** Partition `channel.isStrangerInbox` rows into a pinned Stranger Messages folder above the primary list, exclude them from primary unread & tab-bar badges, and display a top in-chat stranger action banner refreshed on `.ermisFriendRequestsDidChange`, `.ermisFriendsDidChange`, and `.ermisBlockedUsersDidChange`.

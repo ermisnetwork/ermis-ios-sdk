@@ -12,6 +12,7 @@ class MemberDTO: NSManagedObject {
 
     // This value is optional only temprorary until this is fixed https://Ermis.slack.com/archives/CE5N802GP/p1592925726015900
     @NSManaged var channelRoleRaw: String?
+    @NSManaged var inboxBucket: String?
     @NSManaged var memberCreatedAt: DBDate?
     @NSManaged var memberUpdatedAt: DBDate?
 
@@ -141,6 +142,9 @@ extension NSManagedObjectContext {
         if let role = payload.role {
             dto.channelRoleRaw = role.rawValue
         }
+        if let inboxBucket = payload.inboxBucket {
+            dto.inboxBucket = inboxBucket
+        }
 
         dto.memberCreatedAt = payload.createdAt?.bridgeDate
         dto.memberUpdatedAt = payload.updatedAt?.bridgeDate
@@ -217,6 +221,7 @@ extension ChannelMember {
             teams: Set(dto.user.teams),
             language: language,
             memberRole: role,
+            inboxBucket: dto.inboxBucket,
             memberCreatedAt: dto.memberCreatedAt?.bridgeDate,
             memberUpdatedAt: dto.memberUpdatedAt?.bridgeDate,
 //            isInvited: dto.isInvited,

@@ -335,6 +335,17 @@ extension Channel {
         cid.type == .messaging
     }
 
+    /// Returns `true` if this channel is an active, unblocked direct message routed to the `"stranger"` inbox bucket
+    /// for the current user.
+    public var isStrangerInbox: Bool {
+        guard isDirectMessageChannel, let own = membership else { return false }
+        if own.isBlockedFromChannel || own.isBannedFromChannel { return false }
+        if own.memberRole == .pending || own.memberRole == .skipped || own.memberRole == .rejected {
+            return false
+        }
+        return own.isStrangerInboxBucket
+    }
+
     /// Returns direct user role when channel is direct-message channel.
     public var directUserMembership: ChannelMember? {
         guard isDirectMessageChannel else {
