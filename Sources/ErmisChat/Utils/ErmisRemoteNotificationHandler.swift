@@ -197,8 +197,7 @@ public class RemoteNotificationHandler {
     }
 
     private func getContent(from payload: String, completion: @escaping (PushNotificationContent) -> Void) {
-        guard let jsonData = payload.data(using: .utf8),
-              let event = try? eventDecoder.decode(from: jsonData) else {
+        guard let jsonData = payload.data(using: .utf8) else {
             completion(PushNotificationContent(type: .unknown, content: content))
             return
         }
@@ -229,6 +228,63 @@ public class RemoteNotificationHandler {
                 }
             }
             return (resolvedChannelName, resolvedParentCid, resolvedParentName)
+        }
+
+        // Bellboy push payloads simplify `channel` to `{cid, name, image, parent_cid}`, which can fail full
+        // ChannelDetailPayload decoding for channel.created / channel.deleted. Fall back to raw JSON metadata
+        // so NSE always localizes invitation/deletion notifications instead of leaving English APNs fallbacks.
+        guard let event = try? eventDecoder.decode(from: jsonData) else {
+            let rawType = (rawPayload["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawCidString: String? = {
+                if let cid = rawPayload["cid"] as? String, !cid.isEmpty { return cid }
+                if let cid = rawChannel?["cid"] as? String, !cid.isEmpty { return cid }
+                if let chType = rawPayload["channel_type"] as? String,
+                   let chId = rawPayload["channel_id"] as? String,
+                   !chType.isEmpty, !chId.isEmpty {
+                    return "\(chType):\(chId)"
+                }
+                return nil
+            }()
+            let rawCid = rawCidString.flatMap { try? ChannelId(cid: $0) }
+            let dbChannel = rawCid.flatMap { self.getChannel(with: $0) }
+            let channelCtx = resolveChannelContext(for: dbChannel)
+
+            switch rawType {
+            case "channel.created", "notification.invited", "notification.added_to_channel":
+                completion(PushNotificationContent(type: .addedToChannel,
+                                                   cid: rawCid,
+                                                   channel: dbChannel,
+                                                   channelName: channelCtx.channelName,
+                                                   parentChannelName: channelCtx.parentChannelName,
+                                                   parentCid: channelCtx.parentCid,
+                                                   content: content))
+            case "member.added":
+                let addedUserId = (rawPayload["member"] as? [String: Any])?["user_id"] as? String
+                if let currentUserId = self.client.currentUserId,
+                   let addedUserId,
+                   addedUserId != currentUserId {
+                    completion(PushNotificationContent(type: .unknown, cid: rawCid, content: content))
+                } else {
+                    completion(PushNotificationContent(type: .addedToChannel,
+                                                       cid: rawCid,
+                                                       channel: dbChannel,
+                                                       channelName: channelCtx.channelName,
+                                                       parentChannelName: channelCtx.parentChannelName,
+                                                       parentCid: channelCtx.parentCid,
+                                                       content: content))
+                }
+            case "channel.deleted":
+                completion(PushNotificationContent(type: .channelDelete,
+                                                   cid: rawCid,
+                                                   channel: dbChannel,
+                                                   channelName: channelCtx.channelName,
+                                                   parentChannelName: channelCtx.parentChannelName,
+                                                   parentCid: channelCtx.parentCid,
+                                                   content: content))
+            default:
+                completion(PushNotificationContent(type: .unknown, cid: rawCid, content: content))
+            }
+            return
         }
 
         let persistToDatabase = !shouldSkipDatabasePersistence(for: event)
@@ -345,17 +401,54 @@ public class RemoteNotificationHandler {
                 }
             case let event as NotificationChannelCreatedEventDTO:
                 let channel = getChannel(with: event.channel.cid)
+                let channelCtx = resolveChannelContext(for: channel)
                 completion(.init(type: .addedToChannel,
                                  cid: event.channel.cid,
                                  channel: channel,
+                                 channelName: channelCtx.channelName,
+                                 parentChannelName: channelCtx.parentChannelName,
+                                 parentCid: channelCtx.parentCid,
+                                 event: event,
+                                 content: self.content))
+            case let event as NotificationInvitedEventDTO:
+                let channel = getChannel(with: event.cid)
+                let channelCtx = resolveChannelContext(for: channel)
+                completion(.init(type: .addedToChannel,
+                                 cid: event.cid,
+                                 channel: channel,
+                                 channelName: channelCtx.channelName,
+                                 parentChannelName: channelCtx.parentChannelName,
+                                 parentCid: channelCtx.parentCid,
+                                 event: event,
+                                 content: self.content))
+            case let event as MemberAddedEventDTO:
+                if let currentUserId = self.client.currentUserId, event.member.userId != currentUserId {
+                    completion(PushNotificationContent(type: .unknown,
+                                                       cid: event.cid,
+                                                       event: event,
+                                                       content: self.content))
+                    return
+                }
+                let channel = getChannel(with: event.cid)
+                let channelCtx = resolveChannelContext(for: channel)
+                completion(.init(type: .addedToChannel,
+                                 cid: event.cid,
+                                 channel: channel,
+                                 channelName: channelCtx.channelName,
+                                 parentChannelName: channelCtx.parentChannelName,
+                                 parentCid: channelCtx.parentCid,
                                  event: event,
                                  content: self.content))
             case let event as NotificationChannelDeletedEventDTO:
                 let channel = getChannel(with: event.channel.cid)
+                let channelCtx = resolveChannelContext(for: channel)
 
                 completion(.init(type: .channelDelete,
                                  cid: event.cid,
                                  channel: channel,
+                                 channelName: channelCtx.channelName,
+                                 parentChannelName: channelCtx.parentChannelName,
+                                 parentCid: channelCtx.parentCid,
                                  event: event,
                                  content: self.content))
             case let event as ReactionNewEventDTO:
