@@ -17,6 +17,9 @@ struct MemberEventMiddleware: EventMiddleware {
                     channel.members.insert(member)
                     if currentUserId == event.member.userId {
                         channel.membership = member
+                        // Mark ChannelDTO dirty so ChannelListController FRC re-evaluates inbox_bucket/role changes immediately.
+                        channel.willChangeValue(for: \.updatedAt)
+                        channel.didChangeValue(for: \.updatedAt)
                     }
                 }
             case let event as MemberBannedEventDTO:

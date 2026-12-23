@@ -9,6 +9,14 @@ public class ChannelMember: ChatUser {
     /// The role of the user within the channel.
     public let memberRole: MemberRole
 
+    /// Inbox bucket for DM routing (`"primary"` | `"stranger"`).
+    public let inboxBucket: String?
+
+    /// Returns `true` when this membership is routed to the `"stranger"` inbox bucket.
+    public var isStrangerInboxBucket: Bool {
+        inboxBucket?.lowercased() == "stranger"
+    }
+
     /// The date the user was added to the channel.
     public let memberCreatedAt: Date?
 
@@ -71,6 +79,7 @@ public class ChannelMember: ChatUser {
         teams: Set<TeamId>,
         language: TranslationLanguage?,
         memberRole: MemberRole,
+        inboxBucket: String? = nil,
         memberCreatedAt: Date?,
         memberUpdatedAt: Date?,
 //        isInvited: Bool,
@@ -83,6 +92,7 @@ public class ChannelMember: ChatUser {
         muted: Date?
     ) {
         self.memberRole = memberRole
+        self.inboxBucket = inboxBucket
         self.memberCreatedAt = memberCreatedAt
         self.memberUpdatedAt = memberUpdatedAt
         self.inviteAcceptedAt = inviteAcceptedAt
@@ -117,7 +127,10 @@ public class ChannelMember: ChatUser {
     public override func isEqual(to chatUser: ChatUser) -> Bool {
         var result = super.isEqual(to: chatUser)
         if let member = chatUser as? ChannelMember {
-            result = result && muted == member.muted
+            result = result
+                && muted == member.muted
+                && memberRole == member.memberRole
+                && inboxBucket == member.inboxBucket
         }
         return result
     }

@@ -31,6 +31,7 @@ struct MemberPayload: Decodable {
         case user
         case userId = "user_id"
         case role = "channel_role"
+        case inboxBucket = "inbox_bucket"
         case isBanned = "banned"
         case isBlocked = "blocked"
         case isShadowBanned = "shadow_banned"
@@ -46,6 +47,7 @@ struct MemberPayload: Decodable {
     let userId: String
     let user: UserPayload?
     let role: MemberRole?
+    let inboxBucket: String?
     let createdAt: Date?
     let updatedAt: Date?
 
@@ -84,6 +86,7 @@ struct MemberPayload: Decodable {
         user: UserPayload?,
         userId: String,
         role: MemberRole?,
+        inboxBucket: String? = nil,
         createdAt: Date?,
         updatedAt: Date?,
         banExpiresAt: Date? = nil,
@@ -98,6 +101,7 @@ struct MemberPayload: Decodable {
         self.user = user
         self.userId = userId
         self.role = role
+        self.inboxBucket = inboxBucket
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.banExpiresAt = banExpiresAt
@@ -114,6 +118,7 @@ struct MemberPayload: Decodable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         user = try container.decodeIfPresent(UserPayload.self, forKey: .user)
         role = try container.decodeIfPresent(MemberRole.self, forKey: .role)
+        inboxBucket = try container.decodeIfPresent(String.self, forKey: .inboxBucket)
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
         banExpiresAt = try container.decodeIfPresent(Date.self, forKey: .banExpiresAt)

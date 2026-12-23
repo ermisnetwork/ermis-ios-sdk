@@ -1363,3 +1363,15 @@ Additive CoreData Model9 stores optional canonical e2ee_group_id/gate metadata; 
 Owner chose common `ios/ermis-shared-ios` and `ios/ermis-call-ios` develop branches for localization. This workspace SDK's local package path points to `../../../ios/ermis-shared-ios`; the external app references common call directly. Common call uses the same shared source and unchanged ErmisCallNode dependency. Capture the actual shared/call SHA and claim them during future builds; a mutable branch name alone is not artifact provenance. These relative paths require the Ermis workspace layout; this is local owner-approved dependency wiring, not an independent external package release. Existing detached external shared/call worktrees are preserved but unused.
 
 Swift grammar/source/static graph checks do not establish a signed build, migration runtime or physical peer acceptance. Builds/tests/Docker stay paused, no App Store/native promotion. Reuse workspace canonical `docs/todo/internal_external_sync_plan.md`; newly added focused regression tests remain unverified until owner resumes.
+
+### DirectOwner DM & Stranger Inbox (Model 11 — 2026-12-23)
+
+Direct messages under default `direct_owner` mode carry an optional `inbox_bucket` (`"primary" | "stranger"`, default `"primary"`) on every `MemberPayload`.
+
+- **Model & DTO surface:**
+  - `ChannelMember.inboxBucket: String?` and `ChannelMember.isStrangerInboxBucket: Bool` (included in `ChannelMember.isEqual(to:)`).
+  - `Channel.isStrangerInbox: Bool` — `true` iff `isDirectMessageChannel`, own `membership` is not blocked/banned, role is active (not `.pending`/`.skipped`/`.rejected`), and `membership.isStrangerInboxBucket == true`.
+  - When calling Social Graph APIs (`listFriends`, `listFriendRequests`, `sendFriendRequest`, `listBlockedUsers`, `blockUserGlobal`), always pass `channel.directUserMembership?.userId` (raw user ID), **not** `member.id` (composite CoreData key).
+- **Realtime promotion (`member.updated`):** `MemberEventMiddleware` updates `channel.membership` and notifies `ChannelDTO` (`willChangeValue`/`didChangeValue` on `\.updatedAt`) so `ChannelListController`'s `NSFetchedResultsController` immediately moves promoted DMs out of the Stranger folder into the primary list.
+- **CoreData lightweight migration (v10 → v11):** `ErmisChatModel 11.xcdatamodel` adds optional `MemberDTO.inboxBucket: String?`. Rollback requires a Model11-capable reader; never downgrade or reset a migrated store.
+- **Host UI contract (`ErmisChannelListViewController` / `ErmisChannelViewController`):** Group `channel.isStrangerInbox` rows into a pinned Stranger Messages folder, exclude them from primary/tab-bar unread badges, and show an in-chat stranger action banner refreshed on `.ermisFriendRequestsDidChange`, `.ermisFriendsDidChange`, and `.ermisBlockedUsersDidChange`.
