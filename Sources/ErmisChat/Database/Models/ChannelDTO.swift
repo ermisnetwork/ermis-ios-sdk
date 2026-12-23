@@ -323,6 +323,13 @@ extension NSManagedObjectContext {
     ) -> [ChannelDTO] {
         let cache = payload.getPayloadToModelIdMappings(context: self)
 
+        if let users = payload.users, !users.isEmpty {
+            let resolvedProjectId = payload.channels.first?.channel.cid.projectId
+                ?? currentUser?.users.first?.projectId
+                ?? ""
+            mergeProfileSnapshots(users, projectId: resolvedProjectId, cache: cache)
+        }
+
         // The query will be saved during `saveChannel` call
         // but in case this query does not have any channels,
         // the query won't be saved, which will cause any future
@@ -487,6 +494,9 @@ extension NSManagedObjectContext {
         cache: PreWarmedCache?,
         shouldSavePinnedMessage: Bool = false
     ) throws -> ChannelDTO {
+        if let users = payload.users, !users.isEmpty {
+            mergeProfileSnapshots(users, projectId: payload.channel.cid.projectId, cache: cache)
+        }
         let dto = try saveChannel(payload: payload.channel, query: query, cache: cache)
 
         let reads = Set(

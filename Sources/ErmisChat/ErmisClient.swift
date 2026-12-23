@@ -911,6 +911,7 @@ public class ErmisClient {
         activeChannelControllers.removeAllObjects()
         activeChannelListControllers.removeAllObjects()
         databaseContainer.clearBlockedUsers(clearPersistedSnapshot: true)
+        databaseContainer.clearProfileSnapshotVersions()
         clearChannelAttachmentsCaches()
         E2eeAttachmentPreviewCache.shared.clear()
         if case .purgeCurrentUser = localDataPolicy {

@@ -219,6 +219,46 @@ extension NSManagedObjectContext: UserDatabaseSession {
             try saveUser(payload: $0, projectId: projectId, query: query, cache: cache)
         }
     }
+
+    @discardableResult
+    func mergeProfileSnapshots(
+        _ snapshots: [String: UserProfileSnapshotPayload],
+        projectId: String,
+        cache: PreWarmedCache? = nil
+    ) -> [UserDTO] {
+        guard !snapshots.isEmpty else { return [] }
+        var updated: [UserDTO] = []
+        for (rawUserId, snap) in snapshots {
+            let userId = rawUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !userId.isEmpty else { continue }
+            let trimmedName = snap.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validName = (trimmedName?.isEmpty == false) ? trimmedName : nil
+            let trimmedAvatar = snap.avatar?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validAvatarURL = (trimmedAvatar?.isEmpty == false) ? trimmedAvatar.flatMap(URL.init(string:)) : nil
+            guard validName != nil || validAvatarURL != nil else { continue }
+            if let versionStore = profileSnapshotVersionStore,
+               !versionStore.shouldAccept(userId: userId, projectId: projectId, version: snap.v) {
+                continue
+            }
+            let dto = UserDTO.loadOrCreate(id: userId, projectId: projectId, context: self, cache: cache)
+            if dto.projectId.isEmpty && !projectId.isEmpty {
+                dto.projectId = projectId
+            }
+            var changed = false
+            if let validName, dto.name != validName {
+                dto.name = validName
+                changed = true
+            }
+            if let validAvatarURL, dto.imageURL != validAvatarURL {
+                dto.imageURL = validAvatarURL
+                changed = true
+            }
+            if changed {
+                updated.append(dto)
+            }
+        }
+        return updated
+    }
 }
 
 extension UserDTO {

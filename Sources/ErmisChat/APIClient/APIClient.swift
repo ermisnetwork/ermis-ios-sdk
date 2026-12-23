@@ -259,7 +259,7 @@ class APIClient {
             }
             channelMetadataRequests.request(key: key, owner: owner, completion: guarded) { callback in
                 if query.shouldLoadAllChannels && query.pagination.offset == 0 && query.pagination.cursor == nil {
-                    self.requestAllChannelMetadata(query: query, isRecovery: isRecovery, owner: owner, offset: 0, channels: [], seen: [], completion: callback)
+                    self.requestAllChannelMetadata(query: query, isRecovery: isRecovery, owner: owner, offset: 0, channels: [], seen: [], users: [:], completion: callback)
                 } else if isRecovery {
                     self.recoveryRequest(endpoint: .channels(query: query), completion: callback)
                 } else {
@@ -272,6 +272,7 @@ class APIClient {
     private func requestAllChannelMetadata(
         query: ChannelListQuery, isRecovery: Bool, owner: @escaping () throws -> Void, offset: Int,
         channels: [ChannelPayload], seen: Set<ChannelId>,
+        users: [String: UserProfileSnapshotPayload],
         completion: @escaping (Result<ChannelListPayload, Error>) -> Void
     ) {
         do { try owner() } catch { completion(.failure(error)); return }
@@ -287,15 +288,27 @@ class APIClient {
                 }
                 let additions = payload.channels.filter { !seen.contains($0.channel.cid) }
                 let accumulated = channels + additions
+                var mergedUsers = users
+                if let pageUsers = payload.users {
+                    for (uid, snap) in pageUsers {
+                        if let existing = mergedUsers[uid], existing.v > snap.v {
+                            continue
+                        }
+                        mergedUsers[uid] = snap
+                    }
+                }
                 if payload.channels.count < page.pagination.pageSize {
-                    completion(.success(ChannelListPayload(channels: accumulated)))
+                    completion(.success(ChannelListPayload(
+                        channels: accumulated,
+                        users: mergedUsers.isEmpty ? nil : mergedUsers
+                    )))
                 } else if additions.isEmpty {
                     completion(.failure(NSError(domain: "ChannelListPagination", code: 1,
                         userInfo: [NSLocalizedDescriptionKey: "Channel list page made no progress"])))
                 } else {
                     self.requestAllChannelMetadata(query: query, isRecovery: isRecovery, owner: owner,
                         offset: offset + payload.channels.count, channels: accumulated,
-                        seen: seen.union(additions.map { $0.channel.cid }), completion: completion)
+                        seen: seen.union(additions.map { $0.channel.cid }), users: mergedUsers, completion: completion)
                 }
             } catch { completion(.failure(error)) }
         }

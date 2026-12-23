@@ -59,7 +59,20 @@ class UserListUpdater: Worker {
     func getFriendContacts(projectId: String?,
         completion: @escaping (Result<FriendContactListPayload, Error>) -> Void
     ) {
-        apiClient.request(endpoint: .getFriendContacts(projectId: projectId), completion: completion)
+        apiClient.request(endpoint: .getFriendContacts(projectId: projectId)) { [weak self] result in
+            if case let .success(payload) = result, let users = payload.users, !users.isEmpty {
+                let resolvedProjectId = projectId ?? payload.projectUserIds.keys.first ?? ""
+                self?.database.write { session in
+                    let updated = session.mergeProfileSnapshots(users, projectId: resolvedProjectId, cache: nil)
+                    if !updated.isEmpty {
+                        DispatchQueue.main.async {
+                            NotificationCenter.default.post(name: .ermisUserProfilesDidUpdate, object: nil)
+                        }
+                    }
+                }
+            }
+            completion(result)
+        }
     }
 }
 

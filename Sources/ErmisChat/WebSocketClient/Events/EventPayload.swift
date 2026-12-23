@@ -70,6 +70,9 @@ class EventPayload: Decodable {
         case status
         case targetUserId = "target_user_id"
         case canceledBy = "canceled_by"
+        case profileName = "name"
+        case profileAvatar = "avatar"
+        case snapshotVersion = "v"
     }
 
     let eventType: EventType
@@ -135,6 +138,9 @@ class EventPayload: Decodable {
     let targetUserId: String?
     let canceledBy: String?
     let friendRequestMessage: String?
+    let profileName: String?
+    let profileAvatar: String?
+    let snapshotVersion: Int64?
 
     init(
         eventType: EventType,
@@ -197,7 +203,10 @@ class EventPayload: Decodable {
         status: String? = nil,
         targetUserId: String? = nil,
         canceledBy: String? = nil,
-        friendRequestMessage: String? = nil
+        friendRequestMessage: String? = nil,
+        profileName: String? = nil,
+        profileAvatar: String? = nil,
+        snapshotVersion: Int64? = nil
     ) {
         self.eventType = eventType
         self.connectionId = connectionId
@@ -260,6 +269,9 @@ class EventPayload: Decodable {
         self.targetUserId = targetUserId
         self.canceledBy = canceledBy
         self.friendRequestMessage = friendRequestMessage
+        self.profileName = profileName
+        self.profileAvatar = profileAvatar
+        self.snapshotVersion = snapshotVersion
     }
 
     required init(from decoder: Decoder) throws {
@@ -335,6 +347,9 @@ class EventPayload: Decodable {
         status = try container.decodeIfPresent(String.self, forKey: .status)
         targetUserId = try container.decodeIfPresent(String.self, forKey: .targetUserId)
         canceledBy = try container.decodeIfPresent(String.self, forKey: .canceledBy)
+        profileName = try container.decodeIfPresent(String.self, forKey: .profileName)
+        profileAvatar = try container.decodeIfPresent(String.self, forKey: .profileAvatar)
+        snapshotVersion = try container.decodeIfPresent(Int64.self, forKey: .snapshotVersion)
     }
 
     func event() throws -> Event {

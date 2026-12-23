@@ -39,6 +39,10 @@ class CurrentUserUpdater: Worker {
             apiClient.uploadUserAvatar(imageData) { [weak self] result in
                 switch result {
                 case .success(let avatarPayload):
+                    self?.database.profileSnapshotVersionStore.recordLocalUpdate(
+                        userId: currentUserId,
+                        projectId: projectId
+                    )
                     self?.database.write({ (session) in
                         session.currentUser?.user(of: projectId)?.imageURL = URL(string: avatarPayload.avatar)
                     }) { error in
@@ -79,6 +83,10 @@ class CurrentUserUpdater: Worker {
                                                 payload: payload)) { [weak self] result in
             switch result {
             case .success(let userPayload):
+                self?.database.profileSnapshotVersionStore.recordLocalUpdate(
+                    userId: currentUserId,
+                    projectId: projectId
+                )
                 self?.database.write({ session in
                     let userDTO = try session.saveUser(payload: userPayload,
                                                        projectId: projectId)

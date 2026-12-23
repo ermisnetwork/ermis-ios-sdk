@@ -493,7 +493,13 @@ open class TopicListViewController: _ViewController,
     private func getMissingUserIds(of channels: [Channel]) -> [String] {
         var userIds: Set<String> = []
         for channel in channels {
-            userIds = userIds.union(channel.lastActiveMembers.map({ $0.userId }))
+            for member in channel.lastActiveMembers {
+                let trimmedName = member.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !trimmedName.isEmpty && trimmedName.caseInsensitiveCompare(member.userId) != .orderedSame {
+                    continue
+                }
+                userIds.insert(member.userId)
+            }
         }
         userIds = userIds.subtracting(userIdsHasFetchedInfo)
         return Array(userIds)
