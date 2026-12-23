@@ -167,4 +167,39 @@ final class PA4ProfileSnapshotsTests: XCTestCase {
         let blocks = try JSONDecoder.default.decode(ListBlocksPayload.self, from: Data(blocksJSON.utf8))
         XCTAssertEqual(blocks.users?["mallory"]?.name, "Mallory")
     }
+
+    func testLocalProfileUpdatePreventsStaleBellboySnapshotRevert() throws {
+        let database = makeInMemoryDatabase()
+        defer { tearDownDatabase(database) }
+
+        let projectId = "proj-pa4"
+        let selfId = "0xa35db1c776c21ae79567d5d53f6f359b2090f50f"
+        let staleVersion: Int64 = 1_700_000_000_000
+        let localUpdateVersion: Int64 = 1_700_000_005_000
+        let newerRemoteVersion: Int64 = 1_700_000_060_000
+
+        try database.writeAndWait { session in
+            let stale = UserProfileSnapshotPayload(name: "Test Sync", avatar: nil, v: staleVersion)
+            _ = session.mergeProfileSnapshots([selfId: stale], projectId: projectId, cache: nil)
+            XCTAssertEqual(session.user(id: selfId, projectId: projectId)?.name, "Test Sync")
+
+            // Simulate authoritative self update on ermis_end_user
+            database.profileSnapshotVersionStore.recordLocalUpdate(
+                userId: selfId,
+                projectId: projectId,
+                version: localUpdateVersion
+            )
+            let selfUser = try XCTUnwrap(session.user(id: selfId, projectId: projectId))
+            selfUser.name = "Khoa Khều"
+
+            // Subsequent Bellboy contacts/channel snapshot with stale v must NOT revert name
+            _ = session.mergeProfileSnapshots([selfId: stale], projectId: projectId, cache: nil)
+            XCTAssertEqual(session.user(id: selfId, projectId: projectId)?.name, "Khoa Khều")
+
+            // Newer remote snapshot (v > localUpdateVersion) must still apply
+            let remote = UserProfileSnapshotPayload(name: "Khoa Remote", avatar: nil, v: newerRemoteVersion)
+            _ = session.mergeProfileSnapshots([selfId: remote], projectId: projectId, cache: nil)
+            XCTAssertEqual(session.user(id: selfId, projectId: projectId)?.name, "Khoa Remote")
+        }
+    }
 }

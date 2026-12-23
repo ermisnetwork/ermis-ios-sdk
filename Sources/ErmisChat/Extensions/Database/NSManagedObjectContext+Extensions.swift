@@ -76,6 +76,20 @@ final class ProfileSnapshotVersionStore {
         return true
     }
 
+    func recordLocalUpdate(
+        userId: String,
+        projectId: String,
+        version: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        let trimmed = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = "\(projectId)::\(trimmed)"
+        lock.lock()
+        defer { lock.unlock() }
+        let prev = versions[key] ?? 0
+        versions[key] = max(version, prev + 1)
+    }
+
     func clear() {
         lock.lock()
         defer { lock.unlock() }
