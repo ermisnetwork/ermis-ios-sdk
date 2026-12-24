@@ -611,7 +611,7 @@ public enum L10n {
       public static func filterWordsChanged(_ p1: Any) -> String {
         return L10n.tr("Localizable", "message.system.filter-words-changed", String(describing: p1))
       }
-      /// %@ banned from interacting in this group by Group Admin
+      /// %@ has been banned from interacting in this group by Group Admin
       public static func memberBanned(_ p1: Any) -> String {
         return L10n.tr("Localizable", "message.system.member-banned", String(describing: p1))
       }
@@ -639,7 +639,7 @@ public enum L10n {
       public static func memberRemoved(_ p1: Any) -> String {
         return L10n.tr("Localizable", "message.system.member-removed", String(describing: p1))
       }
-      /// %@ unbanned and now can interact in this group
+      /// %@ has been unbanned and can now interact in this group
       public static func memberUnbanned(_ p1: Any) -> String {
         return L10n.tr("Localizable", "message.system.member-unbanned", String(describing: p1))
       }
@@ -691,7 +691,7 @@ public enum L10n {
       public static func userRejectedInvitation(_ p1: Any) -> String {
         return L10n.tr("Localizable", "message.system.user-rejected-invitation", String(describing: p1))
       }
-      /// You banned from interacting in this group by Group Admin
+      /// You have been banned from interacting in this group by Group Admin
       public static var youBanned: String { L10n.tr("Localizable", "message.system.you-banned") }
       /// You removed as the moderator from this group
       public static var youDemoted: String { L10n.tr("Localizable", "message.system.you-demoted") }
@@ -717,7 +717,7 @@ public enum L10n {
       public static var youSetChannelPublic: String { L10n.tr("Localizable", "message.system.you-set-channel-public") }
       /// You truncated all messages of this channel
       public static var youTruncatedMessages: String { L10n.tr("Localizable", "message.system.you-truncated-messages") }
-      /// You unbanned and now can interact in this group
+      /// You have been unbanned and can now interact in this group
       public static var youUnbanned: String { L10n.tr("Localizable", "message.system.you-unbanned") }
       /// You updated member permission of group
       public static var youUpdatedMemberPermission: String { L10n.tr("Localizable", "message.system.you-updated-member-permission") }

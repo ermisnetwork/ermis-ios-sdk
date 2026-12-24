@@ -12199,6 +12199,16 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
+    func hasBlockingDispatchedOutgoingIntent(cid: ChannelId, excludingUuid: String) throws -> Bool {
+        try performMlsMutation(cidString: cid.rawValue) {
+            try self.mlsClient.sendIntentStore().hasBlockingDispatchedIntent(
+                owner: self.mlsClient.sendIntentOwner(),
+                cid: cid.rawValue,
+                excludingUuid: excludingUuid
+            )
+        }
+    }
+
     private func captureSendOwnerFence() throws -> () throws -> Void {
         guard let identity = mlsClient.identity, let user = mlsClient.userId,
               let device = mlsClient.currentDeviceId else { throw MlsSendIntentError.conflict }

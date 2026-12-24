@@ -19,6 +19,7 @@ class MessageRepository {
     let apiClient: APIClient
     let e2eRepository: E2eRepository
     var isNetworkAvailable: () -> Bool = { true }
+    var onOutgoingIntentSettled: ((ChannelId) -> Void)?
     private let reconcileLock = NSLock()
     private var reconciliationWakeInFlight = false
     private var reconciliationWakePending = false
@@ -266,6 +267,14 @@ class MessageRepository {
                 var endpoint: Endpoint<MessagePayload.Boxed>
                 var wasReconcile = false
                 var usedReconcileFallback = false
+                var activeSendRegistered = false
+                let releaseActiveSend: () -> Void = {
+                    guard activeSendRegistered else { return }
+                    activeSendRegistered = false
+                    self.reconcileLock.lock()
+                    self.activeSendMessageIds.remove(messageId.lowercased())
+                    self.reconcileLock.unlock()
+                }
                 do {
                     if let prepared = outgoingIntent {
                         let initialReconcile = prepared.requiresReconcile
@@ -277,6 +286,22 @@ class MessageRepository {
                             completion(.failure(.failedToSendMessage(URLError(.notConnectedToInternet))))
                             return
                         }
+                        if !initialReconcile,
+                           (try? self.e2eRepository.hasBlockingDispatchedOutgoingIntent(cid: cid, excludingUuid: prepared.uuid)) == true {
+                            // Per-channel FIFO barrier: do not let a newer offline `.sealed` send
+                            // jump ahead of an earlier unknown-outcome `.dispatched` predecessor.
+                            e2eeTrace?.info(stage: "fifo_barrier_held_behind_dispatched")
+                            completion(.failure(.failedToSendMessage(URLError(.notConnectedToInternet))))
+                            self.resumeDispatchedIntents()
+                            return
+                        }
+                        // Register activeSendMessageIds BEFORE markOutgoingDispatch writes `.dispatched`
+                        // to disk so a concurrent reconnect wake (`resumeDispatchedIntents`) cannot
+                        // race this initial POST /message with a spurious POST /message/reconcile.
+                        self.reconcileLock.lock()
+                        self.activeSendMessageIds.insert(messageId.lowercased())
+                        self.reconcileLock.unlock()
+                        activeSendRegistered = true
                         var dispatched = try self.e2eRepository.markOutgoingDispatch(prepared)
                         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                         var useReconcileRoute = initialReconcile
@@ -284,7 +309,9 @@ class MessageRepository {
                             if E2eeReconcile503Policy.shouldRetireCanceledAfterUnknown(dispatched, nowMs: nowMs) {
                                 try? self.e2eRepository.rejectUndeliveredOutgoingSend(dispatched)
                                 outgoingIntent = nil
+                                releaseActiveSend()
                                 self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
+                                    self.onOutgoingIntentSettled?(cid)
                                     completion(.failure(.failedToSendMessage(MlsSendIntentError.terminal)))
                                 }
                                 return
@@ -292,7 +319,9 @@ class MessageRepository {
                             if E2eeReconcile503Policy.shouldRetireExhausted(dispatched, nowMs: nowMs) {
                                 try? self.e2eRepository.rejectUndeliveredOutgoingSend(dispatched)
                                 outgoingIntent = nil
+                                releaseActiveSend()
                                 self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
+                                    self.onOutgoingIntentSettled?(cid)
                                     completion(.failure(.failedToSendMessage(MlsSendIntentError.terminal)))
                                 }
                                 return
@@ -332,6 +361,7 @@ class MessageRepository {
                         endpoint = .sendMessage(cid: cid, messagePayload: requestBody)
                     }
                 } catch {
+                    releaseActiveSend()
                     self.markMessageAsFailedToSend(id: messageId, trace: e2eeTrace) {
                         completion(.failure((error as? MessageRepositoryError) ?? .failedToSendMessage(error)))
                     }
@@ -344,13 +374,13 @@ class MessageRepository {
                     ciphertextBytes: requestBody.encryptedData?.count,
                     reusedIntent: requestBody.hasDurableE2eeNetworkIntent
                 )
-                self.reconcileLock.lock()
-                self.activeSendMessageIds.insert(messageId.lowercased())
-                self.reconcileLock.unlock()
-                self.apiClient.request(endpoint: endpoint) {
+                if !activeSendRegistered {
                     self.reconcileLock.lock()
-                    self.activeSendMessageIds.remove(messageId.lowercased())
+                    self.activeSendMessageIds.insert(messageId.lowercased())
                     self.reconcileLock.unlock()
+                    activeSendRegistered = true
+                }
+                self.apiClient.request(endpoint: endpoint) {
                     switch $0 {
                     case let .success(payload):
                         if let intent = outgoingIntent {
@@ -358,6 +388,7 @@ class MessageRepository {
                                 try outgoingSessionFence?()
                                 try self.e2eRepository.validateOutgoingAcceptance(intent, message: payload.message, destination: cid)
                             } catch {
+                                releaseActiveSend()
                                 completion(.failure(.failedToSendMessage(error)))
                                 return
                             }
@@ -387,9 +418,17 @@ class MessageRepository {
                                             )
                                         }
                                     }
+                                    releaseActiveSend()
+                                    if outgoingIntent != nil {
+                                        self.onOutgoingIntentSettled?(cid)
+                                    }
                                     completion(.success(message))
-                                } catch { completion(.failure(.failedToSendMessage(error))) }
+                                } catch {
+                                    releaseActiveSend()
+                                    completion(.failure(.failedToSendMessage(error)))
+                                }
                             case let .failure(error):
+                                releaseActiveSend()
                                 completion(.failure(.failedToSendMessage(error)))
                             }
                         }
@@ -407,6 +446,7 @@ class MessageRepository {
                            let rejection = E2eeMessageEpochStaleRejection.parse(error),
                            let intentEpoch = requestBody.mlsEpoch,
                            rejection.canRebind(intentEpoch: Int64(intentEpoch)) {
+                            releaseActiveSend()
                             e2eeTrace?.info(
                                 stage: "epoch_stale_rebind_accepted",
                                 epoch: UInt64(rejection.currentGroupEpoch),
@@ -432,6 +472,7 @@ class MessageRepository {
                                 }
                             }
                         } else {
+                            var settledTerminally = false
                             if let dispatched = outgoingIntent {
                                 if !wasReconcile, !usedReconcileFallback, error.isInternetOfflineError {
                                     try? self.e2eRepository.revertOfflineUndispatchedIntent(dispatched)
@@ -444,15 +485,18 @@ class MessageRepository {
                                         || E2eeReconcile503Policy.shouldRetireExhausted(updated, nowMs: nowMs) {
                                         try? self.e2eRepository.rejectUndeliveredOutgoingSend(updated)
                                         outgoingIntent = nil
+                                        settledTerminally = true
                                     }
                                 } else if Self.isDeterministicServerNonAcceptance(error, wasReconcile: wasReconcile) {
                                     try? self.e2eRepository.rejectUndeliveredOutgoingSend(dispatched)
                                     outgoingIntent = nil
+                                    settledTerminally = true
                                     if E2eeMessageEpochStaleRejection.parse(error) != nil {
                                         self.e2eRepository.performE2eChannelSync(cid: cid)
                                     }
                                 }
                             }
+                            releaseActiveSend()
                             self.handleSendingMessageError(
                                 error,
                                 messageId: messageId,
@@ -462,7 +506,9 @@ class MessageRepository {
                                     // loading state, then wake the existing read-only owner;
                                     // do not wait for a later unrelated sync or UI Retry.
                                     completion(result)
-                                    if outgoingIntent?.requiresReconcile == true {
+                                    if settledTerminally {
+                                        self?.onOutgoingIntentSettled?(cid)
+                                    } else if outgoingIntent?.requiresReconcile == true {
                                         self?.resumeDispatchedIntents()
                                     }
                                 }
@@ -537,6 +583,7 @@ class MessageRepository {
             if E2eeReconcile503Policy.shouldRetireCanceledAfterUnknown(record, nowMs: nowMs)
                 || E2eeReconcile503Policy.shouldRetireExhausted(record, nowMs: nowMs) {
                 try? self.e2eRepository.rejectUndeliveredOutgoingSend(record)
+                self.onOutgoingIntentSettled?(cid)
                 reconcileNext(rest)
                 return
             }
@@ -580,6 +627,7 @@ class MessageRepository {
                                     subsystems: .mls
                                 )
                             }
+                            self.onOutgoingIntentSettled?(cid)
                         }
                         self.reconcileNext(rest)
                     }
@@ -590,9 +638,11 @@ class MessageRepository {
                         if E2eeReconcile503Policy.shouldRetireCanceledAfterUnknown(updated, nowMs: failNowMs)
                             || E2eeReconcile503Policy.shouldRetireExhausted(updated, nowMs: failNowMs) {
                             try? self.e2eRepository.rejectUndeliveredOutgoingSend(updated)
+                            self.onOutgoingIntentSettled?(cid)
                         }
                     } else if Self.isDeterministicServerNonAcceptance(error, wasReconcile: useReconcileRoute) {
                         try? self.e2eRepository.rejectUndeliveredOutgoingSend(activeRecord)
+                        self.onOutgoingIntentSettled?(cid)
                         if usedFallback && E2eeMessageEpochStaleRejection.parse(error) != nil {
                             self.e2eRepository.performE2eChannelSync(cid: cid)
                         }

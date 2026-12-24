@@ -52,6 +52,23 @@ final class ComposerKeyboardHandlerFocusTests: XCTestCase {
         XCTAssertNil(field.inputView)
     }
 
+    func testBannedAndUnbannedSystemCopyUsesCorrectEnglishGrammar() throws {
+        guard let enPath = Bundle.ermisChatUI.path(forResource: "en", ofType: "lproj"),
+              let enBundle = Bundle(path: enPath) else {
+            XCTFail("Missing en.lproj bundle in ErmisChatUI")
+            return
+        }
+        let youBanned = enBundle.localizedString(forKey: "message.system.you-banned", value: nil, table: "Localizable")
+        let memberBannedFmt = enBundle.localizedString(forKey: "message.system.member-banned", value: nil, table: "Localizable")
+        let youUnbanned = enBundle.localizedString(forKey: "message.system.you-unbanned", value: nil, table: "Localizable")
+        let memberUnbannedFmt = enBundle.localizedString(forKey: "message.system.member-unbanned", value: nil, table: "Localizable")
+
+        XCTAssertEqual(youBanned, "You have been banned from interacting in this group by Group Admin")
+        XCTAssertEqual(String(format: memberBannedFmt, "Alice"), "Alice has been banned from interacting in this group by Group Admin")
+        XCTAssertEqual(youUnbanned, "You have been unbanned and can now interact in this group")
+        XCTAssertEqual(String(format: memberUnbannedFmt, "Alice"), "Alice has been unbanned and can now interact in this group")
+    }
+
     @MainActor
     private func drainMainQueue() {
         let completed = expectation(description: "Queued keyboard callback executed")

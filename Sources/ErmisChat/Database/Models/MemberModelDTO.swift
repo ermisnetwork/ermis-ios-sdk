@@ -109,6 +109,8 @@ extension MemberDTO {
         let request = fetchRequest(id: memberId)
         let new = NSEntityDescription.insertNewObject(into: context, for: request)
         new.id = memberId
+        new.isBanned = false
+        new.isBlocked = false
         return new
     }
 

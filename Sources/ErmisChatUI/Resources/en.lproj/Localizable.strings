@@ -263,13 +263,13 @@
 /// Show when channel member removed.
 "message.system.member-removed" = "%@ removed from this group";
 /// Show when channel member banned.
-"message.system.member-banned" = "%@ banned from interacting in this group by Group Admin";
+"message.system.member-banned" = "%@ has been banned from interacting in this group by Group Admin";
 /// Show when you was banned.
-"message.system.you-banned" = "You banned from interacting in this group by Group Admin";
+"message.system.you-banned" = "You have been banned from interacting in this group by Group Admin";
 /// Show when channel member unbanned.
-"message.system.member-unbanned" = "%@ unbanned and now can interact in this group";
+"message.system.member-unbanned" = "%@ has been unbanned and can now interact in this group";
 /// Show when you was unbanned.
-"message.system.you-unbanned" = "You unbanned and now can interact in this group";
+"message.system.you-unbanned" = "You have been unbanned and can now interact in this group";
 /// Show when channel member promoted.
 "message.system.member-promoted" = "%@ assigned as the moderator for this group";
 /// Show when channel member demoted.

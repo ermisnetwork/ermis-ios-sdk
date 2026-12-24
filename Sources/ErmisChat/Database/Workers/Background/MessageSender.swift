@@ -54,6 +54,10 @@ class MessageSender: Worker {
         self.eventsNotificationCenter = eventsNotificationCenter
         self.internetConnection = internetConnection
         super.init(database: database, apiClient: apiClient)
+        // Wake FIFO-held offline `.sealed` successors as soon as an earlier dispatched intent settles.
+        messageRepository.onOutgoingIntentSettled = { [weak self] _ in
+            self?.rescueOfflineSendingMessages()
+        }
         // We need to initialize the observer synchronously
         _ = observer
 
