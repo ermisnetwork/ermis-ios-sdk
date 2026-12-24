@@ -397,4 +397,54 @@ final class OfflineMessageRecoveryRegressionTests: XCTestCase {
             XCTAssertNil(finalMsg?.localMessageState)
         }
     }
+
+    func testE2eePerChannelFifoBarrierHoldsNewerSealedBehindDispatchedPredecessor() throws {
+        let s = try makeStack(cidString: "team:project:ios017-fifo", mlsEnabled: true)
+        defer { s.cleanup() }
+
+        s.repository.isNetworkAvailable = { true }
+        s.api.isOnline = true
+
+        // Seed msg1 as an earlier `.dispatched` (unknown-outcome) intent for the same cid.
+        let msg1 = UUID().uuidString.lowercased()
+        let msg2 = UUID().uuidString.lowercased()
+        try enqueuePendingMessage(in: s.database, cid: s.cid, id: msg1, text: "weak-predecessor-1", createdAt: Date())
+        try enqueuePendingMessage(in: s.database, cid: s.cid, id: msg2, text: "offline-successor-2", createdAt: Date().addingTimeInterval(1))
+
+        let req1 = MessageRequestBody(id: msg1, user: UserRequestBody(id: "user-1", name: nil, imageURL: nil), text: "weak-predecessor-1")
+        let prepared1 = try s.e2e.prepareOutgoingSend(req1, payload: E2ePayload(text: "weak-predecessor-1", attachments: [], stickerUrl: nil), cid: s.cid)
+        let dispatched1 = try s.e2e.markOutgoingDispatch(prepared1)
+        XCTAssertTrue(dispatched1.requiresReconcile)
+        XCTAssertTrue(try s.e2e.hasBlockingDispatchedOutgoingIntent(cid: s.cid, excludingUuid: msg2))
+        XCTAssertFalse(try s.e2e.hasBlockingDispatchedOutgoingIntent(cid: s.cid, excludingUuid: msg1))
+
+        // Attempting to send newer `.sealed` msg2 while msg1 is `.dispatched` must hold msg2
+        // behind the FIFO barrier (never calling POST /message for msg2 and keeping it `.sealed`).
+        let blockedAttempt = expectation(description: "msg2 held behind FIFO barrier")
+        s.repository.sendMessage(with: msg2) { result in
+            XCTAssertNotNil(result.error)
+            blockedAttempt.fulfill()
+        }
+        wait(for: [blockedAttempt], timeout: 5)
+
+        XCTAssertNil(s.api.acceptedMessages[msg2], "Newer msg2 must not jump ahead of unknown-outcome msg1")
+        let intent2 = try XCTUnwrap(s.e2e.outgoingSendIntent(uuid: msg2))
+        XCTAssertEqual(intent2.phase, .sealed)
+        XCTAssertFalse(intent2.requiresReconcile)
+
+        // Once predecessor msg1 settles (accepted), barrier clears and msg2 delivers via POST /message.
+        try s.e2e.acceptOutgoingSend(dispatched1)
+        XCTAssertFalse(try s.e2e.hasBlockingDispatchedOutgoingIntent(cid: s.cid, excludingUuid: msg2))
+
+        try s.database.writeAndWait { session in
+            session.rescueMessagesStuckInSending()
+        }
+        let delivered2 = expectation(description: "msg2 delivers after msg1 settles")
+        s.repository.sendMessage(with: msg2) { result in
+            XCTAssertNil(result.error)
+            delivered2.fulfill()
+        }
+        wait(for: [delivered2], timeout: 5)
+        XCTAssertNotNil(s.api.acceptedMessages[msg2])
+    }
 }

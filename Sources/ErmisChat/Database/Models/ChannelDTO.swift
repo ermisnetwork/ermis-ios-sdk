@@ -216,7 +216,7 @@ class ChannelDTO: NSManagedObject {
             MemberRole.member.rawValue
         ]
         request.predicate = NSPredicate(
-            format: "mlsEnabled == YES AND deletedAt == nil AND membership != nil AND membership.channelRoleRaw IN %@ AND membership.isBanned == NO AND membership.isBlocked == NO",
+            format: "mlsEnabled == YES AND deletedAt == nil AND membership != nil AND membership.channelRoleRaw IN %@ AND (membership.isBanned == nil OR membership.isBanned == NO) AND (membership.isBlocked == nil OR membership.isBlocked == NO)",
             joinedRoles
         )
         return (try? context.fetch(request)) ?? []

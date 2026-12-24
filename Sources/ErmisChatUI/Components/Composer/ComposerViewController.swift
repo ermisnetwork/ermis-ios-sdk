@@ -1208,6 +1208,10 @@ open class ComposerViewController: _ViewController,
         }
 
         composerDisableView.isHidden = !isDisableComposer
+        if isDisableComposer {
+            composerView.inputMessageView.textView.resignFirstResponder()
+            view.endEditing(true)
+        }
     }
 
     // MARK: - Actions

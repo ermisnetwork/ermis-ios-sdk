@@ -225,6 +225,32 @@ final class MlsSendIntentStore {
         return records
     }
 
+    /// Per-channel head-of-line FIFO barrier: returns true when another intent for `cid`
+    /// is already in an unknown-outcome `.dispatched` / `.canceledDispatched` state so
+    /// newer `.sealed` offline sends never overtake an in-flight/reconciling predecessor.
+    func hasBlockingDispatchedIntent(owner: String, cid: String, excludingUuid: String) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database,
+            "SELECT uuid FROM ermis_send_intents_v1 WHERE owner=? AND phase IN ('dispatched','canceledDispatched')",
+            -1, &statement, nil) == SQLITE_OK else { throw MlsSendIntentError.storage }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, owner, -1, transient) == SQLITE_OK else { throw MlsSendIntentError.storage }
+        let excluded = excludingUuid.lowercased()
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            guard let bytes = sqlite3_column_text(statement, 0) else { throw MlsSendIntentError.storage }
+            let id = String(cString: bytes)
+            if id.lowercased() != excluded, let record = try read(id),
+               record.owner == owner, record.requiresReconcile, record.cid == cid {
+                return true
+            }
+            result = sqlite3_step(statement)
+        }
+        guard result == SQLITE_DONE else { throw MlsSendIntentError.storage }
+        return false
+    }
+
     func pendingRetirements(owner: String, limit: Int = 32) throws -> [MlsSendIntent] {
         lock.lock(); defer { lock.unlock() }
         var statement: OpaquePointer?
