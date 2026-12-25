@@ -26,6 +26,7 @@ final class E2eeRealtimeGapGate<Item> {
     private final class HoldBucket {
         let scopeCid: String
         var pendingBySeq: [UInt64: Item] = [:]
+        var knownSeqs: Set<UInt64> = []
         var cancelTimer: (() -> Void)?
 
         init(scopeCid: String) {
@@ -140,6 +141,63 @@ final class E2eeRealtimeGapGate<Item> {
         return decision
     }
 
+    /// Observes an authoritative server `msg_seq` for an already-known or non-encrypted message
+    /// (e.g. join/leave system notices, own accepted sends, cached WS echoes) WITHOUT skipping
+    /// over missing intermediate messages and WITHOUT dropping the seq when an earlier encrypted
+    /// message is still in flight.
+    @discardableResult
+    func observeKnownSeq(
+        routeCid: String,
+        scopeCid: String,
+        seq: UInt64?
+    ) -> [Item] {
+        guard let seq, seq > 0 else { return [] }
+        var escalatedReason: String?
+        var shouldDelegateContiguous = false
+        lock.lock()
+        observedCidsByScope[scopeCid, default: []].insert(routeCid)
+        if closed || gapLockedScopes.contains(scopeCid) {
+            lock.unlock()
+            return []
+        }
+        if let last = lastContiguousByCid[routeCid] {
+            if seq <= last &+ 1 {
+                shouldDelegateContiguous = true
+            } else {
+                let gap = seq - last
+                if gap <= smallGapMax {
+                    let bucket: HoldBucket
+                    if let existing = holdByCid[routeCid] {
+                        bucket = existing
+                    } else {
+                        bucket = HoldBucket(scopeCid: scopeCid)
+                        holdByCid[routeCid] = bucket
+                    }
+                    bucket.knownSeqs.insert(seq)
+                    if bucket.cancelTimer == nil {
+                        bucket.cancelTimer = scheduleTimeout(reorderHoldInterval) { [weak self] in
+                            self?.onHoldTimerExpired(routeCid: routeCid)
+                        }
+                    }
+                } else {
+                    escalatedReason = "large_gap"
+                    lockAndClearScopeLocked(scopeCid)
+                    largeGapEscalations += 1
+                }
+            }
+        } else {
+            shouldDelegateContiguous = true
+        }
+        lock.unlock()
+        if shouldDelegateContiguous {
+            return recordContiguousSeq(routeCid: routeCid, scopeCid: scopeCid, seq: seq)
+        }
+        if let reason = escalatedReason {
+            onGapEscalated(scopeCid, routeCid, reason)
+        }
+        return []
+    }
+
     /// Records a durably decrypted/verified contiguous sequence and returns any previously held
     /// items that now form an immediately contiguous run `[seq + 1, seq + 2, ...]` so the caller
     /// can drain them sequentially with zero HTTP `/sync`.
@@ -161,24 +219,36 @@ final class E2eeRealtimeGapGate<Item> {
             lastContiguousByCid[routeCid] = seq
         }
         guard let bucket = holdByCid[routeCid] else { return [] }
-        let current = lastContiguousByCid[routeCid] ?? seq
+        var current = lastContiguousByCid[routeCid] ?? seq
         for heldSeq in Array(bucket.pendingBySeq.keys) where heldSeq <= current {
             bucket.pendingBySeq.removeValue(forKey: heldSeq)
         }
+        bucket.knownSeqs = bucket.knownSeqs.filter { $0 > current }
         var drained: [Item] = []
-        var nextExpected = current &+ 1
-        while let readyItem = bucket.pendingBySeq.removeValue(forKey: nextExpected) {
-            drained.append(readyItem)
-            nextExpected &+= 1
+        var progressed = false
+        while true {
+            let nextExpected = current &+ 1
+            if let readyItem = bucket.pendingBySeq.removeValue(forKey: nextExpected) {
+                bucket.knownSeqs.remove(nextExpected)
+                drained.append(readyItem)
+                current = nextExpected
+                progressed = true
+            } else if drained.isEmpty, bucket.knownSeqs.remove(nextExpected) != nil {
+                current = nextExpected
+                lastContiguousByCid[routeCid] = current
+                progressed = true
+            } else {
+                break
+            }
         }
         if !drained.isEmpty {
             microReorderHits += 1
         }
-        if bucket.pendingBySeq.isEmpty {
+        if bucket.pendingBySeq.isEmpty && bucket.knownSeqs.isEmpty {
             bucket.cancelTimer?()
             bucket.cancelTimer = nil
             holdByCid.removeValue(forKey: routeCid)
-        } else if !drained.isEmpty {
+        } else if progressed {
             bucket.cancelTimer?()
             bucket.cancelTimer = scheduleTimeout(reorderHoldInterval) { [weak self] in
                 self?.onHoldTimerExpired(routeCid: routeCid)
@@ -245,7 +315,7 @@ final class E2eeRealtimeGapGate<Item> {
         lock.lock()
         if !closed, let bucket = holdByCid[routeCid] {
             bucket.cancelTimer = nil
-            if bucket.pendingBySeq.isEmpty {
+            if bucket.pendingBySeq.isEmpty && bucket.knownSeqs.isEmpty {
                 holdByCid.removeValue(forKey: routeCid)
             } else {
                 reorderTimeouts += 1

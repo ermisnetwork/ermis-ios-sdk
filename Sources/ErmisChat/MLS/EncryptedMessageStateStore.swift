@@ -54,4 +54,16 @@ final class EncryptedMessageStateStore {
             NotificationCenter.default.post(name: EncryptedMessageState.didChange, object: self, userInfo: ["key": key])
         }
     }
+
+    func clearScope(_ cid: String) {
+        lock.lock()
+        let removedKeys = order.filter { $0.cid == cid }
+        if !removedKeys.isEmpty {
+            for key in removedKeys {
+                states.removeValue(forKey: key)
+            }
+            order.removeAll { $0.cid == cid }
+        }
+        lock.unlock()
+    }
 }

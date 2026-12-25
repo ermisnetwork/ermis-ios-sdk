@@ -631,6 +631,7 @@ class ChannelUpdater: Worker {
     ) {
         if isMlsEnabled {
             if isSelfLeave {
+                let leftRequestedAt = Date()
                 let body = LeaveChannelRequestBody(removeMembers: Array(userIds), selfRemove: true)
                 log.info("mls_self_leave stage=request cid=\(cid.rawValue)", subsystems: .mls)
                 apiClient.request(endpoint: .removeMembers(cid: cid, userIds: userIds, mlsBody: body)) { [weak self] result in
@@ -638,8 +639,14 @@ class ChannelUpdater: Worker {
                     do {
                         _ = try result.get()
                         log.info("mls_self_leave stage=ack cid=\(cid.rawValue)", subsystems: .mls)
-                        try self.e2eRepository.deleteGroup(cid: cid.rawValue)
-                        log.info("mls_self_leave stage=group_deleted cid=\(cid.rawValue)", subsystems: .mls)
+                        let deleted = try self.e2eRepository.deleteGroupIfNotSuperseded(
+                            cid: cid.rawValue,
+                            removedAt: leftRequestedAt
+                        )
+                        log.info(
+                            "mls_self_leave stage=\(deleted ? "group_deleted" : "skipped_superseded") cid=\(cid.rawValue)",
+                            subsystems: .mls
+                        )
                         completion?(nil)
                     } catch {
                         log.info("mls_self_leave stage=failed cid=\(cid.rawValue)", subsystems: .mls)

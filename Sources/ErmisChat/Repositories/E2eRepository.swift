@@ -566,6 +566,7 @@ enum E2eeApplicationReplayRecovery {
         }
         switch mlsError {
         case .MessageAlreadyConsumed,
+             .CannotDecryptOwnMessage,
              .TooDistantInThePast,
              .NoPastEpochData:
             return cachedCiphertextHash == Data(SHA256.hash(data: ciphertext))
@@ -2285,12 +2286,17 @@ class E2eRepository: EventsControllerDelegate {
         let scope = mlsGroupCid(for: cid)
         guard let encryptedData = message.encryptedData else {
             // Only system messages (which carry no MLS ciphertext) may advance the contiguous
-            // `msg_seq` anchor without decryption. Slim E2EE notifications (`encryptedData == nil`
-            // for `.regular` messages) must NOT mask a dropped realtime ciphertext frame.
-            if message.type == .system,
-               let seq = canonicalMessageSequence,
-               !hasRealtimeMsgSeqGap(seq, cid: cid) {
-                recordRealtimeContiguousMsgSeq(seq, cid: cid, scope: scope)
+            // `msg_seq` anchor without decryption. Enqueue on the scope's serialized queue so
+            // system notices ("A joined", "B left") execute in exact FIFO order behind earlier
+            // encrypted messages instead of dropping their seq on the WS thread.
+            if message.type == .system, let seq = canonicalMessageSequence {
+                let assertOwner = captureRetainedHistoryOwner()
+                let op = BlockOperation { [weak self] in
+                    guard let self, (try? assertOwner()) != nil else { return }
+                    self.observeRealtimeKnownMsgSeq(seq, cid: cid, scope: scope)
+                }
+                op.queuePriority = .high
+                enqueueGroupOperation(op, cidString: scope.rawValue)
             }
             return
         }
@@ -2303,8 +2309,14 @@ class E2eRepository: EventsControllerDelegate {
             isSentByCurrentUser: message.isSentByCurrentUser,
             hasCachedPlaintext: message.decryptedMessage != nil
         ) {
-            if let seq = canonicalMessageSequence, !hasRealtimeMsgSeqGap(seq, cid: cid) {
-                recordRealtimeContiguousMsgSeq(seq, cid: cid, scope: scope)
+            if let seq = canonicalMessageSequence {
+                let assertOwner = captureRetainedHistoryOwner()
+                let op = BlockOperation { [weak self] in
+                    guard let self, (try? assertOwner()) != nil else { return }
+                    self.observeRealtimeKnownMsgSeq(seq, cid: cid, scope: scope)
+                }
+                op.queuePriority = .high
+                enqueueGroupOperation(op, cidString: scope.rawValue)
             }
             log.debug(
                 "[MLS] state=realtime_decrypt_skipped reason=own_echo_with_cache",
@@ -2497,6 +2509,50 @@ class E2eRepository: EventsControllerDelegate {
         return seq > last + 1
     }
 
+    private func observeRealtimeKnownMsgSeq(_ seq: UInt64?, cid: ChannelId, scope: ChannelId) {
+        guard let seq, seq > 0 else { return }
+        let drained = realtimeGapGate.observeKnownSeq(
+            routeCid: cid.rawValue,
+            scopeCid: scope.rawValue,
+            seq: seq
+        )
+        if let contiguous = realtimeGapGate.lastContiguousSeq(for: cid.rawValue) {
+            syncLock.lock()
+            if let existing = realtimeContiguousMsgSeqByCid[cid.rawValue] {
+                if contiguous > existing {
+                    realtimeContiguousMsgSeqByCid[cid.rawValue] = contiguous
+                }
+            } else {
+                realtimeContiguousMsgSeqByCid[cid.rawValue] = contiguous
+            }
+            realtimeObservedCidsByScope[scope.rawValue, default: []].insert(cid.rawValue)
+            syncLock.unlock()
+        }
+        if !drained.isEmpty {
+            let assertOwner = captureRetainedHistoryOwner()
+            for held in drained {
+                let op = BlockOperation { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try assertOwner()
+                        try self.receiveStoredRealtimeApplication(
+                            messageId: held.messageId,
+                            encryptedData: held.encryptedData,
+                            cid: held.cid,
+                            canonicalMessageSequence: held.seq,
+                            assertOwner: assertOwner
+                        )
+                    } catch {
+                        log.error("[MLS] state=realtime_reorder_drain_failed action=retain_ciphertext "
+                            + PrivacySafeLogMetadata.errorFields(error), subsystems: .mls)
+                    }
+                }
+                op.queuePriority = .high
+                enqueueGroupOperation(op, cidString: scope.rawValue)
+            }
+        }
+    }
+
     private func recordRealtimeContiguousMsgSeq(_ seq: UInt64?, cid: ChannelId, scope: ChannelId) {
         guard let seq, seq > 0 else { return }
         syncLock.lock()
@@ -2595,9 +2651,11 @@ class E2eRepository: EventsControllerDelegate {
         for rawCid in cids {
             realtimeGapGate.clearRoute(rawCid)
             realtimeGapGate.clearScope(rawCid)
+            database.persistentStoreCoordinator.encryptedMessageStates.clearScope(rawCid)
         }
         if let scope {
             realtimeGapGate.clearScope(scope)
+            database.persistentStoreCoordinator.encryptedMessageStates.clearScope(scope)
         }
     }
 
@@ -12464,9 +12522,7 @@ class E2eRepository: EventsControllerDelegate {
                 guard parent == message.forwardParentCid else { throw MlsSendIntentError.conflict }
             }
             let scope = (try? ChannelId(cid: intent.cid)) ?? self.mlsGroupCid(for: destination)
-            if !self.hasRealtimeMsgSeqGap(message.canonicalMessageSequence, cid: destination) {
-                self.recordRealtimeContiguousMsgSeq(message.canonicalMessageSequence, cid: destination, scope: scope)
-            }
+            self.observeRealtimeKnownMsgSeq(message.canonicalMessageSequence, cid: destination, scope: scope)
         }
     }
 
@@ -13012,6 +13068,54 @@ class E2eRepository: EventsControllerDelegate {
         durableApplyLock.unlock()
     }
     
+    static func shouldSkipSelfLeaveDelete(
+        joinedAt: Date?,
+        memberCreatedAt: Date?,
+        isJoinedOrPending: Bool,
+        removedAt: Date
+    ) -> Bool {
+        if let joinedAt, joinedAt > removedAt {
+            return true
+        }
+        return hasNewerActiveMembership(
+            memberCreatedAt: memberCreatedAt,
+            isJoined: isJoinedOrPending,
+            removedAt: removedAt
+        )
+    }
+
+    /// Retires local MLS state for an HTTP self-leave callback ONLY if a newer membership/Welcome
+    /// join has not already superseded [removedAt], preventing late HTTP leave callbacks in rapid
+    /// leave -> rejoin loops from wiping the newly joined MLS group.
+    @discardableResult
+    public func deleteGroupIfNotSuperseded(cid: String, removedAt: Date) throws -> Bool {
+        if let channelId = try? ChannelId(cid: cid) {
+            var shouldSkip = false
+            e2eReadContext.performAndWait {
+                let channel = ChannelDTO.load(cid: channelId, context: e2eReadContext)
+                let joinedAt = channel?.mlsGroupJoinedAt?.bridgeDate
+                let selfMember = channel?.membership.flatMap { member -> MemberDTO? in
+                    guard let uid = mlsClient.userId else { return member }
+                    return member.user.userId == uid ? member : nil
+                } ?? channel?.members.first(where: { $0.user.userId == mlsClient.userId })
+                let isJoinedOrPending = selfMember.map {
+                    $0.isJoined || $0.channelRoleRaw == MemberRole.pending.rawValue
+                } ?? false
+                shouldSkip = Self.shouldSkipSelfLeaveDelete(
+                    joinedAt: joinedAt,
+                    memberCreatedAt: selfMember?.memberCreatedAt?.bridgeDate,
+                    isJoinedOrPending: isJoinedOrPending,
+                    removedAt: removedAt
+                )
+            }
+            if shouldSkip {
+                return false
+            }
+        }
+        try deleteGroup(cid: cid)
+        return true
+    }
+
     public func deleteGroup(cid: String) throws {
         try performMlsMutation(cidString: cid) {
             try self.mlsClient.deleteGroup(cid: cid)
