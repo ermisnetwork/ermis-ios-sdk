@@ -273,6 +273,8 @@ open class ComposerViewController: _ViewController,
                                    ComposerBlockedViewDelegate,
                                    ComposerGuestViewDelegate {
     
+    private var restrictedUnlockWorkItem: DispatchWorkItem?
+
     /// The content of the composer.
     public struct Content {
         /// The text of the input text view.
@@ -1177,14 +1179,19 @@ open class ComposerViewController: _ViewController,
     }
 
     open func updateComposerDisableView() {
-        let isBanned = channelController?.channel?.membership?.isBannedFromChannel == true
-        let isBlocked = channelController?.channel?.isBlocked == true
-        let isGuest = channelController?.channel?.isGuess == true
-        let isDirectChannel = channelController?.channel?.isDirectMessageChannel == true
-        let isDisableComposer = isBanned || (isBlocked && isDirectChannel) || isGuest
+        restrictedUnlockWorkItem?.cancel()
+        restrictedUnlockWorkItem = nil
 
-        if isBlocked {
-            let directUserName = channelController?.channel?.directUserMembership?.displayName ?? ""
+        let channel = channelController?.channel
+        let isBanned = channel?.isCurrentUserBanned == true
+        let activeRestricted = !isBanned ? channel?.activeRestrictedMembership : nil
+        let isBlocked = channel?.isBlocked == true
+        let isGuest = channel?.isGuess == true
+        let isDirectChannel = channel?.isDirectMessageChannel == true
+        let isDisableComposer = isBanned || activeRestricted != nil || (isBlocked && isDirectChannel) || isGuest
+
+        if isBlocked && isDirectChannel {
+            let directUserName = channel?.directUserMembership?.displayName ?? ""
             if let composerBlockedView = composerDisableView.subviews.first as? ComposerBlockedView {
                 composerBlockedView.content = directUserName
             } else {
@@ -1198,6 +1205,37 @@ open class ComposerViewController: _ViewController,
             if composerDisableView.subviews.first as? ComposerBannedView == nil {
                 composerDisableView.subviews.forEach { $0.removeFromSuperview() }
                 composerDisableView.embed(composerBannedView)
+            }
+            if let bannedView = composerBannedView as? ComposerBannedView {
+                bannedView.style = .banned
+                bannedView.messageText = L10n.ui("ui.you-have-been-banned-from-interacting-in-this-channe")
+                bannedView.subtitleText = L10n.ui("ui.composer.banned-subtitle")
+            }
+        } else if let restrictedMember = activeRestricted {
+            if composerDisableView.subviews.first as? ComposerBannedView == nil {
+                composerDisableView.subviews.forEach { $0.removeFromSuperview() }
+                composerDisableView.embed(composerBannedView)
+            }
+            if let bannedView = composerBannedView as? ComposerBannedView {
+                bannedView.style = .restricted
+                bannedView.subtitleText = L10n.ui("ui.composer.restricted-subtitle")
+                if restrictedMember.isRestrictedPermanent || restrictedMember.restrictedUntil == nil {
+                    bannedView.messageText = L10n.ui("ui.composer.restricted-forever")
+                } else if let until = restrictedMember.restrictedUntil {
+                    let formatter = DateFormatter()
+                    formatter.dateStyle = .short
+                    formatter.timeStyle = .short
+                    let formatted = formatter.string(from: until)
+                    bannedView.messageText = L10n.ui("ui.composer.restricted-until", formatted)
+                    let delay = until.timeIntervalSinceNow
+                    if delay > 0 && delay < 86400 * 30 {
+                        let workItem = DispatchWorkItem { [weak self] in
+                            self?.updateComposerDisableView()
+                        }
+                        restrictedUnlockWorkItem = workItem
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.25, execute: workItem)
+                    }
+                }
             }
         } else if isGuest {
             if composerDisableView.subviews.first as? ComposerGuestView == nil {

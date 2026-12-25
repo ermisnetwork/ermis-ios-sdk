@@ -180,6 +180,9 @@ class DefaultSystemMessageFormatter: SystemMessageFormatter {
             let provided = Theme.default.localizationProvider(key, "Localizable")
             let format = provided == key ? Bundle.ermisChatUI.localizedString(forKey: key, value: nil, table: "Localizable") : provided
             return String(format: format, locale: Locale.current, arguments: [name, question])
+        case .e2eeEnabled(let userId):
+            let name = userName(of: userId, in: channel)
+            return L10n.ui("message.system.e2ee-enabled", name)
         case .unknown(let text):
             return text
         @unknown default:

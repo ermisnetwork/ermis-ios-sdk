@@ -53,6 +53,7 @@ class EventPayload: Decodable {
         case generation
         case mlsProtocol = "protocol_data"
         case mlsEnabled = "mls_enabled"
+        case mlsEvicted = "mls_evicted"
         case selfRemove = "self_remove"
         case requestId = "request_id"
         case minimumEpoch = "minimum_epoch"
@@ -120,6 +121,7 @@ class EventPayload: Decodable {
     let mlsProtocol: MLSProtocolMessagePayload?
     var mlsSyncEnvelope: E2eSyncEventEnvelope?
     let mlsEnabled: Bool?
+    let mlsEvicted: Bool?
     let selfRemove: Bool?
     let requestId: String?
     let minimumEpoch: Int?
@@ -186,6 +188,7 @@ class EventPayload: Decodable {
         generation: Int? = nil,
         mlsProtocol: MLSProtocolMessagePayload? = nil,
         mlsEnabled: Bool? = nil,
+        mlsEvicted: Bool? = nil,
         selfRemove: Bool? = nil,
         requestId: String? = nil,
         minimumEpoch: Int? = nil,
@@ -251,6 +254,7 @@ class EventPayload: Decodable {
         self.generation = generation
         self.mlsProtocol = mlsProtocol
         self.mlsEnabled = mlsEnabled
+        self.mlsEvicted = mlsEvicted
         self.selfRemove = selfRemove
         self.requestId = requestId
         self.minimumEpoch = minimumEpoch
@@ -330,6 +334,7 @@ class EventPayload: Decodable {
             mlsSyncEnvelope = try? E2eSyncEventEnvelope.realtimeProtocol(from: RawJSON(from: decoder))
         }
         mlsEnabled = try container.decodeIfPresent(Bool.self, forKey: .mlsEnabled)
+        mlsEvicted = try container.decodeIfPresent(Bool.self, forKey: .mlsEvicted)
         selfRemove = try container.decodeIfPresent(Bool.self, forKey: .selfRemove)
         requestId = try container.decodeIfPresent(String.self, forKey: .requestId)
         minimumEpoch = try container.decodeIfPresent(Int.self, forKey: .minimumEpoch)

@@ -463,18 +463,44 @@ public struct ChannelCapability: RawRepresentable, ExpressibleByStringLiteral, H
 }
 
 public extension Channel {
-    
+
+    /// `true` if the current user is banned in this channel or its parent channel.
+    var isCurrentUserBanned: Bool {
+        membership?.isBannedFromChannel == true || parent?.membership?.isBannedFromChannel == true
+    }
+
+    /// Returns the active restricted membership (on this channel or its parent) if Group Admin Mute (M2) is active.
+    var activeRestrictedMembership: ChannelMember? {
+        if let membership, membership.isActivelyRestricted {
+            return membership
+        }
+        if let parentMembership = parent?.membership, parentMembership.isActivelyRestricted {
+            return parentMembership
+        }
+        return nil
+    }
+
+    /// `true` if the current user is currently restricted (Group Admin Mute, M2).
+    var isCurrentUserRestricted: Bool {
+        !isCurrentUserBanned && activeRestrictedMembership != nil
+    }
+
+    private var isWriteBlockedByModeration: Bool {
+        isCurrentUserBanned || isCurrentUserRestricted
+    }
+
     var isAdminInTopic: Bool {
         membership?.memberRole == .owner
     }
     /// Can the current user delete own messages from the channel.
+    /// Allowed while restricted (Discord Time Out model); denied when banned.
     var canDeleteOwnMessage: Bool {
-        (membership != nil && memberCapabilities.contains(.deleteOwnMessage)) || membership?.memberRole != .member
+        !isCurrentUserBanned && ((membership != nil && memberCapabilities.contains(.deleteOwnMessage)) || membership?.memberRole != .member)
     }
 
     /// Can the current user quote a message in this channel.
     var canQuoteMessage: Bool {
-        membership != nil && memberCapabilities.contains(.quoteMessage)
+        !isWriteBlockedByModeration && membership != nil && memberCapabilities.contains(.quoteMessage)
     }
 
     /// Can the current user use message search in this channel.
@@ -484,52 +510,52 @@ public extension Channel {
 
     /// Can the current user send a message in this channel.
     var canSendMessage: Bool {
-        (membership != nil && memberCapabilities.contains(.sendMessage)) || membership?.memberRole != .member
+        !isWriteBlockedByModeration && ((membership != nil && memberCapabilities.contains(.sendMessage)) || membership?.memberRole != .member)
     }
 
     /// Can the current user send reactions in this channel.
     var canSendReaction: Bool {
-        (membership != nil && memberCapabilities.contains(.sendReaction)) || membership?.isModerator == true
+        !isWriteBlockedByModeration && ((membership != nil && memberCapabilities.contains(.sendReaction)) || membership?.isModerator == true)
     }
 
     /// Can the current user thread reply to a message in this channel.
     var canSendReply: Bool {
-        membership != nil && memberCapabilities.contains(.sendReply)
+        !isWriteBlockedByModeration && membership != nil && memberCapabilities.contains(.sendReply)
     }
 
     /// Can the current user send and receive typing events in this channel.
     var canSendTypingEvents: Bool {
-        membership != nil && memberCapabilities.contains(.sendTypingEvents)
+        !isWriteBlockedByModeration && membership != nil && memberCapabilities.contains(.sendTypingEvents)
     }
 
     /// Can the current user update own messages in this channel.
     var canUpdateOwnMessage: Bool {
-        (membership != nil && memberCapabilities.contains(.updateOwnMessage)) || membership?.isModerator == true
+        !isWriteBlockedByModeration && ((membership != nil && memberCapabilities.contains(.updateOwnMessage)) || membership?.isModerator == true)
     }
 
     /// Can the current user upload message attachments in this channel.
     var canUploadFile: Bool {
-        membership != nil && memberCapabilities.contains(.uploadFile)
+        !isWriteBlockedByModeration && membership != nil && memberCapabilities.contains(.uploadFile)
     }
 
     /// Can the current user join a call in this channel.
     var canJoinCall: Bool {
-        membership != nil && memberCapabilities.contains(.joinCall)
+        !isWriteBlockedByModeration && membership != nil && memberCapabilities.contains(.joinCall)
     }
 
     /// Can the current user create a call in this channel.
     var canCreateCall: Bool {
-        membership != nil && memberCapabilities.contains(.createCall)
+        !isWriteBlockedByModeration && membership != nil && memberCapabilities.contains(.createCall)
     }
 
     /// Can text message containt link.
     var canSendLink: Bool {
-        (membership != nil && memberCapabilities.contains(.sendLinks)) || membership?.isModerator == true
+        !isWriteBlockedByModeration && ((membership != nil && memberCapabilities.contains(.sendLinks)) || membership?.isModerator == true)
     }
 
     /// Can pin the message in this channel.
     var canPinMessage: Bool {
-        membership != nil && memberCapabilities.contains(.pinMessage)
+        !isWriteBlockedByModeration && membership != nil && memberCapabilities.contains(.pinMessage)
     }
 
     /// Whether this channel resolves to an MLS group. Topics inherit the parent channel flag.

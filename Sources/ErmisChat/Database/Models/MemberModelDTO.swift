@@ -20,6 +20,9 @@ class MemberDTO: NSManagedObject {
     @NSManaged var isBanned: Bool
     @NSManaged var isBlocked: Bool
     @NSManaged var isShadowBanned: Bool
+    @NSManaged var isRestricted: Bool
+    @NSManaged var isRestrictedPermanent: Bool
+    @NSManaged var restrictedUntil: DBDate?
     @NSManaged var muted: DBDate?
 
     @NSManaged var inviteAcceptedAt: DBDate?
@@ -111,6 +114,8 @@ extension MemberDTO {
         new.id = memberId
         new.isBanned = false
         new.isBlocked = false
+        new.isRestricted = false
+        new.isRestrictedPermanent = false
         return new
     }
 
@@ -161,6 +166,15 @@ extension NSManagedObjectContext {
 
         if let isShadowBanned = payload.isShadowBanned {
             dto.isShadowBanned = isShadowBanned
+        }
+        if let isRestricted = payload.isRestricted {
+            dto.isRestricted = isRestricted
+        }
+        if let isRestrictedPermanent = payload.isRestrictedPermanent {
+            dto.isRestrictedPermanent = isRestrictedPermanent
+        }
+        if payload.isRestricted != nil || payload.restrictedUntil != nil || payload.isRestrictedPermanent != nil {
+            dto.restrictedUntil = payload.restrictedUntil?.bridgeDate
         }
         dto.banExpiresAt = payload.banExpiresAt?.bridgeDate
 //        dto.isInvited = payload.isInvited ?? false
@@ -233,7 +247,10 @@ extension ChannelMember {
             isBlockedFromChannel: dto.isBlocked,
             banExpiresAt: dto.banExpiresAt?.bridgeDate,
             isShadowBannedFromChannel: dto.isShadowBanned,
-            muted: dto.muted?.bridgeDate
+            muted: dto.muted?.bridgeDate,
+            isRestrictedFromChannel: dto.isRestricted,
+            restrictedUntil: dto.restrictedUntil?.bridgeDate,
+            isRestrictedPermanent: dto.isRestrictedPermanent
         )
     }
 }

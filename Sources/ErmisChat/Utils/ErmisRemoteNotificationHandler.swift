@@ -63,6 +63,8 @@ public struct PushNotificationContent {
     public var event: Event?
     public var content: UNNotificationContent
     public var isSuppressed: Bool
+    public var restrictedUntil: Date?
+    public var isRestrictedPermanent: Bool
 
     public init(
         type: PushNotificationContentType = .addedToChannel,
@@ -77,7 +79,9 @@ public struct PushNotificationContent {
         reactionType: MessageReactionType? = nil,
         event: Event? = nil,
         content: UNNotificationContent,
-        isSuppressed: Bool = false
+        isSuppressed: Bool = false,
+        restrictedUntil: Date? = nil,
+        isRestrictedPermanent: Bool = false
     ) {
         self.type = type
         self.cid = cid
@@ -92,6 +96,8 @@ public struct PushNotificationContent {
         self.event = event
         self.content = content
         self.isSuppressed = isSuppressed
+        self.restrictedUntil = restrictedUntil
+        self.isRestrictedPermanent = isRestrictedPermanent
     }
 }
 
@@ -104,6 +110,9 @@ public enum PushNotificationContentType {
     case memberDemoted
     case memberBanned
     case memberUnBanned
+    case memberRestricted
+    case memberUnrestricted
+    case channelE2eeEnabled
     case userAcceptInvitation
     case editMessage
     case callSignal
@@ -275,6 +284,14 @@ public class RemoteNotificationHandler {
                 }
             case "channel.deleted":
                 completion(PushNotificationContent(type: .channelDelete,
+                                                   cid: rawCid,
+                                                   channel: dbChannel,
+                                                   channelName: channelCtx.channelName,
+                                                   parentChannelName: channelCtx.parentChannelName,
+                                                   parentCid: channelCtx.parentCid,
+                                                   content: content))
+            case "channel.e2ee_enabled":
+                completion(PushNotificationContent(type: .channelE2eeEnabled,
                                                    cid: rawCid,
                                                    channel: dbChannel,
                                                    channelName: channelCtx.channelName,
@@ -493,7 +510,28 @@ public class RemoteNotificationHandler {
                 }
             case let event as MemberUpdatedEventDTO:
                 let channel = getChannel(with: event.cid)
-                if event.member.role == .member {
+                let channelCtx = resolveChannelContext(for: channel)
+                if event.payload.eventType == .memberRestricted {
+                    completion(.init(type: .memberRestricted,
+                                     cid: event.cid,
+                                     channel: channel,
+                                     channelName: channelCtx.channelName,
+                                     parentChannelName: channelCtx.parentChannelName,
+                                     parentCid: channelCtx.parentCid,
+                                     event: event,
+                                     content: content,
+                                     restrictedUntil: event.member.restrictedUntil,
+                                     isRestrictedPermanent: event.member.isRestrictedPermanent ?? false))
+                } else if event.payload.eventType == .memberUnrestricted {
+                    completion(.init(type: .memberUnrestricted,
+                                     cid: event.cid,
+                                     channel: channel,
+                                     channelName: channelCtx.channelName,
+                                     parentChannelName: channelCtx.parentChannelName,
+                                     parentCid: channelCtx.parentCid,
+                                     event: event,
+                                     content: content))
+                } else if event.member.role == .member {
                     completion(.init(type: .memberDemoted,
                                      cid: event.cid,
                                      channel: channel,
@@ -518,6 +556,17 @@ public class RemoteNotificationHandler {
                 completion(.init(type: .memberUnBanned,
                                  cid: event.cid,
                                  channel: channel,
+                                 event: event,
+                                 content: content))
+            case let event as ChannelE2eeEnabledEventDTO:
+                let channel = getChannel(with: event.cid)
+                let channelCtx = resolveChannelContext(for: channel)
+                completion(.init(type: .channelE2eeEnabled,
+                                 cid: event.cid,
+                                 channel: channel,
+                                 channelName: channelCtx.channelName,
+                                 parentChannelName: channelCtx.parentChannelName,
+                                 parentCid: channelCtx.parentCid,
                                  event: event,
                                  content: content))
             case let event as NotificationInviteAcceptedEventDTO:
@@ -637,6 +686,8 @@ public class RemoteNotificationHandler {
             return isE2eeMessageEvent(payload: event.message, cid: event.cid)
         case let event as MessageUpdatedEventDTO:
             return isE2eeMessageEvent(payload: event.message, cid: event.cid)
+        case is ChannelE2eeEnabledEventDTO:
+            return true
         default:
             return false
         }

@@ -543,16 +543,27 @@ public class ErmisClient {
             case let e as ChannelTruncatedEvent:
                 self.invalidateChannelAttachmentsCaches(for: e.cid)
             case let e as MemberUpdatedEvent:
-                if e.cid.type == .messaging,
-                   let currentUserId = self.currentUserId,
-                   e.member.userId == currentUserId {
-                    self.databaseContainer.backgroundReadOnlyContext.perform { [weak self] in
-                        guard let self else { return }
-                        if let channelDTO = ChannelDTO.load(cid: e.cid, context: self.databaseContainer.backgroundReadOnlyContext),
-                           let peer = channelDTO.members.first(where: { $0.user.userId != currentUserId && !$0.user.userId.isEmpty }) {
-                            self.databaseContainer.setUserBlocked(e.member.isBlockedFromChannel, userId: peer.user.userId)
+                if let currentUserId = self.currentUserId {
+                    if e.cid.type == .messaging, e.member.userId == currentUserId {
+                        self.databaseContainer.backgroundReadOnlyContext.perform { [weak self] in
+                            guard let self else { return }
+                            if let channelDTO = ChannelDTO.load(cid: e.cid, context: self.databaseContainer.backgroundReadOnlyContext),
+                               let peer = channelDTO.members.first(where: { $0.user.userId != currentUserId && !$0.user.userId.isEmpty }) {
+                                self.databaseContainer.setUserBlocked(e.member.isBlockedFromChannel, userId: peer.user.userId)
+                            }
+                            self.refreshBlockedUsers()
                         }
-                        self.refreshBlockedUsers()
+                    }
+                    if e.eventType == .memberBanned {
+                        if e.member.userId == currentUserId {
+                            // Q1 = A: Retire active MLS group state while keeping CoreData pre-ban decrypted history.
+                            try? self.e2eRepository.deleteGroup(cid: e.cid.rawValue)
+                            for topicCid in e.topicCids {
+                                try? self.e2eRepository.deleteGroup(cid: topicCid.rawValue)
+                            }
+                        } else if e.mlsEnabled == true && e.mlsEvicted != true {
+                            self.e2eRepository.queuePendingRemoveMembers(userIds: [e.member.userId], in: e.cid)
+                        }
                     }
                 }
             case let e as FriendRequestEvent:

@@ -10608,6 +10608,58 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
     
+    func consumeKeyPackagesForEnable(
+        in cid: ChannelId,
+        targetUserIds: [String],
+        requiredRecipientIds: [String]? = nil,
+        completion: @escaping (Result<(keyPackages: [KeyPackage], welcomeTargetUserIds: [String], deferredExternalJoin: Bool), Error>) -> Void
+    ) {
+        let currentUserId = mlsClient.userId
+        let selfSet = Set([currentUserId].compactMap { $0 })
+        let isDirect = cid.type == .messaging
+        let explicitRequiredRecipients = Set(requiredRecipientIds ?? targetUserIds).subtracting(selfSet)
+        apiClient.request(endpoint: .consumeKeyPackages(cid: cid, targetUserIds: targetUserIds), completion: { result in
+            switch result {
+            case .success(let payload):
+                let coveredRecipients = Set(payload.members.filter { !$0.keyPackages.isEmpty }.map(\.userId))
+                let outcomeRequiredRecipients = Set((payload.outcomes ?? []).map(\.userId)).subtracting(selfSet)
+                let requiredRecipients = explicitRequiredRecipients.union(outcomeRequiredRecipients)
+                if isDirect {
+                    // Q4 = A: DM strictly requires every peer recipient to have at least one valid KeyPackage.
+                    guard requiredRecipients.isSubset(of: coveredRecipients) else {
+                        completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
+                        return
+                    }
+                }
+                let memberKeyPackages = payload.members.reduce(into: [[UInt8]]()) { result, memberPackage in
+                    let keyPackages = memberPackage.keyPackages.map({ $0.keyPackage })
+                    result.append(contentsOf: keyPackages)
+                }
+                if isDirect {
+                    guard !memberKeyPackages.isEmpty || requiredRecipients.isEmpty else {
+                        completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
+                        return
+                    }
+                }
+                let welcomeTargets = coveredRecipients.subtracting(selfSet).sorted()
+                let deferred = payload.deferredExternalJoin == true
+                do {
+                    let keyPackages = try memberKeyPackages.map { bytes in
+                        try KeyPackage.fromBytes(data: Data(bytes))
+                    }
+                    completion(.success((keyPackages: keyPackages, welcomeTargetUserIds: welcomeTargets, deferredExternalJoin: deferred)))
+                } catch {
+                    completion(.failure(error))
+                }
+            case .failure(let error):
+                log.error(
+                    "[MLS] state=key_consume_failed \(PrivacySafeLogMetadata.errorFields(error))"
+                )
+                completion(.failure(error))
+            }
+        })
+    }
+
     func consumeKeyPackages(
         in cid: ChannelId,
         targetUserIds: [String],
@@ -10810,6 +10862,25 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
+    /// Q1 = A: Prepare an atomic inline MLS Remove Commit to attach to `ban_members`.
+    func prepareMembershipBan(cid: ChannelId, targets: Set<String>, ghosts: [String]) throws {
+        try performMlsMutation(cidString: cid.rawValue) {
+            let store = try self.mlsClient.membershipMutationStore()
+            guard try store.load(cid: cid.rawValue) == nil else { throw ClientError.Unexpected("Resume staged membership mutation first") }
+            let group = try self.mlsClient.loadGroup(with: cid.rawValue)
+            try self.beginMembershipPreparation(store: store, cid: cid, action: "ban", targets: targets, group: group)
+            let preparedGroup = try self.mlsClient.loadGroup(with: cid.rawValue)
+            let bundle = try self.mlsClient.removeMembers(Array(targets.union(ghosts)), in: preparedGroup)
+            try self.membershipMutationStageHook("native_prepared")
+            let record = MlsMembershipMutation(accountId: self.mlsClient.userId ?? "", cid: cid.rawValue, action: "ban",
+                targets: targets.sorted(), ghosts: ghosts.sorted(), groupId: group.groupId(), commit: bundle.commit,
+                welcome: Data(), ratchetTree: Data(), groupInfo: try self.requireMembershipGroupInfo(bundle), epoch: Int(group.epoch()))
+            try store.save(record)
+            try store.finishIntent(cid: cid.rawValue)
+            self.traceMembershipMutation(record, stage: "created")
+        }
+    }
+
     private func beginMembershipPreparation(store: MlsMembershipMutationStore, cid: ChannelId, action: String,
                                             targets: Set<String>, group: Group) throws {
         guard store.hasIntent(cid: cid.rawValue) || !group.hasPendingCommit() else {
@@ -10936,6 +11007,11 @@ class E2eRepository: EventsControllerDelegate {
                 ratchetTree: record.ratchetTree, epoch: record.epoch, groupInfo: record.groupInfo,
                 groupGeneration: generation, groupId: wireGroupId)
             endpoint = .addMembers(cid: cid, userIds: Set(record.targets), mlsBody: body)
+        } else if record.action == "ban" {
+            let body = BanMembersRequestBody(banMembers: record.targets, commit: record.commit,
+                epoch: record.epoch, groupInfo: record.groupInfo,
+                groupGeneration: generation, groupId: wireGroupId)
+            endpoint = .banMember(record.targets, cid: cid, mlsBody: body)
         } else {
             let body = RemoveMembersRequestBody(removeMembers: record.targets, selfRemove: false,
                 commit: record.commit, epoch: record.epoch, groupInfo: record.groupInfo,
@@ -10992,7 +11068,7 @@ class E2eRepository: EventsControllerDelegate {
             "mls generation, groupid, or epoch does not match",
         ]
         if commonMarkers.contains(where: { normalized.contains($0) }) { return true }
-        if action == "remove" {
+        if action == "remove" || action == "ban" {
             let removeMarkers = [
                 "you can't remove member outside of this channel",
                 "you can't remove owner",

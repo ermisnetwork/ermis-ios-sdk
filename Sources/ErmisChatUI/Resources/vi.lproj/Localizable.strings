@@ -532,6 +532,7 @@
 "message.system.poll-created" = "%@ đã tạo bình chọn: %@";
 
 "message.system.poll-closed" = "%@ đã đóng bình chọn: %@";
+"message.system.e2ee-enabled" = "%@ đã bật mã hóa đầu cuối. Tin nhắn từ thời điểm này được mã hóa.";
 
 "ui.polls-are-not-supported-in-secure-chats-yet" = "Chưa hỗ trợ bình chọn trong cuộc trò chuyện bảo mật.";
 "ui.close" = "Đóng";
@@ -589,3 +590,11 @@
 "message.show-less" = "Thu gọn";
 
 "ui.unsupported-message-type" = "Loại tin nhắn chưa được hỗ trợ";
+"ui.composer.restricted-forever" = "Bạn đang bị tắt tiếng trong kênh này và không thể gửi tin nhắn.";
+"ui.composer.restricted-until" = "Bạn đang bị tắt tiếng trong kênh này đến %@.";
+"ui.composer.restricted-subtitle" = "Bạn vẫn đọc được tin mới và tự xóa tin nhắn của mình.";
+"ui.composer.banned-subtitle" = "Bạn chỉ có thể xem lại tin nhắn trước khi bị cấm.";
+"notification.restricted-until" = "Bạn đã bị tắt tiếng trong %@ đến %@.";
+"notification.restricted-forever" = "Bạn đã bị tắt tiếng trong %@.";
+"notification.unrestricted" = "Bạn đã được gỡ tắt tiếng trong %@.";
+"notification.e2ee-enabled" = "Mã hóa đầu cuối đã được bật trong %@.";

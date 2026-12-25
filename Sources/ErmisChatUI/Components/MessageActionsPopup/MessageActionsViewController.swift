@@ -121,7 +121,7 @@ open class MessageActionsViewController: _ViewController, UIProvider {
                 actions.append(threadReplyActionItem())
             }
 
-            if !isSentByCurrentUser && !message.isPartOfThread {
+            if !isSentByCurrentUser && !message.isPartOfThread && channel?.isCurrentUserBanned != true {
                 actions.append(markUnreadActionItem())
             }
 
@@ -188,7 +188,8 @@ open class MessageActionsViewController: _ViewController, UIProvider {
     /// Matches the poll card capability and keeps SDK/server authorization authoritative.
     public var canClosePoll: Bool {
         guard components.isPollsEnabled, let message, message.poll?.closed==false, message.isDeleted==false,
-            let channel, !channel.isE2eeEnabled else { return false }
+            let channel, !channel.isE2eeEnabled,
+            !channel.isCurrentUserBanned, !channel.isCurrentUserRestricted else { return false }
         return message.author.userId==messageController.client.currentUserId || channel.membership?.isModerator==true
     }
     public func closePollActionItem() -> MessageActionItem {

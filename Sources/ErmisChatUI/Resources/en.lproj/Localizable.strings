@@ -532,6 +532,7 @@
 "message.system.poll-created" = "%@ created a poll: %@";
 
 "message.system.poll-closed" = "%@ closed the poll: %@";
+"message.system.e2ee-enabled" = "%@ enabled end-to-end encryption. Messages from this point are encrypted.";
 
 "ui.polls-are-not-supported-in-secure-chats-yet" = "Polls are not supported in secure chats yet.";
 "ui.close" = "Close";
@@ -589,3 +590,11 @@
 "message.show-less" = "Show less";
 
 "ui.unsupported-message-type" = "Unsupported message type";
+"ui.composer.restricted-forever" = "You are muted in this channel and cannot send messages.";
+"ui.composer.restricted-until" = "You are muted in this channel until %@.";
+"ui.composer.restricted-subtitle" = "You can still read new messages and delete your own.";
+"ui.composer.banned-subtitle" = "You can only view messages sent before you were banned.";
+"notification.restricted-until" = "You were muted in %@ until %@.";
+"notification.restricted-forever" = "You were muted in %@.";
+"notification.unrestricted" = "You were unmuted in %@.";
+"notification.e2ee-enabled" = "End-to-end encryption was enabled in %@.";

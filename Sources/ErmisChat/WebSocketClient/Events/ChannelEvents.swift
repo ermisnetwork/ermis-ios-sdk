@@ -111,6 +111,26 @@ class ChannelDeletedEventDTO: EventDTO {
     }
 }
 
+class ChannelE2eeEnabledEventDTO: EventDTO {
+    let cid: ChannelId
+    let parentCid: ChannelId?
+    let user: UserPayload?
+    let createdAt: Date
+    let payload: EventPayload
+
+    init(from response: EventPayload) throws {
+        cid = try response.value(at: \.cid)
+        parentCid = try? response.value(at: \.parentCid)
+        user = try? response.value(at: \.user)
+        createdAt = try response.value(at: \.createdAt)
+        payload = response
+    }
+
+    func toDomainEvent(session: DatabaseSession) -> Event? {
+        nil
+    }
+}
+
 
 
 /// Triggered when a channel is truncated.

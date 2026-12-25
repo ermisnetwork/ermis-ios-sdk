@@ -139,16 +139,24 @@ public class ConsumeKeyPackagesPayload: Decodable {
     public let members: [MemberKeyPackages]
     /// Optional per-member outcomes (present on Bellboy `/key_packages` and `/key_packages/batch`).
     public let outcomes: [MemberKeyPackageOutcomePayload]?
+    /// True when Bellboy switched a >100-member Team/Topic to solo deferred External Join bootstrap (Q5=A).
+    public let deferredExternalJoin: Bool?
+    /// Total eligible active member count reported by Bellboy.
+    public let eligibleMemberCount: Int?
 
     enum CodingKeys: String, CodingKey {
         case members
         case outcomes
+        case deferredExternalJoin = "deferred_external_join"
+        case eligibleMemberCount = "eligible_member_count"
     }
 
     public required init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         members = try container.decode([MemberKeyPackages].self, forKey: .members)
         outcomes = try container.decodeIfPresent([MemberKeyPackageOutcomePayload].self, forKey: .outcomes)
+        deferredExternalJoin = try container.decodeIfPresent(Bool.self, forKey: .deferredExternalJoin)
+        eligibleMemberCount = try container.decodeIfPresent(Int.self, forKey: .eligibleMemberCount)
     }
 }
 
