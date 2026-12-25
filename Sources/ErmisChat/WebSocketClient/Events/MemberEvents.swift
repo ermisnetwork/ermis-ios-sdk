@@ -145,6 +145,37 @@ public struct MemberUpdatedEvent: MemberEvent, ChannelSpecificEvent {
 
     /// The event timestamp.
     public let createdAt: Date
+
+    /// Concrete event type (`member.updated`, `member.banned`, `member.unbanned`, etc.).
+    public let eventType: EventType
+
+    /// Whether the channel is MLS-enabled (populated on ban/unban events).
+    public let mlsEnabled: Bool?
+
+    /// Whether the ban already committed an atomic inline MLS eviction.
+    public let mlsEvicted: Bool?
+
+    public init(
+        user: ChatUser,
+        cid: ChannelId,
+        parentCid: ChannelId?,
+        topicCids: [ChannelId],
+        member: ChannelMember,
+        createdAt: Date,
+        eventType: EventType = .memberUpdated,
+        mlsEnabled: Bool? = nil,
+        mlsEvicted: Bool? = nil
+    ) {
+        self.user = user
+        self.cid = cid
+        self.parentCid = parentCid
+        self.topicCids = topicCids
+        self.member = member
+        self.createdAt = createdAt
+        self.eventType = eventType
+        self.mlsEnabled = mlsEnabled
+        self.mlsEvicted = mlsEvicted
+    }
 }
 
 /// Triggle when a member update.
@@ -179,7 +210,10 @@ class MemberUpdatedEventDTO: EventDTO {
             parentCid: parentCid,
             topicCids: topicCids,
             member: memberDTO.asModel(),
-            createdAt: createdAt
+            createdAt: createdAt,
+            eventType: payload.eventType,
+            mlsEnabled: payload.mlsEnabled,
+            mlsEvicted: payload.mlsEvicted
         )
     }
 }
@@ -217,7 +251,10 @@ class MemberBannedEventDTO: EventDTO {
             parentCid: parentCid,
             topicCids: topicCids,
             member: memberDTO.asModel(),
-            createdAt: createdAt
+            createdAt: createdAt,
+            eventType: .memberBanned,
+            mlsEnabled: payload.mlsEnabled,
+            mlsEvicted: payload.mlsEvicted
         )
     }
 }
@@ -255,7 +292,10 @@ class MemberUnbannedEventDTO: EventDTO {
             parentCid: parentCid,
             topicCids: topicCids,
             member: memberDTO.asModel(),
-            createdAt: createdAt
+            createdAt: createdAt,
+            eventType: .memberUnBanned,
+            mlsEnabled: payload.mlsEnabled,
+            mlsEvicted: payload.mlsEvicted
         )
     }
 }

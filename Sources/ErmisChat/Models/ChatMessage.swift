@@ -655,6 +655,7 @@ public enum SystemMessage {
     case inviteMessagingRejected(userId: String)
     case pollCreated(userId: String, question: String)
     case pollClosed(userId: String, question: String)
+    case e2eeEnabled(userId: String)
 
     case unknown(systemMessage: String)
 
@@ -742,6 +743,8 @@ public enum SystemMessage {
             self = .pollCreated(userId: userId, question: components.dropFirst(2).joined(separator: " "))
         case 23:
             self = .pollClosed(userId: userId, question: components.dropFirst(2).joined(separator: " "))
+        case 24:
+            self = .e2eeEnabled(userId: userId)
         default:
             self = .unknown(systemMessage: systemMessage)
         }

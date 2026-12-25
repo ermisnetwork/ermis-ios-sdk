@@ -119,7 +119,9 @@ class ChannelUpdater: Worker {
                 }
                 let allTargetsAbsent = !targets.isEmpty && presentTargets.isEmpty
                 let allTargetsNonActive = !targets.isEmpty && targets.allSatisfy { uid in
-                    guard let role = members.first(where: { $0.userId == uid })?.role else { return false }
+                    guard let member = members.first(where: { $0.userId == uid }) else { return false }
+                    if member.isBanned == true { return true }
+                    guard let role = member.role else { return false }
                     return role == .pending || role == .rejected || role == .skipped
                 }
                 let active = Set(members.filter { member in
@@ -990,15 +992,86 @@ class ChannelUpdater: Worker {
     }
 
     func banMember(in cid: ChannelId, members: [String], completion: ((Error?) -> Void)?) {
-        apiClient.request(endpoint: .banMember(members, cid: cid), completion: {
-            completion?($0.error)
-        })
+        let targetSet = Set(members)
+        var isMlsEnabled = false
+        database.viewContext.performAndWait {
+            isMlsEnabled = ChannelDTO.load(cid: cid, context: self.database.viewContext)?.mlsEnabled == true
+        }
+        guard isMlsEnabled, !targetSet.isEmpty else {
+            apiClient.request(endpoint: .banMember(members, cid: cid), completion: {
+                completion?($0.error)
+            })
+            return
+        }
+        do {
+            if try e2eRepository.resumeMembershipMutation(cid: cid, action: "ban", targets: targetSet,
+                completion: { completion?($0) }) { return }
+        } catch {
+            completion?(error)
+            return
+        }
+        if !e2eRepository.hasAnyMemberLeaf(userIds: targetSet, in: cid) {
+            e2eRepository.clearMembershipMutationIntent(cid: cid)
+            apiClient.request(endpoint: .banMember(members, cid: cid), completion: {
+                completion?($0.error)
+            })
+            return
+        }
+        guard e2eRepository.tryBeginMembershipPreparation(cid: cid) else {
+            completion?(ClientError.Unexpected("Membership operation is already in flight"))
+            return
+        }
+        let finishPreparation: (Error?) -> Void = { [weak e2eRepository] error in
+            e2eRepository?.endMembershipPreparation(cid: cid)
+            completion?(error)
+        }
+        verifiedRemovalRoster(cid: cid, targets: targetSet) { [weak self] roster in
+            guard let self else {
+                finishPreparation(ClientError.Unexpected("ChannelUpdater deallocated"))
+                return
+            }
+            do {
+                let verified = try roster.get()
+                if !self.e2eRepository.hasAnyMemberLeaf(userIds: targetSet, in: cid) {
+                    self.e2eRepository.clearMembershipMutationIntent(cid: cid)
+                    self.apiClient.request(endpoint: .banMember(members, cid: cid)) {
+                        finishPreparation($0.error)
+                    }
+                    return
+                }
+                try self.e2eRepository.prepareMembershipBan(cid: cid, targets: targetSet, ghosts: verified.ghosts)
+                try self.e2eRepository.resumeMembershipMutation(cid: cid, action: "ban", targets: targetSet,
+                    completion: finishPreparation)
+            } catch {
+                finishPreparation(error)
+            }
+        }
     }
 
     func unbanMember(in cid: ChannelId, members: [String], completion: ((Error?) -> Void)?) {
         apiClient.request(endpoint: .unbanMember(members, cid: cid), completion: {
             completion?($0.error)
         })
+    }
+
+    func restrictMembers(
+        in cid: ChannelId,
+        members: [String],
+        durationSecs: Int? = nil,
+        until: String? = nil,
+        completion: ((Error?) -> Void)?
+    ) {
+        apiClient.request(
+            endpoint: .restrictMembers(members, cid: cid, durationSecs: durationSecs, until: until),
+            completion: { completion?($0.error) }
+        )
+    }
+
+    func unrestrictMembers(in cid: ChannelId, members: [String], completion: ((Error?) -> Void)?) {
+        apiClient.request(
+            endpoint: .unrestrictMembers(members, cid: cid),
+            completion: { completion?($0.error) }
+        )
     }
 
     func updateChannelCapabilities(in cid: ChannelId,
@@ -1146,8 +1219,12 @@ class ChannelUpdater: Worker {
                 precheckError = ClientError.Unexpected("Non-gated topics inherit E2EE from their parent channel. Enable E2EE on the parent channel instead.")
                 return
             }
-            if dto.membership?.isBlocked == true || dto.members.contains(where: { $0.isBlocked }) {
+            if isDirect && (dto.membership?.isBlocked == true || dto.members.contains(where: { $0.isBlocked })) {
                 precheckError = ClientError.Unexpected("Unblock this conversation before enabling E2EE.")
+                return
+            }
+            if isDirect && dto.members.contains(where: { $0.inboxBucket?.lowercased() == "stranger" }) {
+                precheckError = ClientError.Unexpected("The recipient must reply or accept your friend request before enabling E2EE.")
                 return
             }
             if let roleRaw = dto.membership?.channelRoleRaw,
@@ -1163,16 +1240,7 @@ class ChannelUpdater: Worker {
                 let ids = dto.members.map(\.user.userId)
                 requiredRecipientIds = ids.isEmpty ? nil : ids
             } else {
-                // Policy 2b (Zero ghost leaf): Team / gated Topic allows Pending & Banned members
-                // (Bellboy /key_packages excludes them; Pending joins via External Join after Accept),
-                // while rejecting Rejected / Skipped / unknown roles.
-                let hasDisallowedRole = dto.members.contains(where: { member in
-                    !member.isJoined && member.channelRoleRaw != MemberRole.pending.rawValue
-                })
-                if hasDisallowedRole {
-                    precheckError = ClientError.Unexpected("Resolve declined invitations before enabling E2EE.")
-                    return
-                }
+                // Q5 = A: Team & gated Topic ignore legacy rejected/skipped/blocked rows (Bellboy excludes them).
                 requiredRecipientIds = nil
             }
         }
@@ -1181,7 +1249,7 @@ class ChannelUpdater: Worker {
             return
         }
 
-        e2eRepository.consumeKeyPackages(
+        e2eRepository.consumeKeyPackagesForEnable(
             in: cid,
             targetUserIds: [],
             requiredRecipientIds: requiredRecipientIds,
@@ -1190,18 +1258,19 @@ class ChannelUpdater: Worker {
                     return
                 }
                 switch result {
-                case .success(let keyPackages):
+                case .success(let consumeResult):
                     do {
                         let (commitBundle, ratchetTree, groupInfo, epoch) = try e2eRepository.createChannelMlsBundle(
                             for: cid,
-                            memberKeypackages: keyPackages
+                            memberKeypackages: consumeResult.keyPackages
                         )
                         // Enable e2e
                         let body = EnableEncryptionRequestBody(commit: commitBundle.commit,
                                                                welcome: commitBundle.welcome ?? Data(),
                                                                ratchetTree: ratchetTree.toBytes(),
                                                                epoch: epoch,
-                                                               groupInfo: groupInfo)
+                                                               groupInfo: groupInfo,
+                                                               welcomeTargetUserIds: consumeResult.welcomeTargetUserIds)
                         channelRepository.enableEncryption(cid: cid, body: body) { [weak self] result in
                             guard let self else {
                                 return

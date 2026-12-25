@@ -53,6 +53,25 @@ public class ChannelMember: ChatUser {
     /// A date that channel will umMute.
     public var muted: Date?
 
+    /// `true` if the member is restricted via Group Admin Mute (M2).
+    public let isRestrictedFromChannel: Bool
+
+    /// Expiration timestamp of active Group Admin Mute (M2).
+    public let restrictedUntil: Date?
+
+    /// `true` if the Group Admin Mute (M2) is indefinite.
+    public let isRestrictedPermanent: Bool
+
+    /// Returns `true` when the member is currently restricted (and not banned).
+    public var isActivelyRestricted: Bool {
+        if isBannedFromChannel { return false }
+        if isRestrictedPermanent { return true }
+        if let restrictedUntil {
+            return restrictedUntil > Date()
+        }
+        return isRestrictedFromChannel
+    }
+
     /// A boolean value that returns whether the user has enable notification for this channel or not.
     public var notificationEnable: Bool {
         guard let muted else {
@@ -89,7 +108,10 @@ public class ChannelMember: ChatUser {
         isBlockedFromChannel: Bool,
         banExpiresAt: Date?,
         isShadowBannedFromChannel: Bool,
-        muted: Date?
+        muted: Date?,
+        isRestrictedFromChannel: Bool = false,
+        restrictedUntil: Date? = nil,
+        isRestrictedPermanent: Bool = false
     ) {
         self.memberRole = memberRole
         self.inboxBucket = inboxBucket
@@ -102,6 +124,9 @@ public class ChannelMember: ChatUser {
         self.isShadowBannedFromChannel = isShadowBannedFromChannel
         self.banExpiresAt = banExpiresAt
         self.muted = muted
+        self.isRestrictedFromChannel = isRestrictedFromChannel
+        self.restrictedUntil = restrictedUntil
+        self.isRestrictedPermanent = isRestrictedPermanent
 
         super.init(
             id: id,
@@ -131,6 +156,10 @@ public class ChannelMember: ChatUser {
                 && muted == member.muted
                 && memberRole == member.memberRole
                 && inboxBucket == member.inboxBucket
+                && isBannedFromChannel == member.isBannedFromChannel
+                && isRestrictedFromChannel == member.isRestrictedFromChannel
+                && restrictedUntil == member.restrictedUntil
+                && isRestrictedPermanent == member.isRestrictedPermanent
         }
         return result
     }

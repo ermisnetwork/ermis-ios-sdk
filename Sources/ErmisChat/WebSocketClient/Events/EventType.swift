@@ -44,6 +44,8 @@ public extension EventType {
     // MARK: Channel Events
     /// When a channel was updated.
     static let channelUpdated: Self = "channel.updated"
+    /// Push-only event type when E2EE was enabled on a channel or gated topic.
+    static let channelE2eeEnabled: Self = "channel.e2ee_enabled"
     /// When a channel was deleted.
     static let channelDeleted: Self = "channel.deleted"
     /// When a channel was hidden.
@@ -112,6 +114,10 @@ public extension EventType {
     static let memberBanned: Self = "member.banned"
     /// When a member was unbanned.
     static let memberUnBanned: Self = "member.unbanned"
+    /// Push-only event type when a member was muted by channel admin (`restricted_until`).
+    static let memberRestricted: Self = "member.restricted"
+    /// Push-only event type when a member was unmuted by channel admin.
+    static let memberUnrestricted: Self = "member.unrestricted"
     /// When a member was blocked.
     static let memberBlocked: Self = "member.blocked"
     /// When a member was unblock.
@@ -212,6 +218,7 @@ extension EventType {
             return try (try? UserUnbannedEventDTO(from: response)) ?? UserGloballyUnbannedEventDTO(from: response)
 
         case .channelUpdated: return try ChannelUpdatedEventDTO(from: response)
+        case .channelE2eeEnabled: return try ChannelE2eeEnabledEventDTO(from: response)
         case .channelDeleted: return try ChannelDeletedEventDTO(from: response)
         case .channelHidden: return try ChannelHiddenEventDTO(from: response)
         case .directChannelDeletedForMe: return try ChannelTruncatedEventDTO(from: response)
@@ -249,6 +256,8 @@ extension EventType {
         case .memberDemoted: return try MemberUpdatedEventDTO(from: response)
         case .memberBanned: return try MemberBannedEventDTO(from: response)
         case .memberUnBanned: return try MemberUnbannedEventDTO(from: response)
+        case .memberRestricted: return try MemberUpdatedEventDTO(from: response)
+        case .memberUnrestricted: return try MemberUpdatedEventDTO(from: response)
         case .memberBlocked: return try MemberUpdatedEventDTO(from: response)
         case .memberUnblocked: return try MemberUpdatedEventDTO(from: response)
 

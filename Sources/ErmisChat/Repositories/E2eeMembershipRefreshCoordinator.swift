@@ -169,8 +169,14 @@ final class E2eeMembershipRefreshCoordinator {
             cid = event.cid; target = event.memberId; type = "member_added"
             advertisedMls = event.mlsEnable
         case let event as MemberUpdatedEvent:
+            if event.member.isBannedFromChannel { return false }
             cid = event.cid; target = event.member.userId; type = "member_updated"
-            advertisedMls = false
+            advertisedMls = event.mlsEnabled == true
+            if let session = currentSession(), session.accountId == target {
+                for topicCid in event.topicCids where cachedMlsEnabled(topicCid) {
+                    refresh(topicCid, recheckIfInFlight: true)
+                }
+            }
         case let event as MemberJoinnedEvent:
             cid = event.cid; target = event.member.userId; type = "member_joined"
             advertisedMls = false

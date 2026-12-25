@@ -11,21 +11,11 @@ struct MemberEventMiddleware: EventMiddleware {
         do {
             switch event {
             case let event as MemberUpdatedEventDTO:
-                let currentUserId = session.currentUser?.user(of: event.cid.projectId)?.userId
-                let member = try session.saveMember(payload: event.member, channelId: event.cid)
-                if let channel = session.channel(cid: event.cid) {
-                    channel.members.insert(member)
-                    if currentUserId == event.member.userId {
-                        channel.membership = member
-                        // Mark ChannelDTO dirty so ChannelListController FRC re-evaluates inbox_bucket/role changes immediately.
-                        channel.willChangeValue(for: \.updatedAt)
-                        channel.didChangeValue(for: \.updatedAt)
-                    }
-                }
+                try applyMemberUpdate(payload: event.member, cid: event.cid, topicCids: event.topicCids, session: session)
             case let event as MemberBannedEventDTO:
-                try session.saveMember(payload: event.member, channelId: event.cid)
+                try applyMemberUpdate(payload: event.member, cid: event.cid, topicCids: event.topicCids, session: session)
             case let event as MemberUnbannedEventDTO:
-                try session.saveMember(payload: event.member, channelId: event.cid)
+                try applyMemberUpdate(payload: event.member, cid: event.cid, topicCids: event.topicCids, session: session)
             case let event as MemberAddedEventDTO:
                 let currentUserId = session.currentUser?.user(of: event.cid.projectId)?.userId
                 let member = try session.saveMember(payload: event.member, channelId: event.cid)
@@ -214,6 +204,31 @@ struct MemberEventMiddleware: EventMiddleware {
         }
 
         return event
+    }
+
+    private func applyMemberUpdate(
+        payload: MemberPayload,
+        cid: ChannelId,
+        topicCids: [ChannelId],
+        session: DatabaseSession
+    ) throws {
+        let currentUserId = session.currentUser?.user(of: cid.projectId)?.userId
+        var affectedCids: [ChannelId] = [cid]
+        for topicCid in topicCids where topicCid != cid {
+            affectedCids.append(topicCid)
+        }
+        for targetCid in affectedCids {
+            let member = try session.saveMember(payload: payload, channelId: targetCid)
+            if let channel = session.channel(cid: targetCid) {
+                channel.members.insert(member)
+                if currentUserId == payload.userId {
+                    channel.membership = member
+                    // Mark ChannelDTO dirty so ChannelListController FRC and ChannelController re-evaluate ban/mute/role changes immediately.
+                    channel.willChangeValue(for: \.updatedAt)
+                    channel.didChangeValue(for: \.updatedAt)
+                }
+            }
+        }
     }
 
     private func insertMemberToMemberListQueries(_ channel: ChannelDTO, _ member: MemberDTO) {

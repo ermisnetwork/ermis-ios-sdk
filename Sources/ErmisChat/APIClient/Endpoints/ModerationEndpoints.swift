@@ -37,14 +37,15 @@ extension Endpoint {
     /// - Returns: The endpoint to ban a member in channel.
     static func banMember(
         _ members: [UserId],
-        cid: ChannelId
+        cid: ChannelId,
+        mlsBody: BanMembersRequestBody? = nil
     ) -> Endpoint<EmptyResponse> {
-        .init(
+        let body = mlsBody ?? BanMembersRequestBody(banMembers: members)
+        return .init(
             path: .channelDetailUpdate(cid: cid),
             method: .post,
-            body: [
-                "ban_members": members
-            ]
+            body: body,
+            needDeviceId: mlsBody != nil
         )
     }
 
@@ -61,6 +62,33 @@ extension Endpoint {
             body: [
                 "unban_members": members
             ]
+        )
+    }
+
+    /// Create the endpoint to restrict (Group Admin Mute, M2) members in a channel.
+    static func restrictMembers(
+        _ members: [UserId],
+        cid: ChannelId,
+        durationSecs: Int? = nil,
+        until: String? = nil
+    ) -> Endpoint<EmptyResponse> {
+        .init(
+            path: .channelDetailUpdate(cid: cid),
+            method: .post,
+            body: RestrictMembersRequestBody(
+                restrictMembers: members,
+                durationSecs: durationSecs,
+                until: until
+            )
+        )
+    }
+
+    /// Create the endpoint to unrestrict (Admin Unmute, M2) members in a channel.
+    static func unrestrictMembers(_ members: [UserId], cid: ChannelId) -> Endpoint<EmptyResponse> {
+        .init(
+            path: .channelDetailUpdate(cid: cid),
+            method: .post,
+            body: UnrestrictMembersRequestBody(unrestrictMembers: members)
         )
     }
 }

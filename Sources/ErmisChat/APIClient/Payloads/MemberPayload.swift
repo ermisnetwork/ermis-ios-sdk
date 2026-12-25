@@ -42,6 +42,9 @@ struct MemberPayload: Decodable {
         case inviteAcceptedAt = "invite_accepted_at"
         case inviteRejectedAt = "invite_rejected_at"
         case muted = "muted"
+        case isRestricted = "restricted"
+        case restrictedUntil = "restricted_until"
+        case isRestrictedPermanent = "restricted_permanent"
     }
 
     let userId: String
@@ -73,6 +76,12 @@ struct MemberPayload: Decodable {
     let inviteRejectedAt: Date?
     /// A date that channel will umMute.
     let muted: Date?
+    /// Group Admin Mute (M2) active flag.
+    let isRestricted: Bool?
+    /// Group Admin Mute (M2) expiration timestamp.
+    let restrictedUntil: Date?
+    /// Group Admin Mute (M2) indefinite flag.
+    let isRestrictedPermanent: Bool?
 
     /// A boolean value that returns whether the user has enable notification for this channel or not.
     var notificationEnable: Bool {
@@ -96,7 +105,10 @@ struct MemberPayload: Decodable {
 //        isInvited: Bool? = nil,
         inviteAcceptedAt: Date? = nil,
         inviteRejectedAt: Date? = nil,
-        muted: Date? = nil
+        muted: Date? = nil,
+        isRestricted: Bool? = nil,
+        restrictedUntil: Date? = nil,
+        isRestrictedPermanent: Bool? = nil
     ) {
         self.user = user
         self.userId = userId
@@ -112,6 +124,9 @@ struct MemberPayload: Decodable {
         self.inviteAcceptedAt = inviteAcceptedAt
         self.inviteRejectedAt = inviteRejectedAt
         self.muted = muted
+        self.isRestricted = isRestricted
+        self.restrictedUntil = restrictedUntil
+        self.isRestrictedPermanent = isRestrictedPermanent
     }
 
     init(from decoder: Decoder) throws {
@@ -129,6 +144,9 @@ struct MemberPayload: Decodable {
         inviteAcceptedAt = try container.decodeIfPresent(Date.self, forKey: .inviteAcceptedAt)
         inviteRejectedAt = try container.decodeIfPresent(Date.self, forKey: .inviteRejectedAt)
         muted = try container.decodeIfPresent(Date.self, forKey: .muted)
+        isRestricted = try container.decodeIfPresent(Bool.self, forKey: .isRestricted)
+        restrictedUntil = try container.decodeIfPresent(Date.self, forKey: .restrictedUntil)
+        isRestrictedPermanent = try container.decodeIfPresent(Bool.self, forKey: .isRestrictedPermanent)
 
         if let user = user {
             userId = user.userId

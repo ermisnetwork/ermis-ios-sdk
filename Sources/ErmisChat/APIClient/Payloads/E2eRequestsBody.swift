@@ -449,13 +449,22 @@ public struct EnableEncryptionRequestBody: Encodable {
     public let ratchetTree: [UInt8]
     public let epoch: Int
     public let groupInfo: [UInt8]
+    public let welcomeTargetUserIds: [String]?
 
-    public init(commit: Data, welcome: Data, ratchetTree: Data, epoch: Int, groupInfo: Data) {
+    public init(
+        commit: Data,
+        welcome: Data,
+        ratchetTree: Data,
+        epoch: Int,
+        groupInfo: Data,
+        welcomeTargetUserIds: [String]? = nil
+    ) {
         self.commit = commit.uint8Array
         self.welcome = welcome.uint8Array
         self.ratchetTree = ratchetTree.uint8Array
         self.epoch = epoch
         self.groupInfo = groupInfo.uint8Array
+        self.welcomeTargetUserIds = welcomeTargetUserIds
     }
 
     enum CodingKeys: String, CodingKey {
@@ -464,6 +473,7 @@ public struct EnableEncryptionRequestBody: Encodable {
         case ratchetTree = "ratchet_tree"
         case epoch
         case groupInfo = "group_info"
+        case welcomeTargetUserIds = "welcome_target_user_ids"
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -471,10 +481,93 @@ public struct EnableEncryptionRequestBody: Encodable {
         try container.encodeE2eeBytes(self.commit, forKey: .commit)
         if !self.welcome.isEmpty {
             try container.encodeE2eeBytes(self.welcome, forKey: .welcome)
+            if let targets = self.welcomeTargetUserIds, !targets.isEmpty {
+                try container.encode(targets, forKey: .welcomeTargetUserIds)
+            }
         }
         try container.encodeE2eeBytes(self.ratchetTree, forKey: .ratchetTree)
         try container.encode(self.epoch, forKey: .epoch)
         try container.encodeE2eeBytes(self.groupInfo, forKey: .groupInfo)
+    }
+}
+
+public struct BanMembersRequestBody: Encodable {
+    public let banMembers: [String]
+    public let commit: [UInt8]?
+    public let epoch: Int?
+    public let groupInfo: [UInt8]?
+    public let groupGeneration: Int?
+    public let groupId: [UInt8]?
+
+    public init(
+        banMembers: [String],
+        commit: Data? = nil,
+        epoch: Int? = nil,
+        groupInfo: Data? = nil,
+        groupGeneration: Int? = nil,
+        groupId: Data? = nil
+    ) {
+        self.banMembers = banMembers
+        self.commit = commit?.uint8Array
+        self.epoch = epoch
+        self.groupInfo = groupInfo?.uint8Array
+        self.groupGeneration = groupGeneration
+        self.groupId = groupId?.uint8Array
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case banMembers = "ban_members"
+        case commit
+        case epoch
+        case groupInfo = "group_info"
+        case groupGeneration = "group_generation"
+        case groupId = "group_id"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(banMembers, forKey: .banMembers)
+        if let commit {
+            try container.encodeE2eeBytes(commit, forKey: .commit)
+        }
+        try container.encodeIfPresent(epoch, forKey: .epoch)
+        if let groupInfo {
+            try container.encodeE2eeBytes(groupInfo, forKey: .groupInfo)
+        }
+        try container.encodeIfPresent(groupGeneration, forKey: .groupGeneration)
+        if let groupId {
+            try container.encodeE2eeBytes(groupId, forKey: .groupId)
+        }
+    }
+}
+
+public struct RestrictMembersRequestBody: Encodable {
+    public let restrictMembers: [String]
+    public let durationSecs: Int?
+    public let until: String?
+
+    public init(restrictMembers: [String], durationSecs: Int? = nil, until: String? = nil) {
+        self.restrictMembers = restrictMembers
+        self.durationSecs = durationSecs
+        self.until = until
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case restrictMembers = "restrict_members"
+        case durationSecs = "duration_secs"
+        case until
+    }
+}
+
+public struct UnrestrictMembersRequestBody: Encodable {
+    public let unrestrictMembers: [String]
+
+    public init(unrestrictMembers: [String]) {
+        self.unrestrictMembers = unrestrictMembers
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case unrestrictMembers = "unrestrict_members"
     }
 }
 

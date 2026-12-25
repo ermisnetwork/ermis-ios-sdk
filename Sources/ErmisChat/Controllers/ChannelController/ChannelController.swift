@@ -1210,6 +1210,27 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         }
         updater.unbanMember(in: cid, members: members, completion: completion)
     }
+
+    public func restrictMembers(
+        _ members: [String],
+        durationSecs: Int? = nil,
+        until: String? = nil,
+        completion: ((Error?) -> Void)? = nil
+    ) {
+        guard let cid else {
+            completion?(ClientError.InvalidChannelId())
+            return
+        }
+        updater.restrictMembers(in: cid, members: members, durationSecs: durationSecs, until: until, completion: completion)
+    }
+
+    public func unrestrictMembers(_ members: [String], completion: ((Error?) -> Void)? = nil) {
+        guard let cid else {
+            completion?(ClientError.InvalidChannelId())
+            return
+        }
+        updater.unrestrictMembers(in: cid, members: members, completion: completion)
+    }
     
     public func updateChannelCapabilities(in cid: ChannelId,
                                           removedCapabilities: [String] = [],
@@ -1297,6 +1318,16 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
             return
         }
         updater.saveComposerUnsentContent(in: cid, content: content)
+    }
+
+    /// Returns `true` when this channel is a gated topic (`gate == true`, isolated MLS group).
+    public var isGatedTopic: Bool {
+        guard let cid, cid.type == .topic else { return false }
+        var gated = false
+        client.databaseContainer.viewContext.performAndWait {
+            gated = ChannelDTO.load(cid: cid, context: client.databaseContainer.viewContext)?.gate?.boolValue == true
+        }
+        return gated
     }
 
     public func enableEncryption(completion: ((Error?) -> Void)? = nil) {
