@@ -31,6 +31,7 @@ final class E2eeOptionB2DeferredJoinTests: XCTestCase {
         var addMembersCount = 0
         var lastCreateChannelJSON: [String: Any]?
         var lastAddMembersJSON: [String: Any]?
+        var lastSubmittedGroupInfo: Data?
 
         var keyPackagesBatchResponseJSON: Data = Data("{\"members\":[]}".utf8)
         var createChannelResponseJSON: Data?
@@ -59,6 +60,10 @@ final class E2eeOptionB2DeferredJoinTests: XCTestCase {
                 lock.lock()
                 createChannelCount += 1
                 lastCreateChannelJSON = bodyDict
+                if let q = endpoint.body as? ChannelQuery,
+                   let giBytes = q.channelPayload?.groupInfo {
+                    lastSubmittedGroupInfo = Data(giBytes)
+                }
                 let json = createChannelResponseJSON
                 lock.unlock()
                 guard let json else {
@@ -67,6 +72,38 @@ final class E2eeOptionB2DeferredJoinTests: XCTestCase {
                 }
                 do {
                     let decoded = try JSONDecoder.default.decode(Response.self, from: json)
+                    completion(.success(decoded))
+                } catch {
+                    completion(.failure(error))
+                }
+
+            case .getGroupInfo(let cid):
+                lock.lock()
+                let submittedGi = lastSubmittedGroupInfo
+                lock.unlock()
+                guard let submittedGi else {
+                    completion(.failure(ClientError.Unexpected("Missing submitted GroupInfo")))
+                    return
+                }
+                do {
+                    let obj: [String: Any] = [
+                        "channel": [
+                            "id": cid.id,
+                            "type": cid.type.rawValue,
+                            "cid": cid.rawValue,
+                            "mls_enabled": true,
+                            "created_at": "2026-12-17T00:00:00.000Z",
+                            "updated_at": "2026-12-17T00:00:00.000Z"
+                        ],
+                        "group_info": submittedGi.base64EncodedString(),
+                        "epoch": 1,
+                        "hash": "sha256-option-b2",
+                        "is_stale": false,
+                        "group_generation": 0,
+                        "group_id": NSNull()
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: obj)
+                    let decoded = try JSONDecoder.ermis.decode(Response.self, from: data)
                     completion(.success(decoded))
                 } catch {
                     completion(.failure(error))

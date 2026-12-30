@@ -17,11 +17,16 @@ final class EnableEncryptionTests: XCTestCase {
         var consumeKeyPackagesBatchCount = 0
         var enableEncryptionCount = 0
         var createChannelCount = 0
+        var updateChannelCount = 0
+        var getGroupInfoCount = 0
         var lastEnableBody: EnableEncryptionRequestBody?
+        var lastSubmittedGroupInfo: Data?
+        var lastSubmittedCid: String?
 
         var keyPackagesResponseJSON: Data?
         var enableEncryptionError: Error?
         var createChannelResponseJSON: Data?
+        var customGroupInfoResponseJSON: Data?
 
         override func request<Response: Decodable>(
             endpoint: Endpoint<Response>,
@@ -60,10 +65,15 @@ final class EnableEncryptionTests: XCTestCase {
                     completion(.failure(error))
                 }
 
-            case .enableEncryption:
+            case .enableEncryption(let cid):
                 lock.lock()
                 enableEncryptionCount += 1
-                lastEnableBody = endpoint.body as? EnableEncryptionRequestBody
+                let body = endpoint.body as? EnableEncryptionRequestBody
+                lastEnableBody = body
+                if let gi = body?.groupInfo {
+                    lastSubmittedGroupInfo = Data(gi)
+                    lastSubmittedCid = cid.rawValue
+                }
                 let err = enableEncryptionError
                 lock.unlock()
                 if let err {
@@ -80,6 +90,11 @@ final class EnableEncryptionTests: XCTestCase {
             case .createChannel:
                 lock.lock()
                 createChannelCount += 1
+                if let q = endpoint.body as? ChannelQuery,
+                   let giBytes = q.channelPayload?.groupInfo {
+                    lastSubmittedGroupInfo = Data(giBytes)
+                    lastSubmittedCid = q.channelPayload?.cid?.rawValue
+                }
                 let json = createChannelResponseJSON
                 lock.unlock()
                 guard let json else {
@@ -90,6 +105,68 @@ final class EnableEncryptionTests: XCTestCase {
                     let decoder = JSONDecoder()
                     decoder.dateDecodingStrategy = .iso8601
                     let decoded = try decoder.decode(Response.self, from: json)
+                    completion(.success(decoded))
+                } catch {
+                    completion(.failure(error))
+                }
+
+            case .updateChannel:
+                lock.lock()
+                updateChannelCount += 1
+                let q = endpoint.body as? ChannelQuery
+                let json = createChannelResponseJSON
+                lock.unlock()
+                guard q?.channelPayload == nil else {
+                    completion(.failure(ClientError.Unexpected("Established DM reopen must omit creation data")))
+                    return
+                }
+                guard let json else {
+                    completion(.failure(ClientError.Unexpected("Missing createChannelResponseJSON")))
+                    return
+                }
+                do {
+                    let decoder = JSONDecoder()
+                    decoder.dateDecodingStrategy = .iso8601
+                    let decoded = try decoder.decode(Response.self, from: json)
+                    completion(.success(decoded))
+                } catch {
+                    completion(.failure(error))
+                }
+
+            case .getGroupInfo(let cid):
+                lock.lock()
+                getGroupInfoCount += 1
+                let customJson = customGroupInfoResponseJSON
+                let submittedGi = lastSubmittedGroupInfo
+                lock.unlock()
+                do {
+                    let data: Data
+                    if let customJson {
+                        data = customJson
+                    } else if let submittedGi {
+                        // Real Bellboy generation-0 response: group_id is null, epoch=1, group_generation=0
+                        let obj: [String: Any] = [
+                            "channel": [
+                                "id": cid.id,
+                                "type": cid.type.rawValue,
+                                "cid": cid.rawValue,
+                                "mls_enabled": true,
+                                "created_at": "2026-12-15T00:00:00Z",
+                                "updated_at": "2026-12-15T00:00:00Z"
+                            ],
+                            "group_info": submittedGi.base64EncodedString(),
+                            "epoch": 1,
+                            "hash": "sha256-fixture",
+                            "is_stale": false,
+                            "group_generation": 0,
+                            "group_id": NSNull()
+                        ]
+                        data = try JSONSerialization.data(withJSONObject: obj)
+                    } else {
+                        completion(.failure(ClientError.Unexpected("Missing GroupInfo fixture")))
+                        return
+                    }
+                    let decoded = try JSONDecoder.ermis.decode(Response.self, from: data)
                     completion(.success(decoded))
                 } catch {
                     completion(.failure(error))
@@ -459,8 +536,148 @@ final class EnableEncryptionTests: XCTestCase {
         wait(for: [exp], timeout: 5)
         XCTAssertNil(returnedError, "Unexpected error: \(String(describing: returnedError))")
         XCTAssertEqual(returnedMlsEnabled, false)
-        let group = try h.client.loadGroup(with: expectedCid.rawValue)
-        XCTAssertEqual(group.epoch(), 0, "Must NOT merge local MLS commit when server returned existing mls_enabled=false DM")
+        // Must NOT merge local MLS commit when server returned existing mls_enabled=false DM;
+        // B02 deletes the unaccepted epoch-0 candidate so no orphan MLS group remains.
+        XCTAssertThrowsError(try h.client.loadGroup(with: expectedCid.rawValue))
+    }
+
+    func testEnableEncryptionLostAckReconcilesAfterChannelBecomesEnabledWithoutReconsumingKeyPackages() throws {
+        let h = try makeHarness { channel, session in
+            self.insertMember(in: session, channel: channel, userId: "user-a", role: .owner, asMembership: true)
+            self.insertMember(in: session, channel: channel, userId: "user-b", role: .owner)
+        }
+        defer { try? FileManager.default.removeItem(at: h.root) }
+
+        let peerKpBytes = try makeKeyPackageBytes(userId: "user-b")
+        let payloadDict: [String: Any] = [
+            "members": [
+                [
+                    "user_id": "user-b",
+                    "key_packages": [
+                        ["key_package": peerKpBytes, "device_id": "peer-dev-1"]
+                    ]
+                ]
+            ],
+            "outcomes": [
+                ["user_id": "user-b", "outcome": "ok"]
+            ]
+        ]
+        h.api.keyPackagesResponseJSON = try JSONSerialization.data(withJSONObject: payloadDict)
+        // Simulate server committing /enable but response dropping on wire (timeout)
+        h.api.enableEncryptionError = URLError(.timedOut)
+
+        let exp1 = expectation(description: "first enable attempt times out")
+        var err1: Error?
+        h.updater.enableEncryption(in: h.cid) { err in
+            err1 = err
+            exp1.fulfill()
+        }
+        wait(for: [exp1], timeout: 5)
+        XCTAssertNotNil(err1)
+        XCTAssertEqual(h.api.consumeKeyPackagesCount, 1)
+        XCTAssertEqual(h.api.enableEncryptionCount, 1)
+        // Local candidate MUST remain unmerged & preserved (not deleted!)
+        let stagedGroup = try h.client.loadGroup(with: h.cid.rawValue)
+        XCTAssertEqual(stagedGroup.epoch(), 0)
+
+        // Simulate channel.updated flipping mlsEnabled = true BEFORE user retries (B02-AND-11)!
+        try h.database.writableContext.performAndWait {
+            let dto = try XCTUnwrap(ChannelDTO.load(cid: h.cid, context: h.database.writableContext))
+            dto.mlsEnabled = true
+            try h.database.writableContext.save()
+        }
+        h.database.viewContext.performAndWait {
+            h.database.viewContext.refreshAllObjects()
+        }
+
+        // Server rejects duplicate /enable with 409 already_enabled, so retry MUST probe authoritative
+        // GET /group_info (which returns our committed epoch-1 GroupInfo) and merge with 0 extra KPs!
+        h.api.enableEncryptionError = ErmisApiError(type: .unknown, statusCode: 409, message: "MLS already enabled", reason: "already_enabled")
+        let exp2 = expectation(description: "retry reconciles retained enable candidate")
+        var err2: Error?
+        h.updater.enableEncryption(in: h.cid) { err in
+            err2 = err
+            exp2.fulfill()
+        }
+        wait(for: [exp2], timeout: 5)
+        XCTAssertNil(err2, "Expected lost-ACK reconciliation to succeed, got \(String(describing: err2))")
+        XCTAssertEqual(h.api.consumeKeyPackagesCount, 1, "Must NOT consume additional KeyPackages on retry")
+        XCTAssertEqual(h.api.getGroupInfoCount, 1, "Must verify authoritative GET /group_info")
+        let mergedGroup = try h.client.loadGroup(with: h.cid.rawValue)
+        XCTAssertEqual(mergedGroup.epoch(), 1)
+    }
+
+    func testRepeatedCreateChannelOnEstablishedDmReopensWithoutConsumingOrOverwritingGroup() throws {
+        let h = try makeHarness(cidString: "messaging:proj:\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: h.root) }
+
+        let peerKpBytes = try makeKeyPackageBytes(userId: "user-b")
+        h.api.keyPackagesResponseJSON = try JSONSerialization.data(withJSONObject: [
+            "members": [
+                [
+                    "user_id": "user-b",
+                    "key_packages": [
+                        ["key_package": peerKpBytes, "device_id": "peer-dev-1"]
+                    ]
+                ]
+            ]
+        ])
+
+        let expectedCid = h.repo.hashChannelId(projectId: "proj", userIds: ["user-a", "user-b"])
+        let e2eeDM: [String: Any] = [
+            "channel": [
+                "id": expectedCid.id,
+                "type": expectedCid.type.rawValue,
+                "cid": expectedCid.rawValue,
+                "mls_enabled": true,
+                "created_at": "2026-12-15T00:00:00Z",
+                "updated_at": "2026-12-15T00:00:00Z",
+                "members": [],
+                "member_count": 2
+            ],
+            "messages": [],
+            "read": []
+        ]
+        h.api.createChannelResponseJSON = try JSONSerialization.data(withJSONObject: e2eeDM)
+
+        let payload = ChannelEditDetailPayload(
+            type: .messaging,
+            name: nil,
+            imageURL: nil,
+            isPublic: false,
+            members: ["user-a", "user-b"]
+        )
+        let query = ChannelQuery(channelPayload: payload, projectId: "proj", mlsEnabled: true)
+
+        let exp1 = expectation(description: "initial E2EE DM creation succeeds")
+        var err1: Error?
+        h.updater.update(channelQuery: query, isInRecoveryMode: false, onChannelCreated: { _ in }) { res in
+            if case .failure(let e) = res { err1 = e }
+            exp1.fulfill()
+        }
+        wait(for: [exp1], timeout: 5)
+        XCTAssertNil(err1)
+        XCTAssertEqual(h.api.consumeKeyPackagesBatchCount, 1)
+        let establishedGroup1 = try h.client.loadGroup(with: expectedCid.rawValue)
+        XCTAssertEqual(establishedGroup1.epoch(), 1)
+        let establishedGi1 = try h.client.exportGroupInfo(of: establishedGroup1)
+
+        // Repeated CreateChannel for same established DM MUST reopen with 0 extra KP consume and
+        // MUST preserve existing epoch-1 group untouched!
+        let exp2 = expectation(description: "repeated CreateChannel reopens without overwriting")
+        var err2: Error?
+        h.updater.update(channelQuery: query, isInRecoveryMode: false, onChannelCreated: { _ in }) { res in
+            if case .failure(let e) = res { err2 = e }
+            exp2.fulfill()
+        }
+        wait(for: [exp2], timeout: 5)
+        XCTAssertNil(err2)
+        XCTAssertEqual(h.api.consumeKeyPackagesBatchCount, 1, "Must NOT consume KeyPackages for established DM")
+        XCTAssertEqual(h.api.createChannelCount, 1, "Repeated open must NOT re-post createChannel")
+        XCTAssertEqual(h.api.updateChannelCount, 1, "Repeated open must use CID-only updateChannel lookup")
+        let establishedGroup2 = try h.client.loadGroup(with: expectedCid.rawValue)
+        XCTAssertEqual(establishedGroup2.epoch(), 1)
+        XCTAssertEqual(try h.client.exportGroupInfo(of: establishedGroup2), establishedGi1)
     }
 
     func testShouldSyncOnLiveE2eeUpgradeMatchesDMAndTeamOnly() {

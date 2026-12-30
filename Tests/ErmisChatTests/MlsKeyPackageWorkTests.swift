@@ -318,6 +318,75 @@ final class MlsKeyPackageWorkTests: XCTestCase {
         }
     }
 
+    func testDeviceUnauthorized403UploadRetainsBatchAndHaltsAutomaticRetry() throws {
+        try fixture { client, store in
+            let api = try fixtureAPI(); defer { api.session.invalidateAndCancel(); FixtureProtocol.handler = nil }
+            var uploadCalls = 0
+            var generated = 0
+            var clock = Date()
+            FixtureProtocol.handler = { request in
+                let route = request.url?.path ?? ""
+                if route.hasSuffix("ownership/inventory") {
+                    return (200, Data(#"{"version":1,"entries":[],"next_cursor":null}"#.utf8))
+                }
+                if route.hasSuffix("/count") {
+                    return (200, Data(#"{"remaining":99,"target":100,"low_watermark":99,"requested_delta":1,"refill_generation":1}"#.utf8))
+                }
+                uploadCalls += 1
+                return (403, Data(#"{"reason":"mls_device_unauthorized","message":"Device registration revoked"}"#.utf8))
+            }
+            let firstDone = expectation(description: "403 mls_device_unauthorized upload")
+            let first = try MlsKeyPackagePipeline(
+                api: api,
+                store: store,
+                assertOwner: {},
+                probe: { try client.probeKeyPackageOwnership($0) },
+                providerId: { try client.keyPackageUploadProviderId() },
+                generate: { id, pid, count in
+                    generated += 1
+                    return try client.prepareKeyPackageUpload(id: id, scope: store.scope, nativeProviderId: pid, count: count)
+                },
+                now: { clock },
+                completion: { _ in firstDone.fulfill() }
+            )
+            first.start(reason: "manual")
+            wait(for: [firstDone], timeout: 5)
+
+            let retained = try XCTUnwrap(store.read().upload)
+            XCTAssertEqual(retained.status, "retained_device_unauthorized")
+            XCTAssertEqual(retained.bytes.count, 1)
+            XCTAssertEqual(try client.probeKeyPackageOwnership(retained.refs), [true])
+            XCTAssertEqual(uploadCalls, 1)
+            XCTAssertEqual(generated, 1)
+
+            // Reload store & advance retry clock across subsequent wake -> MUST issue 0 additional uploads!
+            clock = clock.addingTimeInterval(120)
+            let reloadedStore = MlsKeyPackageWorkStore(root: store.url.deletingLastPathComponent(), scope: store.scope)
+            let secondDone = expectation(description: "subsequent wake skips retained_device_unauthorized")
+            let second = try MlsKeyPackagePipeline(
+                api: api,
+                store: reloadedStore,
+                assertOwner: {},
+                probe: { try client.probeKeyPackageOwnership($0) },
+                providerId: { try client.keyPackageUploadProviderId() },
+                generate: { _, _, _ in
+                    generated += 1
+                    XCTFail("retained_device_unauthorized must never trigger replacement generation")
+                    return []
+                },
+                now: { clock },
+                completion: { _ in secondDone.fulfill() }
+            )
+            second.start(reason: "manual")
+            wait(for: [secondDone], timeout: 5)
+
+            XCTAssertEqual(uploadCalls, 1, "retained_device_unauthorized must not retry upload automatically")
+            XCTAssertEqual(generated, 1)
+            XCTAssertEqual(try reloadedStore.read().upload?.status, "retained_device_unauthorized")
+            withExtendedLifetime([first, second, api]) {}
+        }
+    }
+
     func testNativeOwnershipBacklogContinuesAfterThreePageBound() throws {
         try fixture { client, store in
             let api = try fixtureAPI(); defer { api.session.invalidateAndCancel(); FixtureProtocol.handler = nil }

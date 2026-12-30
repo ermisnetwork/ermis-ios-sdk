@@ -19,6 +19,8 @@ struct MlsMembershipMutation: Codable {
     var needsEpochSync: Bool?
     var canRebase: Bool?
     var supersededCommitHash: Data?
+    var kpScopeKey: String?
+    var kpIdempotencyKey: String?
 }
 
 private struct MlsMembershipIntent: Codable {

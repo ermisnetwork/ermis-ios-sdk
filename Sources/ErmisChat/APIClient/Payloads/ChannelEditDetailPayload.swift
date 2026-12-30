@@ -28,8 +28,12 @@ struct ChannelEditDetailPayload: Encodable {
     var ratchetTree: [UInt8]?
     /// TLS-serialized GroupInfo bytes for MLS channel creation.
     var groupInfo: [UInt8]?
+    /// Optional explicit user IDs whose KeyPackages were included in `welcome` (`#11-P0`).
+    var welcomeTargetUserIds: [String]?
     /// Whether MLS encryption is enabled for this channel.
     var mlsEnabled: Bool?
+    /// Whether this topic is an independently gated topic (`B02-IOS-04`).
+    var gate: Bool?
 
     init(
         cid: ChannelId,
@@ -41,7 +45,8 @@ struct ChannelEditDetailPayload: Encodable {
         members: Set<UserId>,
         invites: Set<UserId>,
         coolDownDuration: Int?,
-        filterWords: [String]?
+        filterWords: [String]?,
+        gate: Bool? = nil
     ) {
         id = cid.id
         self.cid = cid
@@ -55,6 +60,7 @@ struct ChannelEditDetailPayload: Encodable {
         self.invites = invites
         self.coolDownDuration = coolDownDuration
         self.filterWords = filterWords
+        self.gate = gate
     }
 
     init(
@@ -67,7 +73,8 @@ struct ChannelEditDetailPayload: Encodable {
         members: Set<UserId> = [],
         invites: Set<UserId> = [],
         coolDownDuration: Int? = nil,
-        filterWords: [String]? = nil
+        filterWords: [String]? = nil,
+        gate: Bool? = nil
     ) {
         id = nil
         self.cid = nil
@@ -81,6 +88,7 @@ struct ChannelEditDetailPayload: Encodable {
         self.invites = invites
         self.coolDownDuration = coolDownDuration
         self.filterWords = filterWords
+        self.gate = gate
     }
 
     func encode(to encoder: Encoder) throws {
@@ -109,7 +117,11 @@ struct ChannelEditDetailPayload: Encodable {
         try container.encodeIfPresent(epoch, forKey: .epoch)
         try container.encodeE2eeBytesIfPresent(ratchetTree, forKey: .ratchetTree)
         try container.encodeE2eeBytesIfPresent(groupInfo, forKey: .groupInfo)
+        if let welcome, !welcome.isEmpty, let welcomeTargetUserIds {
+            try container.encode(welcomeTargetUserIds, forKey: .welcomeTargetUserIds)
+        }
         try container.encodeIfPresent(mlsEnabled, forKey: .mlsEnabled)
+        try container.encodeIfPresent(gate, forKey: .gate)
     }
 }
 

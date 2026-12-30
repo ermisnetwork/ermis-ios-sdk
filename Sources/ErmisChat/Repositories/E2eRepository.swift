@@ -71,7 +71,7 @@ enum E2eeMessageEpochRecoveryError: LocalizedError {
     }
 }
 
-private struct E2eeMlsRebootstrapCheckpoint: Codable, Equatable {
+struct E2eeMlsRebootstrapCheckpoint: Codable, Equatable {
     let cid: String
     let providerPath: String
     let completeBody: CompleteMlsRebootstrapRequestBody
@@ -618,7 +618,14 @@ public enum E2eeChannelReadiness: String, Equatable, Sendable {
 }
 
 enum E2eeMlsRebootstrapFailureClassifier {
+    static func isMlsDeviceUnauthorized(_ error: Error) -> Bool {
+        KeyPackageIdempotency.isMlsDeviceUnauthorized(error)
+    }
+
     static func readiness(for error: Error) -> E2eeChannelReadiness {
+        if isMlsDeviceUnauthorized(error) {
+            return .manualInterventionRequired
+        }
         let apiError: ErmisApiError?
         if let direct = error as? ErmisApiError {
             apiError = direct
@@ -722,6 +729,13 @@ class E2eRepository: EventsControllerDelegate {
     private var standardSyncFinishing = false
     let mlsClient: MlsClient
     let apiClient: APIClient
+    let keyPackageIdempotency = KeyPackageConsumeIdempotencyCoordinator()
+    lazy var mlsBootstrapCoordinator = MlsBootstrapOperationCoordinator(
+        defaults: mlsClient.userDefaults
+    )
+    private lazy var terminalDeviceUnauthorizedStore = E2eeMlsTerminalDeviceUnauthorizedStore(
+        defaults: mlsClient.userDefaults
+    )
     var mlsRolloutControls = E2eeMlsRolloutControls() {
         didSet {
             parallelSyncScheduler.maxDecryptWorkers = mlsRolloutControls.maxDecryptWorkers
@@ -954,6 +968,16 @@ class E2eRepository: EventsControllerDelegate {
         iso.formatOptions = [.withInternetDateTime]
         return iso.date(from: string)
     }
+
+    /// Tracks minimum target epochs required by advanced-epoch bootstrap catch-up (`B02-IOS-10`)
+    /// so readiness NEVER publishes `.ready` before catch-up sync applies intervening commits.
+    /// Guarded by `readinessLock`.
+    private var bootstrapCatchupTargetEpochs: [String: UInt64] = [:]
+
+    /// Test-only fault-injection seams for `B02-IOS-06` (interruption right after native save and
+    /// real merge/save failure). Always `nil` in production.
+    var onAfterBootstrapPrepareBeforeStagedPersist: ((ChannelId) throws -> Void)?
+    var onBeforeBootstrapMergeSave: ((ChannelId) throws -> Void)?
 
     /// Serializes every OpenMLS group mutation in the main app process. This includes decrypt,
     /// sync protocol events, outgoing encryption, membership commits, external join and deletion.
@@ -3815,8 +3839,15 @@ class E2eRepository: EventsControllerDelegate {
         if let store = try? mlsClient.membershipMutationStore(),
            store.hasIntent(cid: groupCid) || (try? store.load(cid: groupCid)) != nil { return .needsRetry }
         readinessLock.lock()
+        let catchupTarget = bootstrapCatchupTargetEpochs[groupCid]
         let state = readinessByCid[groupCid]
         readinessLock.unlock()
+        if let catchupTarget {
+            let localEpoch = (try? mlsClient.loadGroup(with: groupCid).epoch()) ?? 0
+            if localEpoch < catchupTarget {
+                return state ?? .restoring
+            }
+        }
         if let state {
             if [.ready, .recovered, .historyIncomplete].contains(state),
                mlsClient.hasNonOperationalGroup(cid: groupCid) { return .needsRetry }
@@ -4336,9 +4367,14 @@ class E2eRepository: EventsControllerDelegate {
         let ownerIdentity = mlsClient.identity
         let ownerUser = mlsClient.userId
         let ownerDevice = mlsClient.currentDeviceId
+        let principal = RebootstrapPrincipalContext(
+            progressOwner: progressOwner,
+            identity: ownerIdentity,
+            userId: ownerUser,
+            deviceId: ownerDevice
+        )
         apiClient.request(endpoint: .mlsGeneration(cid: cid)) { [weak self] result in
-            guard let self, self.sessionProgress.owns(progressOwner), self.mlsClient.identity === ownerIdentity,
-                  self.mlsClient.userId == ownerUser, self.mlsClient.currentDeviceId == ownerDevice else { return }
+            guard let self, self.isRebootstrapPrincipalActive(principal) else { return }
             switch result {
             case .success(let state):
                 guard state.capability.protocolVersion
@@ -4357,13 +4393,18 @@ class E2eRepository: EventsControllerDelegate {
                     self.finishBootstrap(cid: cid, state: .infrastructureRetryable)
                     return
                 }
+                if self.isTerminalDeviceUnauthorized(cid: cid.rawValue) {
+                    self.finishBootstrap(cid: cid, state: .manualInterventionRequired)
+                    return
+                }
                 if let checkpoint = self.loadMlsRebootstrapCheckpoint(cid: cid.rawValue) {
                     self.setReadiness(.rebootstrapping, for: cid.rawValue)
                     self.reconcileMlsRebootstrapCheckpoint(
                         checkpoint,
                         cid: cid,
                         trace: trace,
-                        retryCompleteIfMissing: true
+                        retryCompleteIfMissing: true,
+                        principal: principal
                     )
                     return
                 }
@@ -4385,7 +4426,7 @@ class E2eRepository: EventsControllerDelegate {
                         self.externalJoinAuthoritativeGeneration(cid: cid, trace: trace)
                     } else {
                         self.afterBootstrapDurableTurns(cid) { [weak self] in
-                            guard let self else { return }
+                            guard let self, self.isRebootstrapPrincipalActive(principal) else { return }
                             let marker = self.mlsClient.loadGenerationMarker(cid: cid.rawValue)
                             if marker?.generation == UInt64(state.groupGeneration),
                                marker?.groupId == state.groupId.map({ Data($0) }),
@@ -4409,7 +4450,7 @@ class E2eRepository: EventsControllerDelegate {
                     if self.mlsClient.isGroupLoaded(cid: cid.rawValue) {
                         self.repairGroupInfoBeforeRebootstrap(cid: cid, trace: trace)
                     } else {
-                        self.beginMlsRebootstrap(cid: cid, state: state, trace: trace)
+                        self.beginMlsRebootstrap(cid: cid, state: state, trace: trace, principal: principal)
                     }
                     return
                 }
@@ -4670,18 +4711,52 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
+    /// Immutable principal context captured at rebootstrap operation entry (`B02-IOS-08`).
+    /// Prevents delayed claim/complete/receipt callbacks after an account or device switch from
+    /// fencing the replacement principal or mutating replacement-session readiness.
+    private struct RebootstrapPrincipalContext {
+        let progressOwner: UUID
+        let identity: Identity?
+        let userId: String?
+        let deviceId: String?
+    }
+
+    private func captureRebootstrapPrincipal() -> RebootstrapPrincipalContext {
+        RebootstrapPrincipalContext(
+            progressOwner: sessionProgress.owner,
+            identity: mlsClient.identity,
+            userId: mlsClient.userId,
+            deviceId: mlsClient.currentDeviceId
+        )
+    }
+
+    private func isRebootstrapPrincipalActive(_ principal: RebootstrapPrincipalContext) -> Bool {
+        sessionProgress.owns(principal.progressOwner)
+            && mlsClient.identity === principal.identity
+            && mlsClient.userId == principal.userId
+            && mlsClient.currentDeviceId == principal.deviceId
+    }
+
     private func beginMlsRebootstrap(
         cid: ChannelId,
         state: MlsGenerationStatePayload,
-        trace: E2eeJoinTrace.Context
+        trace: E2eeJoinTrace.Context,
+        principal: RebootstrapPrincipalContext? = nil
     ) {
+        let principal = principal ?? captureRebootstrapPrincipal()
+        guard isRebootstrapPrincipalActive(principal) else { return }
+        if isTerminalDeviceUnauthorized(cid: cid.rawValue) {
+            finishBootstrap(cid: cid, state: .manualInterventionRequired)
+            return
+        }
         setReadiness(.rebootstrapping, for: cid.rawValue)
         if let checkpoint = loadMlsRebootstrapCheckpoint(cid: cid.rawValue) {
             reconcileMlsRebootstrapCheckpoint(
                 checkpoint,
                 cid: cid,
                 trace: trace,
-                retryCompleteIfMissing: true
+                retryCompleteIfMissing: true,
+                principal: principal
             )
             return
         }
@@ -4723,6 +4798,7 @@ class E2eRepository: EventsControllerDelegate {
             guard let self else { return }
             switch result {
             case .success(let claim):
+                guard self.isRebootstrapPrincipalActive(principal) else { return }
                 guard claim.operationKey == operationKey,
                       claim.expectedGeneration == state.groupGeneration,
                       claim.expectedEpoch == state.currentEpoch,
@@ -4735,7 +4811,8 @@ class E2eRepository: EventsControllerDelegate {
                     cid: cid,
                     claim: claim,
                     capability: state.capability,
-                    trace: trace
+                    trace: trace,
+                    principal: principal
                 )
             case .failure(let error):
                 trace.failure(
@@ -4744,6 +4821,16 @@ class E2eRepository: EventsControllerDelegate {
                     error: error,
                     groupLoaded: false
                 )
+                if E2eeMlsRebootstrapFailureClassifier.isMlsDeviceUnauthorized(error) {
+                    // B02-IOS-08: Fence STRICTLY the originating principal, NEVER the replacement!
+                    self.terminalDeviceUnauthorizedStore.mark(
+                        userId: principal.userId,
+                        deviceId: principal.deviceId,
+                        cid: cid.rawValue,
+                        operationId: nil
+                    )
+                }
+                guard self.isRebootstrapPrincipalActive(principal) else { return }
                 self.finishBootstrap(
                     cid: cid,
                     state: E2eeMlsRebootstrapFailureClassifier.readiness(for: error)
@@ -4756,8 +4843,10 @@ class E2eRepository: EventsControllerDelegate {
         cid: ChannelId,
         claim: MlsRebootstrapClaimPayload,
         capability: MlsRebootstrapCapabilityPayload,
-        trace: E2eeJoinTrace.Context
+        trace: E2eeJoinTrace.Context,
+        principal: RebootstrapPrincipalContext
     ) {
+        guard isRebootstrapPrincipalActive(principal) else { return }
         do {
             var selected = Array(
                 claim.recipientKeyPackages.prefix(capability.maxWelcomeRecipients)
@@ -4767,7 +4856,10 @@ class E2eRepository: EventsControllerDelegate {
                 let candidateId = UUID().uuidString.lowercased()
                 let groupId = randomMlsGroupId()
                 candidate = try performMlsMutation(cidString: cid.rawValue) {
-                    try self.mlsClient.prepareRebootstrapCandidate(
+                    guard self.isRebootstrapPrincipalActive(principal) else {
+                        throw ClientError.Unexpected("mls_rebootstrap_principal_changed")
+                    }
+                    return try self.mlsClient.prepareRebootstrapCandidate(
                         operationId: candidateId,
                         groupId: groupId,
                         keyPackages: selected.map { Data($0.keyPackage) }
@@ -4785,6 +4877,7 @@ class E2eRepository: EventsControllerDelegate {
                 }
                 selected.removeLast(max(1, selected.count / 4))
             }
+            guard isRebootstrapPrincipalActive(principal) else { return }
             let body = CompleteMlsRebootstrapRequestBody(
                 operationId: claim.operationId,
                 operationKey: claim.operationKey,
@@ -4813,7 +4906,13 @@ class E2eRepository: EventsControllerDelegate {
             )
             try saveMlsRebootstrapCheckpoint(checkpoint)
             removeMlsRebootstrapClaimIntent(cid: cid.rawValue)
-            completeMlsRebootstrap(checkpoint, candidate: candidate, cid: cid, trace: trace)
+            completeMlsRebootstrap(
+                checkpoint,
+                candidate: candidate,
+                cid: cid,
+                trace: trace,
+                principal: principal
+            )
         } catch {
             trace.failure(
                 stage: "rebootstrap_preparation_failed",
@@ -4821,6 +4920,7 @@ class E2eRepository: EventsControllerDelegate {
                 error: error,
                 groupLoaded: false
             )
+            guard isRebootstrapPrincipalActive(principal) else { return }
             finishBootstrap(cid: cid, state: .infrastructureRetryable)
         }
     }
@@ -4829,28 +4929,47 @@ class E2eRepository: EventsControllerDelegate {
         _ checkpoint: E2eeMlsRebootstrapCheckpoint,
         candidate: MlsRebootstrapCandidate,
         cid: ChannelId,
-        trace: E2eeJoinTrace.Context
+        trace: E2eeJoinTrace.Context,
+        principal: RebootstrapPrincipalContext
     ) {
+        guard isRebootstrapPrincipalActive(principal) else { return }
         apiClient.request(
             endpoint: .completeMlsRebootstrap(cid: cid, body: checkpoint.completeBody)
         ) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let receipt):
+                guard self.isRebootstrapPrincipalActive(principal) else { return }
                 self.applyMlsRebootstrapReceipt(
                     receipt,
                     checkpoint: checkpoint,
                     candidate: candidate,
                     cid: cid,
-                    trace: trace
+                    trace: trace,
+                    principal: principal
                 )
             case .failure(let error):
+                if E2eeMlsRebootstrapFailureClassifier.isMlsDeviceUnauthorized(error) {
+                    // B2-42 & B02-IOS-08: Fence STRICTLY the originating principal and reject
+                    // stale callbacks before mutating replacement-session readiness!
+                    self.terminalDeviceUnauthorizedStore.mark(
+                        userId: principal.userId,
+                        deviceId: principal.deviceId,
+                        cid: cid.rawValue,
+                        operationId: checkpoint.completeBody.operationId
+                    )
+                    guard self.isRebootstrapPrincipalActive(principal) else { return }
+                    self.finishBootstrap(cid: cid, state: .manualInterventionRequired)
+                    return
+                }
+                guard self.isRebootstrapPrincipalActive(principal) else { return }
                 self.reconcileMlsRebootstrapCheckpoint(
                     checkpoint,
                     cid: cid,
                     trace: trace,
                     retryCompleteIfMissing: false,
-                    fallbackError: error
+                    fallbackError: error,
+                    principal: principal
                 )
             }
         }
@@ -4861,8 +4980,15 @@ class E2eRepository: EventsControllerDelegate {
         cid: ChannelId,
         trace: E2eeJoinTrace.Context,
         retryCompleteIfMissing: Bool,
-        fallbackError: Error? = nil
+        fallbackError: Error? = nil,
+        principal: RebootstrapPrincipalContext? = nil
     ) {
+        let principal = principal ?? captureRebootstrapPrincipal()
+        guard isRebootstrapPrincipalActive(principal) else { return }
+        if isTerminalDeviceUnauthorized(cid: cid.rawValue) {
+            finishBootstrap(cid: cid, state: .manualInterventionRequired)
+            return
+        }
         apiClient.request(
             endpoint: .mlsRebootstrapReceipt(
                 cid: cid,
@@ -4872,6 +4998,7 @@ class E2eRepository: EventsControllerDelegate {
             guard let self else { return }
             switch result {
             case .success(let receipt):
+                guard self.isRebootstrapPrincipalActive(principal) else { return }
                 let candidate = MlsRebootstrapCandidate(
                     providerPath: checkpoint.providerPath,
                     groupId: Data(checkpoint.completeBody.groupId),
@@ -4885,9 +5012,24 @@ class E2eRepository: EventsControllerDelegate {
                     checkpoint: checkpoint,
                     candidate: candidate,
                     cid: cid,
-                    trace: trace
+                    trace: trace,
+                    principal: principal
                 )
             case .failure(let error):
+                if E2eeMlsRebootstrapFailureClassifier.isMlsDeviceUnauthorized(error) ||
+                    fallbackError.map(E2eeMlsRebootstrapFailureClassifier.isMlsDeviceUnauthorized) == true {
+                    // B02-IOS-08: Fence STRICTLY the originating principal!
+                    self.terminalDeviceUnauthorizedStore.mark(
+                        userId: principal.userId,
+                        deviceId: principal.deviceId,
+                        cid: cid.rawValue,
+                        operationId: checkpoint.completeBody.operationId
+                    )
+                    guard self.isRebootstrapPrincipalActive(principal) else { return }
+                    self.finishBootstrap(cid: cid, state: .manualInterventionRequired)
+                    return
+                }
+                guard self.isRebootstrapPrincipalActive(principal) else { return }
                 guard retryCompleteIfMissing else {
                     self.finishBootstrap(
                         cid: cid,
@@ -4909,7 +5051,8 @@ class E2eRepository: EventsControllerDelegate {
                     checkpoint,
                     candidate: candidate,
                     cid: cid,
-                    trace: trace
+                    trace: trace,
+                    principal: principal
                 )
             }
         }
@@ -4920,8 +5063,10 @@ class E2eRepository: EventsControllerDelegate {
         checkpoint: E2eeMlsRebootstrapCheckpoint,
         candidate: MlsRebootstrapCandidate,
         cid: ChannelId,
-        trace: E2eeJoinTrace.Context
+        trace: E2eeJoinTrace.Context,
+        principal: RebootstrapPrincipalContext
     ) {
+        guard isRebootstrapPrincipalActive(principal) else { return }
         do {
             switch receipt.state {
             case .activated, .deliveryFailedRetryable:
@@ -4934,6 +5079,9 @@ class E2eRepository: EventsControllerDelegate {
                     throw ClientError.Unexpected("MLS rebootstrap receipt binding mismatch.")
                 }
                 try performMlsMutation(cidString: cid.rawValue) {
+                    guard self.isRebootstrapPrincipalActive(principal) else {
+                        throw ClientError.Unexpected("mls_rebootstrap_principal_changed")
+                    }
                     try self.mlsClient.activateRebootstrapCandidate(
                         cid: cid.rawValue,
                         generation: UInt64(receipt.currentGeneration),
@@ -4941,9 +5089,8 @@ class E2eRepository: EventsControllerDelegate {
                         candidate: candidate
                     )
                 }
-                let installedOwner = mlsClient.identity
                 apiClient.request(endpoint: .mlsGeneration(cid: cid)) { [weak self] result in
-                    guard let self, self.mlsClient.identity === installedOwner else { return }
+                    guard let self, self.isRebootstrapPrincipalActive(principal) else { return }
                     do {
                         let state = try result.get()
                         guard let control = try self.observeRecoveryControl(state, cid: cid),
@@ -4982,6 +5129,7 @@ class E2eRepository: EventsControllerDelegate {
                 error: error,
                 groupLoaded: false
             )
+            guard isRebootstrapPrincipalActive(principal) else { return }
             finishBootstrap(cid: cid, state: .infrastructureRetryable)
         }
     }
@@ -5045,6 +5193,32 @@ class E2eRepository: EventsControllerDelegate {
 
     private func removeMlsRebootstrapCheckpoint(cid: String) {
         mlsClient.userDefaults.removeObject(forKey: mlsRebootstrapCheckpointKey(cid: cid))
+    }
+
+    func markTerminalDeviceUnauthorized(cid: String, operationId: String?) {
+        terminalDeviceUnauthorizedStore.mark(
+            userId: mlsClient.userId,
+            deviceId: mlsClient.currentDeviceId,
+            cid: cid,
+            operationId: operationId
+        )
+    }
+
+    func isTerminalDeviceUnauthorized(cid: String) -> Bool {
+        terminalDeviceUnauthorizedStore.isFenced(
+            userId: mlsClient.userId,
+            deviceId: mlsClient.currentDeviceId,
+            cid: cid
+        )
+    }
+
+    /// Explicitly clears the terminal device-unauthorized recovery fence after verified re-authorization.
+    public func clearTerminalDeviceUnauthorized(cid: String? = nil) {
+        terminalDeviceUnauthorizedStore.clear(
+            userId: mlsClient.userId,
+            deviceId: mlsClient.currentDeviceId,
+            cid: cid
+        )
     }
 
     private func hasVerifiedLiveSync(_ cid: String) -> Bool {
@@ -5298,14 +5472,56 @@ class E2eRepository: EventsControllerDelegate {
     }
 
     private func canPublishReady(scope: String, owner: UUID, minimumEpoch: UInt64? = nil) -> Bool {
-        (try? performMlsMutation(cidString: scope) {
+        readinessLock.lock()
+        let catchupTarget = bootstrapCatchupTargetEpochs[scope]
+        readinessLock.unlock()
+        let effectiveMinimumEpoch: UInt64? = {
+            switch (minimumEpoch, catchupTarget) {
+            case let (a?, b?): return max(a, b)
+            case let (a?, nil): return a
+            case let (nil, b?): return b
+            case (nil, nil): return nil
+            }
+        }()
+        return (try? performMlsMutation(cidString: scope) {
             guard self.sessionProgress.owns(owner), self.recoveryControlAllowsReady(cid: scope),
                   let cid = try? ChannelId(cid: scope),
                   self.bootstrapCompletionState(for: cid) == .ready,
                   let group = try? self.mlsClient.loadGroup(with: scope) else { return false }
-            if let minimumEpoch, !group.isOperational() || group.epoch() < minimumEpoch { return false }
+            if let effectiveMinimumEpoch, !group.isOperational() || group.epoch() < effectiveMinimumEpoch { return false }
             return self.canEncrypt(in: group, scopeCid: scope)
         }) ?? false
+    }
+
+    func beginBootstrapCatchup(cid: ChannelId, targetEpoch: UInt64) {
+        let scope = mlsGroupCid(for: cid).rawValue
+        readinessLock.lock()
+        bootstrapCatchupTargetEpochs[scope] = max(bootstrapCatchupTargetEpochs[scope] ?? 0, targetEpoch)
+        readinessLock.unlock()
+        setReadiness(.restoring, for: scope)
+    }
+
+    func finishBootstrapCatchup(cid: ChannelId, targetEpoch: UInt64) {
+        let scope = mlsGroupCid(for: cid).rawValue
+        let reachedTarget: Bool = (try? performMlsMutation(cidString: scope) {
+            guard let group = try? self.mlsClient.loadGroup(with: scope) else { return false }
+            return group.isOperational() && group.epoch() >= targetEpoch
+        }) ?? false
+        if reachedTarget {
+            readinessLock.lock()
+            if (bootstrapCatchupTargetEpochs[scope] ?? 0) <= targetEpoch {
+                bootstrapCatchupTargetEpochs.removeValue(forKey: scope)
+            }
+            readinessLock.unlock()
+            setReadiness(.ready, for: scope, allowUnreadyDowngrade: false)
+        } else {
+            setReadiness(.needsRetry, for: scope)
+        }
+    }
+
+    func performE2eChannelSync(cid: ChannelId, completion: @escaping () -> Void) {
+        let scope = mlsGroupCid(for: cid)
+        runSync(forCidStrings: [scope.rawValue], completion: completion)
     }
 
     private func setReadiness(
@@ -5321,6 +5537,9 @@ class E2eRepository: EventsControllerDelegate {
             state = .needsRetry
         }
         guard sessionProgress.owns(owner) else { return }
+        if state != .manualInterventionRequired, isTerminalDeviceUnauthorized(cid: cidString) {
+            state = .manualInterventionRequired
+        }
         readinessLock.lock()
         let previousState = readinessByCid.updateValue(state, forKey: cidString)
         let terminalStates: Set<E2eeChannelReadiness> = [
@@ -10670,160 +10889,459 @@ class E2eRepository: EventsControllerDelegate {
         in cid: ChannelId,
         targetUserIds: [String],
         requiredRecipientIds: [String]? = nil,
-        completion: @escaping (Result<(keyPackages: [KeyPackage], welcomeTargetUserIds: [String], deferredExternalJoin: Bool), Error>) -> Void
+        projectId: String? = nil,
+        completion: @escaping (Result<(keyPackages: [KeyPackage], welcomeTargetUserIds: [String]?, deferredExternalJoin: Bool, kpScopeKey: String, idempotencyKey: String), Error>) -> Void
     ) {
         let currentUserId = mlsClient.userId
         let selfSet = Set([currentUserId].compactMap { $0 })
         let isDirect = cid.type == .messaging
         let explicitRequiredRecipients = Set(requiredRecipientIds ?? targetUserIds).subtracting(selfSet)
-        apiClient.request(endpoint: .consumeKeyPackages(cid: cid, targetUserIds: targetUserIds), completion: { result in
-            switch result {
-            case .success(let payload):
-                let coveredRecipients = Set(payload.members.filter { !$0.keyPackages.isEmpty }.map(\.userId))
-                let outcomeRequiredRecipients = Set((payload.outcomes ?? []).map(\.userId)).subtracting(selfSet)
-                let requiredRecipients = explicitRequiredRecipients.union(outcomeRequiredRecipients)
-                if isDirect {
-                    // Q4 = A: DM strictly requires every peer recipient to have at least one valid KeyPackage.
-                    guard requiredRecipients.isSubset(of: coveredRecipients) else {
-                        completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
-                        return
+        let resolvedProjectId = KeyPackageIdempotency.validUuidOrNil(projectId ?? cid.projectId)
+        // B02-AND-06: Derive scope strictly from canonical transmitted targetUserIds (`[]` when omitted).
+        let kpScopeKey = keyPackageIdempotency.buildScopeKey(
+            userId: currentUserId,
+            deviceId: mlsClient.currentDeviceId,
+            projectId: resolvedProjectId,
+            endpoint: "by_cid",
+            purpose: .enableE2ee,
+            cid: cid.rawValue,
+            targets: targetUserIds
+        )
+        let idempotencyKey: String
+        switch keyPackageIdempotency.acquireKey(scopeKey: kpScopeKey, cid: cid.rawValue) {
+        case .key(let k):
+            idempotencyKey = k
+        case .replayUnavailable:
+            completion(.failure(ClientError.Unexpected("key_package_idempotency_replay_unavailable")))
+            return
+        case .capacityExceeded:
+            completion(.failure(ClientError.Unexpected("key_package_idempotency_capacity_exceeded")))
+            return
+        }
+        apiClient.request(
+            endpoint: .consumeKeyPackages(
+                cid: cid,
+                targetUserIds: targetUserIds,
+                purpose: .enableE2ee,
+                projectId: resolvedProjectId,
+                idempotencyKey: idempotencyKey
+            ),
+            completion: { [weak self] result in
+                switch result {
+                case .success(let payload):
+                    self?.keyPackageIdempotency.markCommitted(scopeKey: kpScopeKey, expectedKey: idempotencyKey)
+                    let coveredRecipients = Set(payload.members.filter { !$0.keyPackages.isEmpty }.map(\.userId))
+                    let outcomeRequiredRecipients = Set((payload.outcomes ?? []).map(\.userId)).subtracting(selfSet)
+                    let requiredRecipients = explicitRequiredRecipients.union(outcomeRequiredRecipients)
+                    let memberKeyPackages = payload.members.reduce(into: [[UInt8]]()) { acc, memberPackage in
+                        acc.append(contentsOf: memberPackage.keyPackages.map(\.keyPackage))
                     }
-                }
-                let memberKeyPackages = payload.members.reduce(into: [[UInt8]]()) { result, memberPackage in
-                    let keyPackages = memberPackage.keyPackages.map({ $0.keyPackage })
-                    result.append(contentsOf: keyPackages)
-                }
-                if isDirect {
-                    guard !memberKeyPackages.isEmpty || requiredRecipients.isEmpty else {
-                        completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
-                        return
+                    if isDirect {
+                        // Q4 = A: DM strictly requires every peer recipient to have at least one valid KeyPackage.
+                        guard requiredRecipients.isSubset(of: coveredRecipients),
+                              !memberKeyPackages.isEmpty || requiredRecipients.isEmpty else {
+                            // B02-WTS-15: Retire UUIDv7 ONLY if zero KPs were consumed on server;
+                            // retain within TTL when creator sibling KPs were returned/consumed.
+                            if memberKeyPackages.isEmpty {
+                                self?.keyPackageIdempotency.retireKey(scopeKey: kpScopeKey, expectedKey: idempotencyKey)
+                            }
+                            completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
+                            return
+                        }
                     }
-                }
-                let welcomeTargets = coveredRecipients.subtracting(selfSet).sorted()
-                let deferred = payload.deferredExternalJoin == true
-                do {
-                    let keyPackages = try memberKeyPackages.map { bytes in
-                        try KeyPackage.fromBytes(data: Data(bytes))
+                    // B02-AND-04: Never omit welcome_target_user_ids when Welcome is nonempty
+                    // (including sibling-only Welcomes where coveredRecipients == {currentUserId}).
+                    let welcomeTargets = KeyPackageIdempotency.resolveEnableWelcomeTargetUserIds(
+                        coveredUserIds: coveredRecipients,
+                        hasNonEmptyWelcome: !memberKeyPackages.isEmpty
+                    )
+                    let deferred = payload.deferredExternalJoin == true
+                    do {
+                        let keyPackages = try memberKeyPackages.map { bytes in
+                            try KeyPackage.fromBytes(data: Data(bytes))
+                        }
+                        completion(.success((
+                            keyPackages: keyPackages,
+                            welcomeTargetUserIds: welcomeTargets,
+                            deferredExternalJoin: deferred,
+                            kpScopeKey: kpScopeKey,
+                            idempotencyKey: idempotencyKey
+                        )))
+                    } catch {
+                        completion(.failure(error))
                     }
-                    completion(.success((keyPackages: keyPackages, welcomeTargetUserIds: welcomeTargets, deferredExternalJoin: deferred)))
-                } catch {
+                case .failure(let error):
+                    self?.keyPackageIdempotency.recordError(
+                        scopeKey: kpScopeKey,
+                        expectedKey: idempotencyKey,
+                        error: error,
+                        consumedOnServer: false
+                    )
+                    log.error(
+                        "[MLS] state=key_consume_failed \(PrivacySafeLogMetadata.errorFields(error))"
+                    )
                     completion(.failure(error))
                 }
-            case .failure(let error):
-                log.error(
-                    "[MLS] state=key_consume_failed \(PrivacySafeLogMetadata.errorFields(error))"
-                )
-                completion(.failure(error))
             }
-        })
+        )
     }
 
     func consumeKeyPackages(
         in cid: ChannelId,
         targetUserIds: [String],
         requiredRecipientIds: [String]? = nil,
+        purpose: KeyPackageConsumePurpose? = nil,
+        projectId: String? = nil,
         completion: @escaping (Result<[KeyPackage], Error>) -> Void
     ) {
         let currentUserId = mlsClient.userId
         let selfSet = Set([currentUserId].compactMap { $0 })
         let explicitRequiredRecipients = Set(requiredRecipientIds ?? targetUserIds).subtracting(selfSet)
-        apiClient.request(endpoint: .consumeKeyPackages(cid: cid, targetUserIds: targetUserIds), completion: { result in
-            switch result {
-            case .success(let payload):
-                let coveredRecipients = Set(payload.members.filter { !$0.keyPackages.isEmpty }.map(\.userId))
-                let outcomeRequiredRecipients = Set((payload.outcomes ?? []).map(\.userId)).subtracting(selfSet)
-                let requiredRecipients = explicitRequiredRecipients.union(outcomeRequiredRecipients)
-                guard requiredRecipients.isSubset(of: coveredRecipients) else {
-                    completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
-                    return
-                }
-                let memberKeyPackages = payload.members.reduce(into: [[UInt8]]()) { result, memberPackage in
-                    let keyPackages = memberPackage.keyPackages.map({ $0.keyPackage})
-                    result.append(contentsOf: keyPackages)
-                }
-                guard !memberKeyPackages.isEmpty || requiredRecipients.isEmpty else {
-                    completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
-                    return
-                }
-
-                do {
-                    let keyPackages = try memberKeyPackages.map { bytes in
-                        try KeyPackage.fromBytes(data: Data(bytes))
+        let resolvedProjectId = KeyPackageIdempotency.validUuidOrNil(projectId ?? cid.projectId)
+        let idempotencyKey = KeyPackageIdempotency.generateUuidV7()
+        apiClient.request(
+            endpoint: .consumeKeyPackages(
+                cid: cid,
+                targetUserIds: targetUserIds,
+                purpose: purpose,
+                projectId: resolvedProjectId,
+                idempotencyKey: idempotencyKey
+            ),
+            completion: { result in
+                switch result {
+                case .success(let payload):
+                    let coveredRecipients = Set(payload.members.filter { !$0.keyPackages.isEmpty }.map(\.userId))
+                    let outcomeRequiredRecipients = Set((payload.outcomes ?? []).map(\.userId)).subtracting(selfSet)
+                    let requiredRecipients = explicitRequiredRecipients.union(outcomeRequiredRecipients)
+                    guard requiredRecipients.isSubset(of: coveredRecipients) else {
+                        completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
+                        return
                     }
-                    completion(.success(keyPackages))
-                } catch {
+                    let memberKeyPackages = payload.members.reduce(into: [[UInt8]]()) { result, memberPackage in
+                        let keyPackages = memberPackage.keyPackages.map({ $0.keyPackage})
+                        result.append(contentsOf: keyPackages)
+                    }
+                    guard !memberKeyPackages.isEmpty || requiredRecipients.isEmpty else {
+                        completion(.failure(ClientError.Unexpected("Recipient KeyPackage inventory is incomplete")))
+                        return
+                    }
+
+                    do {
+                        let keyPackages = try memberKeyPackages.map { bytes in
+                            try KeyPackage.fromBytes(data: Data(bytes))
+                        }
+                        completion(.success(keyPackages))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                case .failure(let error):
+                    log.error(
+                        "[MLS] state=key_consume_failed \(PrivacySafeLogMetadata.errorFields(error))"
+                    )
                     completion(.failure(error))
                 }
-            case .failure(let error):
-                log.error(
-                    "[MLS] state=key_consume_failed \(PrivacySafeLogMetadata.errorFields(error))"
-                )
-                completion(.failure(error))
             }
-        })
+        )
     }
-    
-    /// Consumes available KeyPackages for `targetUserIds` under Option B2 (uhm-021):
-    /// missing KeyPackages for some or all targets are NOT an error; those recipients
-    /// remain pending invites and join via External Join (`GET /group_info`) once they
-    /// sign in and accept. Strict KP coverage remains enforced by `consumeKeyPackages(in:...)`
-    /// for `enableEncryption`.
-    func consumeKeyPackagesBatch(targetUserIds: [String], completion: @escaping (Result<[KeyPackage], Error>) -> Void) {
-        apiClient.request(endpoint: .consumeKeyPackagesBatch(userIds: targetUserIds), completion: { result in
-            switch result {
-            case .success(let payload):
-                let memberKeyPackages = payload.members.reduce(into: [[UInt8]]()) { result, memberPackage in
-                    let keyPackages = memberPackage.keyPackages.map({ $0.keyPackage })
-                    result.append(contentsOf: keyPackages)
-                }
 
-                do {
-                    let keyPackages = try memberKeyPackages.map { bytes in
-                        try KeyPackage.fromBytes(data: Data(bytes))
+    /// Consumes available KeyPackages for `targetUserIds` under Option B2 (uhm-021).
+    /// Legacy 2-argument call preserves omitted `purpose` with a fresh RFC 9562 UUIDv7;
+    /// migrated callers supply explicit `purpose`, optional `cid`/`parentCid`, and `projectId`
+    /// routed through `keyPackageIdempotency`.
+    func consumeKeyPackagesBatch(
+        targetUserIds: [String],
+        purpose: KeyPackageConsumePurpose? = nil,
+        cid: String? = nil,
+        parentCid: String? = nil,
+        countPerDevice: Int? = nil,
+        projectId: String? = nil,
+        completion: @escaping (Result<[KeyPackage], Error>) -> Void
+    ) {
+        consumeKeyPackagesBatchTracked(
+            targetUserIds: targetUserIds,
+            purpose: purpose,
+            cid: cid,
+            parentCid: parentCid,
+            countPerDevice: countPerDevice,
+            projectId: projectId
+        ) { result in
+            completion(result.map(\.keyPackages))
+        }
+    }
+
+    func consumeKeyPackagesBatchTracked(
+        targetUserIds: [String],
+        purpose: KeyPackageConsumePurpose?,
+        cid: String? = nil,
+        parentCid: String? = nil,
+        countPerDevice: Int? = nil,
+        projectId: String? = nil,
+        excludedUserIds: Set<String> = [],
+        completion: @escaping (Result<(keyPackages: [KeyPackage], coveredUserIds: Set<String>, kpScopeKey: String?, idempotencyKey: String), Error>) -> Void
+    ) {
+        let resolvedProjectId = KeyPackageIdempotency.validUuidOrNil(projectId)
+        let kpScopeKey: String?
+        let idempotencyKey: String
+        if let purpose {
+            let scope = keyPackageIdempotency.buildScopeKey(
+                userId: mlsClient.userId,
+                deviceId: mlsClient.currentDeviceId,
+                projectId: resolvedProjectId,
+                endpoint: "batch",
+                purpose: purpose,
+                cid: cid,
+                parentCid: parentCid,
+                countPerDevice: max(1, countPerDevice ?? 1),
+                targets: targetUserIds
+            )
+            switch keyPackageIdempotency.acquireKey(scopeKey: scope, cid: cid) {
+            case .key(let k):
+                kpScopeKey = scope
+                idempotencyKey = k
+            case .replayUnavailable:
+                completion(.failure(ClientError.Unexpected("key_package_idempotency_replay_unavailable")))
+                return
+            case .capacityExceeded:
+                completion(.failure(ClientError.Unexpected("key_package_idempotency_capacity_exceeded")))
+                return
+            }
+        } else {
+            kpScopeKey = nil
+            idempotencyKey = KeyPackageIdempotency.generateUuidV7()
+        }
+
+        apiClient.request(
+            endpoint: .consumeKeyPackagesBatch(
+                userIds: targetUserIds,
+                purpose: purpose,
+                cid: cid,
+                parentCid: parentCid,
+                countPerDevice: countPerDevice,
+                projectId: resolvedProjectId,
+                idempotencyKey: idempotencyKey
+            ),
+            completion: { [weak self] result in
+                switch result {
+                case .success(let payload):
+                    if let kpScopeKey {
+                        self?.keyPackageIdempotency.markCommitted(scopeKey: kpScopeKey, expectedKey: idempotencyKey)
                     }
-                    completion(.success(keyPackages))
-                } catch {
+                    let eligibleMembers = payload.members.filter { memberPackage in
+                        !excludedUserIds.contains(memberPackage.userId)
+                    }
+                    let coveredUserIds = Set(
+                        eligibleMembers
+                            .filter { !$0.keyPackages.isEmpty }
+                            .map(\.userId)
+                    )
+                    let memberKeyPackages = eligibleMembers.reduce(into: [[UInt8]]()) { acc, memberPackage in
+                        acc.append(contentsOf: memberPackage.keyPackages.map(\.keyPackage))
+                    }
+                    do {
+                        let keyPackages = try memberKeyPackages.map { bytes in
+                            try KeyPackage.fromBytes(data: Data(bytes))
+                        }
+                        completion(.success((
+                            keyPackages: keyPackages,
+                            coveredUserIds: coveredUserIds,
+                            kpScopeKey: kpScopeKey,
+                            idempotencyKey: idempotencyKey
+                        )))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                case .failure(let error):
+                    if let kpScopeKey {
+                        self?.keyPackageIdempotency.recordError(
+                            scopeKey: kpScopeKey,
+                            expectedKey: idempotencyKey,
+                            error: error,
+                            consumedOnServer: false
+                        )
+                    }
+                    log.error(
+                        "[MLS] state=keypackage_consume_failed target_count=\(targetUserIds.count) "
+                            + PrivacySafeLogMetadata.errorFields(error)
+                    )
                     completion(.failure(error))
                 }
-            case .failure(let error):
-                log.error(
-                    "[MLS] state=keypackage_consume_failed target_count=\(targetUserIds.count) "
-                        + PrivacySafeLogMetadata.errorFields(error)
-                )
-                completion(.failure(error))
             }
-        })
+        )
     }
 
-    /// Creates the initial epoch-0 MLS bundle for E2EE channel creation (Option B2):
-    /// - When `memberKeypackages` is non-empty, commits `addMembers` producing a real `welcome`.
-    /// - When `memberKeypackages` is empty (0 recipient KPs), stages a solo `selfUpdate` commit
-    ///   (`epoch 0 -> 1` on merge) with non-empty `ratchet_tree` + `group_info` and no `welcome`
-    ///   so 0-KP invitees can External Join after signing in and accepting.
+    func fetchAuthoritativeGroupInfo(
+        cid: ChannelId,
+        completion: @escaping (Result<GroupInfoPayload, Error>) -> Void
+    ) {
+        apiClient.request(endpoint: .getGroupInfo(cid: cid), completion: completion)
+    }
+
+    enum LocalBootstrapGroupState {
+        case absent
+        case established(epoch: UInt64, hasPendingCommit: Bool)
+        case stagedEpoch0(groupId: Data, ratchetTree: Data, hasPendingCommit: Bool)
+        case uncertainError(Error)
+    }
+
+    /// Strict serialized provider inspection before consuming KeyPackages or staging a bootstrap
+    /// (`B02-IOS-02`). Distinguishes confirmed `.GroupNotFound` from existing groups (including
+    /// established groups with pending membership commits!) and uncertain provider read failures.
+    func inspectLocalGroupStateForBootstrap(cid: ChannelId) -> LocalBootstrapGroupState {
+        do {
+            return try performMlsMutation(cidString: cid.rawValue) {
+                do {
+                    let group = try self.mlsClient.loadGroup(with: cid.rawValue)
+                    let epoch = group.epoch()
+                    if epoch >= 1 {
+                        return .established(epoch: epoch, hasPendingCommit: group.hasPendingCommit())
+                    }
+                    return .stagedEpoch0(
+                        groupId: group.groupId(),
+                        ratchetTree: group.exportRatchetTree().toBytes(),
+                        hasPendingCommit: group.hasPendingCommit()
+                    )
+                } catch let error as MlsError {
+                    if case .GroupNotFound = error {
+                        return .absent
+                    }
+                    return .uncertainError(error)
+                } catch {
+                    return .uncertainError(error)
+                }
+            }
+        } catch {
+            return .uncertainError(error)
+        }
+    }
+
+    /// Ownership- and exact-candidate-fenced cleanup for a definitively rejected transmission-#1 or
+    /// proven losing epoch-1 bootstrap candidate (`B02-IOS-02`).
+    /// Requires live `verifyOwnership()`, matching principal `(userId, deviceId)`, generation 0,
+    /// epoch 0, exact `expectedGroupId`, AND exact `expectedRatchetTree` (binding to THIS
+    /// candidate's unique random HPKE Leaf 0 public key) INSIDE `performMlsMutation`.
+    @discardableResult
+    func removeStagedCandidateIfMatches(
+        cid: ChannelId,
+        expectedGroupId: Data,
+        expectedRatchetTree: Data,
+        expectedUserId: String,
+        expectedDeviceId: String,
+        verifyOwnership: @escaping () -> Bool
+    ) -> Bool {
+        guard !expectedGroupId.isEmpty, !expectedRatchetTree.isEmpty else { return false }
+        return (try? performMlsMutation(cidString: cid.rawValue) {
+            guard verifyOwnership(),
+                  self.mlsClient.userId == expectedUserId,
+                  (self.mlsClient.currentDeviceId ?? "") == expectedDeviceId else {
+                return false
+            }
+            do {
+                let store = try self.mlsClient.membershipMutationStore()
+                let hasIntent = store.hasIntent(cid: cid.rawValue)
+                let hasRecord = (try store.load(cid: cid.rawValue)) != nil
+                if hasIntent || hasRecord {
+                    return false
+                }
+            } catch {
+                return false
+            }
+            if let marker = self.mlsClient.loadGenerationMarker(cid: cid.rawValue),
+               marker.generation > 0 {
+                return false
+            }
+            let group: Group
+            do {
+                group = try self.mlsClient.loadGroup(with: cid.rawValue)
+            } catch {
+                return false
+            }
+            guard group.epoch() == 0,
+                  group.groupId() == expectedGroupId,
+                  group.exportRatchetTree().toBytes() == expectedRatchetTree else {
+                return false
+            }
+            try? self.mlsClient.clearPendingCommit(in: cid)
+            try self.mlsClient.deleteGroup(cid: cid.rawValue)
+            return true
+        }) ?? false
+    }
+
+    /// Ownership- and provider-fenced MLS bootstrap bundle preparation (`B02-IOS-02`):
+    /// - Validates `verifyOwnership()`, absence of unresolved membership mutations, and strict
+    ///   absence of ANY pre-existing group INSIDE `performMlsMutation` (never uses
+    ///   `loadOrCreateGroup` and never deletes a pre-existing group!).
+    /// - Rolls back ONLY the brand-new group created in this call if `addMember`/`selfUpdate` fails.
+    func prepareBootstrapMlsBundle(
+        for cid: ChannelId,
+        memberKeypackages: [KeyPackage],
+        expectedUserId: String,
+        expectedDeviceId: String,
+        verifyOwnership: @escaping () -> Bool
+    ) throws -> (commitBundle: CommitBundle, ratchetTree: RatchetTree, groupInfo: Data, epoch: Int, groupId: Data, ratchetTreeBytes: Data) {
+        try performMlsMutation(cidString: cid.rawValue) {
+            guard verifyOwnership(),
+                  self.mlsClient.userId == expectedUserId,
+                  (self.mlsClient.currentDeviceId ?? "") == expectedDeviceId else {
+                throw ClientError.Unexpected("mls_bootstrap_ownership_lost")
+            }
+            do {
+                let store = try self.mlsClient.membershipMutationStore()
+                let hasIntent = store.hasIntent(cid: cid.rawValue)
+                let hasRecord = (try store.load(cid: cid.rawValue)) != nil
+                if hasIntent || hasRecord {
+                    throw ClientError.Unexpected("mls_pending_membership_mutation_exists")
+                }
+            } catch let error as ClientError {
+                throw error
+            } catch {
+                throw ClientError.Unexpected("mls_membership_store_read_failed")
+            }
+            do {
+                let existing = try self.mlsClient.loadGroup(with: cid.rawValue)
+                throw ClientError.Unexpected("mls_existing_group_present epoch=\(existing.epoch())")
+            } catch let error as MlsError {
+                guard case .GroupNotFound = error else { throw error }
+            }
+            let group = try self.mlsClient.createGroup(with: cid.rawValue)
+            do {
+                let commitBundle: CommitBundle
+                if memberKeypackages.isEmpty {
+                    commitBundle = try self.mlsClient.selfUpdate(in: group)
+                } else {
+                    commitBundle = try self.mlsClient.addMember(
+                        to: group,
+                        memberKeyPackages: memberKeypackages
+                    )
+                }
+                let ratchetTree = group.exportRatchetTree()
+                let ratchetTreeBytes = ratchetTree.toBytes()
+                guard let groupInfo = commitBundle.groupInfo, !groupInfo.isEmpty else {
+                    throw ClientError("[MLS] create channel failed, no group info in commit bundle")
+                }
+                let epoch = Int(group.epoch())
+                return (commitBundle, ratchetTree, groupInfo, epoch, group.groupId(), ratchetTreeBytes)
+            } catch {
+                // Roll back ONLY the brand-new group we just created above after proving absence.
+                try? self.mlsClient.clearPendingCommit(in: cid)
+                try? self.mlsClient.deleteGroup(cid: cid.rawValue)
+                throw error
+            }
+        }
+    }
+
+    /// Legacy compatibility wrapper delegating to `prepareBootstrapMlsBundle` with strict non-overwrite.
     func createChannelMlsBundle(
         for cid: ChannelId,
         memberKeypackages: [KeyPackage]
     ) throws -> (CommitBundle, RatchetTree, Data, Int) {
-        try performMlsMutation(cidString: cid.rawValue) {
-            let group = try self.mlsClient.loadOrCreateGroup(with: cid.rawValue)
-            let commitBundle: CommitBundle
-            if memberKeypackages.isEmpty {
-                commitBundle = try self.mlsClient.selfUpdate(in: group)
-            } else {
-                commitBundle = try self.mlsClient.addMember(
-                    to: group,
-                    memberKeyPackages: memberKeypackages
-                )
-            }
-
-            let ratchetTree = group.exportRatchetTree()
-
-            guard let groupInfo = commitBundle.groupInfo, !groupInfo.isEmpty else {
-                throw ClientError("[MLS] create channel failed, no group info in commit bundle")
-            }
-            let epoch = Int(group.epoch())
-            return (commitBundle, ratchetTree, groupInfo, epoch)
-        }
+        let prepared = try prepareBootstrapMlsBundle(
+            for: cid,
+            memberKeypackages: memberKeypackages,
+            expectedUserId: mlsClient.userId ?? "",
+            expectedDeviceId: mlsClient.currentDeviceId ?? "",
+            verifyOwnership: { true }
+        )
+        return (prepared.commitBundle, prepared.ratchetTree, prepared.groupInfo, prepared.epoch)
     }
     
     func addMember(to cid: ChannelId, memberKeypackages: [KeyPackage]) throws -> (CommitBundle, RatchetTree, Data, Int) {
@@ -10877,7 +11395,14 @@ class E2eRepository: EventsControllerDelegate {
     
     // MARK: - Pending Remove Member
 
-    func prepareMembershipAdd(cid: ChannelId, targets: Set<String>, ghosts: [String], keyPackages: [KeyPackage]) throws {
+    func prepareMembershipAdd(
+        cid: ChannelId,
+        targets: Set<String>,
+        ghosts: [String],
+        keyPackages: [KeyPackage],
+        kpScopeKey: String? = nil,
+        kpIdempotencyKey: String? = nil
+    ) throws {
         try performMlsMutation(cidString: cid.rawValue) {
             let store = try self.mlsClient.membershipMutationStore()
             guard try store.load(cid: cid.rawValue) == nil else { throw ClientError.Unexpected("Resume staged membership mutation first") }
@@ -10888,7 +11413,8 @@ class E2eRepository: EventsControllerDelegate {
             let record = MlsMembershipMutation(accountId: self.mlsClient.userId ?? "", cid: cid.rawValue, action: "add",
                 targets: targets.sorted(), ghosts: ghosts.sorted(), groupId: group.groupId(), commit: bundle.0.commit,
                 welcome: bundle.0.welcome ?? Data(), ratchetTree: bundle.1.toBytes(),
-                groupInfo: try self.requireMembershipGroupInfo(bundle.0), epoch: bundle.2)
+                groupInfo: try self.requireMembershipGroupInfo(bundle.0), epoch: bundle.2,
+                kpScopeKey: kpScopeKey, kpIdempotencyKey: kpIdempotencyKey)
             try store.save(record)
             try store.finishIntent(cid: cid.rawValue)
             self.traceMembershipMutation(record, stage: "created")
@@ -11015,6 +11541,9 @@ class E2eRepository: EventsControllerDelegate {
                 do { try self.markMembershipEpochStale(cid: cid) } catch { result = error }
             } else if let error, record.action == "add", Self.isMembershipAlreadyExistsOrInvited(error) {
                 try? self.abortRejectedMembershipMutation(cid: cid, expectedCommit: record.commit, stage: "aborted_already_exists_or_invited")
+                if let kpScope = record.kpScopeKey, let kpKey = record.kpIdempotencyKey {
+                    self.keyPackageIdempotency.retireKey(scopeKey: kpScope, expectedKey: kpKey)
+                }
                 // Only attribute the generic server error to a specific user when the batch had a
                 // single target. For multi-user batches the backend error does not identify which
                 // target conflicted, so leave `pendingUserIds` empty rather than misclassifying
@@ -11027,6 +11556,9 @@ class E2eRepository: EventsControllerDelegate {
                 )
             } else if let error, Self.isDefiniteTerminalMembershipRejection(error, action: record.action) {
                 try? self.abortRejectedMembershipMutation(cid: cid, expectedCommit: record.commit, stage: "aborted_terminal_rejection")
+                if let kpScope = record.kpScopeKey, let kpKey = record.kpIdempotencyKey {
+                    self.keyPackageIdempotency.fenceReplayUnavailable(scopeKey: kpScope, expectedKey: kpKey)
+                }
             }
             if result == nil {
                 do {
@@ -11084,6 +11616,9 @@ class E2eRepository: EventsControllerDelegate {
     static func isMembershipEpochStale(_ error: Error) -> Bool {
         let api = (error as? ErmisApiError) ?? ((error as? ClientError)?.underlyingError as? ErmisApiError)
         guard let api, [400, 409].contains(api.httpStatusCode) else { return false }
+        if api.reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "epoch_stale" {
+            return true
+        }
         return api.message.lowercased().contains("epoch_stale:")
     }
 
@@ -11106,7 +11641,7 @@ class E2eRepository: EventsControllerDelegate {
         let normalized = api.message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return false }
         // Never abort epoch_stale or transition-pending retries.
-        if normalized.contains("mls_transition_pending") || normalized.contains("epoch_stale") {
+        if isMembershipEpochStale(error) || normalized.contains("mls_transition_pending") || normalized.contains("epoch_stale") {
             return false
         }
         if action == "add", isMembershipAlreadyExistsOrInvited(error) {
@@ -11269,6 +11804,11 @@ class E2eRepository: EventsControllerDelegate {
         try membershipMutationStageHook("merged")
         traceMembershipMutation(record, stage: "merged")
         try mlsClient.membershipMutationStore().remove(cid: record.cid)
+        // B02-IOS-05: Retire the exact logical operation's KP idempotency key upon definitive
+        // completion so subsequent remove+re-add within 60s issues a fresh UUIDv7!
+        if let kpScope = record.kpScopeKey, let kpKey = record.kpIdempotencyKey {
+            keyPackageIdempotency.retireKey(scopeKey: kpScope, expectedKey: kpKey)
+        }
     }
 
     static func hasNewerActiveMembership(
@@ -12936,6 +13476,96 @@ class E2eRepository: EventsControllerDelegate {
         return "healthy"
     }
     
+    /// Serialized exact-candidate bootstrap installation (`B02-IOS-09`):
+    /// Verifies live ownership, originating `(userId, deviceId)`, generation 0, absence of
+    /// pending membership mutations, exact `expectedGroupId`, pre-merge `expectedRatchetTree`,
+    /// and active pending commit BEFORE merging; on idempotent retry after native merge already
+    /// persisted (`acceptedAwaitingLocalInstall`), verifies `!hasPendingCommit()` and exact Leaf-0
+    /// key continuity against `expectedGroupInfo` so an operational replacement candidate can NEVER
+    /// be silently accepted!
+    func installAcceptedBootstrapCommit(
+        cid: ChannelId,
+        expectedGroupId: Data,
+        expectedRatchetTree: Data,
+        expectedGroupInfo: Data,
+        acceptedEpoch: Int,
+        expectedUserId: String,
+        expectedDeviceId: String,
+        verifyOwnership: @escaping () -> Bool
+    ) throws -> UInt64 {
+        guard !expectedGroupId.isEmpty, !expectedRatchetTree.isEmpty, !expectedGroupInfo.isEmpty else {
+            throw ClientError.Unexpected("mls_bootstrap_install_missing_candidate_evidence")
+        }
+        guard let expectedParsed = MlsGroupInfoTlsInspector.inspect(expectedGroupInfo),
+              case let .occupied(expectedLeaf0Enc, expectedLeaf0Sig) = expectedParsed.leaf0 else {
+            throw ClientError.Unexpected("mls_bootstrap_install_invalid_expected_group_info")
+        }
+        return try performMlsMutation(cidString: cid.rawValue) {
+            guard verifyOwnership(),
+                  self.mlsClient.userId == expectedUserId,
+                  (self.mlsClient.currentDeviceId ?? "") == expectedDeviceId else {
+                throw ClientError.Unexpected("mls_bootstrap_ownership_lost")
+            }
+            if let marker = self.mlsClient.loadGenerationMarker(cid: cid.rawValue),
+               marker.generation > 0 {
+                throw ClientError.Unexpected("mls_bootstrap_install_superseded_generation")
+            }
+            let store = try self.mlsClient.membershipMutationStore()
+            let hasIntent = store.hasIntent(cid: cid.rawValue)
+            let hasRecord = (try store.load(cid: cid.rawValue)) != nil
+            if hasIntent || hasRecord {
+                throw ClientError.Unexpected("mls_bootstrap_install_pending_membership_mutation")
+            }
+            let group = try self.mlsClient.loadGroup(with: cid.rawValue)
+            guard group.groupId() == expectedGroupId else {
+                throw ClientError.Unexpected("mls_bootstrap_install_group_id_mismatch")
+            }
+            let currentEpoch = group.epoch()
+            if currentEpoch == 0 {
+                guard group.hasPendingCommit() else {
+                    throw ClientError.Unexpected("mls_bootstrap_install_missing_pending_commit")
+                }
+                let actualTree = group.exportRatchetTree().toBytes()
+                guard actualTree == expectedRatchetTree else {
+                    throw ClientError.Unexpected("mls_bootstrap_install_candidate_mismatch")
+                }
+                if let hook = self.onBeforeBootstrapMergeSave {
+                    try hook(cid)
+                }
+                try self.mlsClient.mergePendingCommit(in: cid)
+                let merged = try self.mlsClient.loadGroup(with: cid.rawValue)
+                guard merged.epoch() >= 1,
+                      merged.groupId() == expectedGroupId,
+                      !merged.hasPendingCommit() else {
+                    throw ClientError.Unexpected("mls_bootstrap_install_post_merge_invalid")
+                }
+                let liveGi = try self.mlsClient.exportGroupInfo(of: merged, withRatchetTree: true)
+                guard let liveParsed = MlsGroupInfoTlsInspector.inspect(liveGi),
+                      case let .occupied(liveEnc, liveSig) = liveParsed.leaf0,
+                      liveEnc == expectedLeaf0Enc,
+                      liveSig == expectedLeaf0Sig else {
+                    throw ClientError.Unexpected("mls_bootstrap_install_post_merge_leaf_mismatch")
+                }
+                return merged.epoch()
+            } else {
+                // Idempotent retry after native merge+save already succeeded (e.g., Core Data
+                // persistence failed earlier): reject any unrelated pending membership commit and
+                // require exact Leaf-0 key continuity against our staged `expectedGroupInfo`!
+                guard !group.hasPendingCommit() else {
+                    throw ClientError.Unexpected("mls_bootstrap_install_unrelated_pending_commit")
+                }
+                let liveGi = try self.mlsClient.exportGroupInfo(of: group, withRatchetTree: true)
+                guard let liveParsed = MlsGroupInfoTlsInspector.inspect(liveGi),
+                      case let .occupied(liveEnc, liveSig) = liveParsed.leaf0,
+                      liveEnc == expectedLeaf0Enc,
+                      liveSig == expectedLeaf0Sig else {
+                    throw ClientError.Unexpected("mls_bootstrap_install_installed_candidate_mismatch")
+                }
+                return currentEpoch
+            }
+        }
+    }
+
     func mergePendingCommit(in cid: ChannelId) throws {
         try performMlsMutation(cidString: cid.rawValue) {
             try self.mlsClient.mergePendingCommit(in: cid)
@@ -12997,6 +13627,7 @@ class E2eRepository: EventsControllerDelegate {
     
     public func reset() {
         loginTime = nil
+        apiClient.clearServerCapabilitiesCache()
         stopRuntimeOperations()
         do {
             try mlsClient.reset()
@@ -13011,11 +13642,18 @@ class E2eRepository: EventsControllerDelegate {
     func purgeCurrentUserState() throws {
         let currentUserId = mlsClient.userId
         loginTime = nil
+        apiClient.clearServerCapabilitiesCache()
         stopRuntimeOperations()
         if let currentUserId {
             var removedCursors = mlsClient.userDefaults.dictionary(forKey: Self.removedCursorKey) ?? [:]
             removedCursors.removeValue(forKey: currentUserId)
             mlsClient.userDefaults.set(removedCursors, forKey: Self.removedCursorKey)
+            terminalDeviceUnauthorizedStore.clear(
+                userId: currentUserId,
+                deviceId: mlsClient.currentDeviceId,
+                cid: nil
+            )
+            mlsBootstrapCoordinator.clearPersisted(userId: currentUserId)
         }
         try performMlsMutation(cidStrings: ["__all_groups__"]) {
             try self.mlsClient.purgeCurrentUserData()
@@ -13036,12 +13674,18 @@ class E2eRepository: EventsControllerDelegate {
         syncLock.unlock()
         realtimeGapGate.reset()
         bootstrapQueue.reset()
+        keyPackageIdempotency.clear()
+        // B02-IOS-06: Preserve durable staged bootstraps across runtime reset / restart so native
+        // pending commits remain reconcilable; clear only in-flight tokens!
+        mlsBootstrapCoordinator.clearActiveInFlightOnly()
+        terminalDeviceUnauthorizedStore.clearInMemoryOnly()
         syncThrottleQueue.async { [weak self] in
             self?.pendingSyncWorkItem?.cancel(); self?.pendingSyncWorkItem = nil; self?.lastSyncTriggeredAt = nil
             self?.autoHealWorkItem?.cancel(); self?.autoHealWorkItem = nil; self?.autoHealAttempts = 0; self?.autoHealPendingScopes.removeAll()
         }
         readinessLock.lock()
         readinessByCid.removeAll()
+        bootstrapCatchupTargetEpochs.removeAll()
         dormantBootstrapScopes.removeAll()
         bootstrapStartedAt.removeAll()
         lastBootstrapConnectionId = nil

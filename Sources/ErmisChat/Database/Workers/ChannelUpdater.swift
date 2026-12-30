@@ -5,6 +5,7 @@
 import CoreData
 import Foundation
 import ErmisShared
+import open_mls_ios
 
 /// Makes a channel query call to the backend and updates the local storage with the results.
 class ChannelUpdater: Worker {
@@ -232,18 +233,26 @@ class ChannelUpdater: Worker {
 
         let endpoint: Endpoint<ChannelPayload> = {
             if channelQuery.parentCid != nil {
-                return .createTopic(isUpdate: isChannelCreate, query: channelQuery)
+                // B02-IOS-04: `isUpdate: false` selects `.createTopic`; `isUpdate: true` selects `.editTopic`.
+                return .createTopic(isUpdate: !isChannelCreate, query: channelQuery)
             } else {
                 return isChannelCreate ? .createChannel(query: channelQuery) :
                     .updateChannel(query: channelQuery)
             }
         }()
         var cid: ChannelId
-        if isChannelCreate, channelQuery.mlsEnabled == true {
+        // B02-IOS-04: Non-gated inherited topics (`parentCid != nil && gate == false`) inherit
+        // parent encryption and MUST NOT run independent KP consumption or MLS group creation.
+        let isTopic = channelQuery.parentCid != nil
+        let isInheritedNonGatedTopic = isTopic && channelQuery.channelPayload?.gate == false
+        if isChannelCreate, channelQuery.mlsEnabled == true, !isInheritedNonGatedTopic {
             let userIds = Array(channelQuery.channelPayload?.members ?? [])
-            
+            let currentUserId = e2eRepository.mlsClient.userId ?? ""
+            let deviceScope = e2eRepository.mlsClient.currentDeviceId ?? ""
+            let canonicalProjectId = KeyPackageIdempotency.validUuidOrNil(channelQuery.projectId) ?? channelQuery.projectId
+
             if channelQuery.channelPayload?.type == .messaging {
-                let channelId = e2eRepository.hashChannelId(projectId: channelQuery.projectId, userIds: userIds)
+                let channelId = e2eRepository.hashChannelId(projectId: canonicalProjectId, userIds: userIds)
                 cid = channelId
             } else if let channelId = channelQuery.cid {
                 cid = channelId
@@ -251,67 +260,651 @@ class ChannelUpdater: Worker {
                 completion(.failure(ClientError.Unexpected("CID nil when creating channel")))
                 return
             }
-                        
-            e2eRepository.consumeKeyPackagesBatch(targetUserIds: userIds, completion: { [weak self, cid] result in
-                guard let self else {
-                    return
-                }
-                switch result {
-                case .success(let keyPackages):
-                    do {
-                        let (commitBundle, ratchetTree, groupInfo, epoch) = try e2eRepository.createChannelMlsBundle(
-                            for: cid,
-                            memberKeypackages: keyPackages
-                        )
 
-                        var updatedQuery = channelQuery
-                        updatedQuery.channelPayload?.cid = cid
-                        updatedQuery.channelPayload?.commit = commitBundle.commit.uint8Array
-                        updatedQuery.channelPayload?.welcome = commitBundle.welcome.flatMap {
-                            $0.isEmpty ? nil : $0.uint8Array
-                        }
-                        updatedQuery.channelPayload?.epoch = epoch
-                        updatedQuery.channelPayload?.ratchetTree = ratchetTree.toBytes().uint8Array
-                        updatedQuery.channelPayload?.groupInfo = groupInfo.uint8Array
-                        updatedQuery.channelPayload?.mlsEnabled = channelQuery.mlsEnabled
+            let bootstrapScope = MlsBootstrapOperationCoordinator.ScopeKey(
+                userId: currentUserId,
+                deviceId: deviceScope,
+                projectId: canonicalProjectId,
+                targetKey: "create:\(cid.rawValue)"
+            )
+            let incomingIntentFingerprint = MlsBootstrapOperationCoordinator.createIntentFingerprint(
+                query: channelQuery,
+                cid: cid,
+                canonicalProjectId: canonicalProjectId
+            )
 
-                        let e2eEndpoint: Endpoint<ChannelPayload> = .createChannel(query: updatedQuery)
+            // Capture long-lived collaborators directly so deallocating transient `ChannelUpdater`
+            // mid-request NEVER strands `opToken` (`B02-IOS-07`).
+            let repo = self.e2eRepository
+            let api = self.apiClient
 
-                        apiClient.request(endpoint: e2eEndpoint) { [weak self] result in
-                            guard let self else {
+            // B02-IOS-06: Fail closed on corrupt/unreadable persisted bootstrap evidence BEFORE any
+            // KeyPackage consumption or destructive cleanup.
+            if repo.mlsBootstrapCoordinator.isPersistenceUnhealthy {
+                completion(.failure(ClientError.Unexpected("mls_bootstrap_persistence_corrupt")))
+                return
+            }
+
+            // B02-IOS-02, B02-IOS-03 & B02-IOS-06: Inspect existing local MLS group inside
+            // `performMlsMutation` BEFORE consuming KeyPackages for BOTH DM and Team/Topic!
+            let hasDurableBootstrapEvidence = repo.mlsBootstrapCoordinator.hasStaged(scope: bootstrapScope)
+                || repo.mlsBootstrapCoordinator.hasPreparationIntent(scope: bootstrapScope)
+            if !hasDurableBootstrapEvidence {
+                switch repo.inspectLocalGroupStateForBootstrap(cid: cid) {
+                case .established:
+                    let reopenQuery = ChannelQuery(
+                        cid: cid,
+                        parentCid: channelQuery.parentCid,
+                        topicCid: channelQuery.topicCid,
+                        pageSize: channelQuery.pagination?.pageSize,
+                        paginationParameter: channelQuery.pagination?.parameter,
+                        membersLimit: channelQuery.membersLimit,
+                        watchersLimit: channelQuery.watchersLimit
+                    )
+                    api.request(endpoint: .updateChannel(query: reopenQuery)) { result in
+                        switch result {
+                        case .success(let payload):
+                            guard payload.channel.cid == cid, payload.channel.mlsEnabled else {
+                                completion(
+                                    .failure(
+                                        ClientError.Unexpected(
+                                            "mls_established_reopen_incompatible_channel"
+                                        )
+                                    )
+                                )
                                 return
                             }
-                            switch result {
-                            case .success(let payload):
-                                do {
-                                    if payload.channel.mlsEnabled {
-                                        try e2eRepository.mergePendingCommit(in: cid)
-                                    } else {
-                                        try? e2eRepository.clearPendingCommit(in: cid)
-                                    }
-                                    completion(result)
-                                } catch {
-                                    completion(.failure(error))
-                                }
-                            case .failure(let error):
-                                do {
-                                    try e2eRepository.clearPendingCommit(in: cid)
-                                } catch (let e) {
-                                
-                                }
-                                completion(.failure(error))
+                            completion(.success(payload))
+                        case .failure(let error):
+                            completion(.failure(error))
+                        }
+                    }
+                    return
+                case .stagedEpoch0:
+                    completion(.failure(ClientError.Unexpected("mls_orphaned_epoch0_candidate_without_evidence")))
+                    return
+                case .uncertainError(let loadError):
+                    completion(.failure(loadError))
+                    return
+                case .absent:
+                    break
+                }
+            }
 
+            guard let opToken = repo.mlsBootstrapCoordinator.tryBegin(
+                scope: bootstrapScope,
+                cid: cid.rawValue
+            ) else {
+                completion(.failure(ClientError.Unexpected("MLS channel creation is already in flight.")))
+                return
+            }
+
+            let isStillOwned: () -> Bool = {
+                repo.mlsBootstrapCoordinator.isOwner(opToken)
+                    && repo.mlsClient.userId == bootstrapScope.userId
+                    && (repo.mlsClient.currentDeviceId ?? "") == bootstrapScope.deviceId
+            }
+
+            let makeCreateEndpoint: (ChannelQuery) -> Endpoint<ChannelPayload> = { q in
+                if q.parentCid != nil {
+                    return .createTopic(isUpdate: false, query: q)
+                }
+                return .createChannel(query: q)
+            }
+
+            // B02-IOS-06 & B02-IOS-09: Perform serialized exact-candidate installation BEFORE
+            // retiring coordinator/UUID; on install/mismatch error, durably retain
+            // `acceptedAwaitingLocalInstall` so retry installs locally with 0 HTTP and replacement
+            // candidates are NEVER merged!
+            let installAcceptedCreate: (
+                MlsBootstrapOperationCoordinator.StagedBootstrap,
+                Int,
+                Bool,
+                ChannelPayload?,
+                Error?
+            ) -> Void = { staged, acceptedEpoch, needsCatchupSync, channelPayload, conflictError in
+                guard isStillOwned() else {
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                    completion(.failure(ClientError.Unexpected("mls_bootstrap_ownership_lost")))
+                    return
+                }
+                if needsCatchupSync {
+                    repo.beginBootstrapCatchup(cid: cid, targetEpoch: UInt64(max(1, acceptedEpoch)))
+                }
+                do {
+                    _ = try repo.installAcceptedBootstrapCommit(
+                        cid: cid,
+                        expectedGroupId: staged.expectedGroupId,
+                        expectedRatchetTree: staged.expectedRatchetTree,
+                        expectedGroupInfo: staged.expectedGroupInfo,
+                        acceptedEpoch: acceptedEpoch,
+                        expectedUserId: bootstrapScope.userId,
+                        expectedDeviceId: bootstrapScope.deviceId,
+                        verifyOwnership: isStillOwned
+                    )
+                } catch {
+                    _ = repo.mlsBootstrapCoordinator.markAcceptedAwaitingLocalInstall(
+                        opToken,
+                        acceptedEpoch: acceptedEpoch,
+                        needsCatchupSync: needsCatchupSync
+                    )
+                    completion(.failure(error))
+                    return
+                }
+                guard repo.mlsBootstrapCoordinator.complete(opToken) else {
+                    completion(.failure(ClientError.Unexpected("mls_bootstrap_ownership_lost")))
+                    return
+                }
+                if !staged.kpScopeKey.isEmpty {
+                    repo.keyPackageIdempotency.retireKey(
+                        scopeKey: staged.kpScopeKey,
+                        expectedKey: staged.idempotencyKey
+                    )
+                }
+                let finishDelivery: () -> Void = {
+                    if let conflictError {
+                        completion(.failure(conflictError))
+                    } else if let channelPayload {
+                        completion(.success(channelPayload))
+                    } else {
+                        let fetchQuery = ChannelQuery(cid: cid)
+                        api.request(endpoint: .updateChannel(query: fetchQuery)) { fetchRes in
+                            switch fetchRes {
+                            case .success(let payload):
+                                completion(.success(payload))
+                            case .failure(let err):
+                                completion(.failure(err))
                             }
                         }
-                    } catch let error {
-                        log.error("Failed to add member to group", subsystems: .mls)
-                        completion(.failure(error))
                     }
-                case .failure(let error):
-                    log.error("Consume channel's keypackage failed: \(error)", subsystems: .mls)
+                }
+                if needsCatchupSync {
+                    repo.performE2eChannelSync(cid: cid) {
+                        repo.finishBootstrapCatchup(cid: cid, targetEpoch: UInt64(max(1, acceptedEpoch)))
+                        finishDelivery()
+                    }
+                } else {
+                    finishDelivery()
+                }
+            }
+
+            let reconcileCreateOutcome: (
+                MlsBootstrapOperationCoordinator.StagedBootstrap,
+                ChannelPayload?,
+                Error?
+            ) -> Void = { staged, channelPayload, failureError in
+                repo.fetchAuthoritativeGroupInfo(cid: cid) { giResult in
+                    guard isStillOwned() else {
+                        repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                        completion(.failure(ClientError.Unexpected("mls_bootstrap_ownership_lost")))
+                        return
+                    }
+                    switch giResult {
+                    case .success(let info):
+                        let outcome = MlsBootstrapOperationCoordinator.verifyAuthoritativeGroupInfo(
+                            serverGroupInfo: Data(info.groupInfo),
+                            serverGroupId: info.groupId.map { Data($0) },
+                            serverEpoch: info.epoch,
+                            serverGroupGeneration: info.groupGeneration,
+                            isStale: info.isStale,
+                            expectedGroupInfo: staged.expectedGroupInfo
+                        )
+                        switch outcome {
+                        case .acceptedEpoch1:
+                            installAcceptedCreate(staged, max(1, info.epoch), false, channelPayload ?? info.channel, nil)
+                        case .acceptedAdvancedEpoch:
+                            installAcceptedCreate(staged, max(1, info.epoch), true, channelPayload ?? info.channel, nil)
+                        case .provenCompetingWinner:
+                            // B02-IOS-02: Remove exact staged candidate WHILE opToken is still owned!
+                            repo.removeStagedCandidateIfMatches(
+                                cid: cid,
+                                expectedGroupId: staged.expectedGroupId,
+                                expectedRatchetTree: staged.expectedRatchetTree,
+                                expectedUserId: bootstrapScope.userId,
+                                expectedDeviceId: bootstrapScope.deviceId,
+                                verifyOwnership: isStillOwned
+                            )
+                            guard repo.mlsBootstrapCoordinator.complete(opToken) else {
+                                completion(.failure(ClientError.Unexpected("mls_bootstrap_ownership_lost")))
+                                return
+                            }
+                            if !staged.kpScopeKey.isEmpty {
+                                repo.keyPackageIdempotency.retireKey(
+                                    scopeKey: staged.kpScopeKey,
+                                    expectedKey: staged.idempotencyKey
+                                )
+                            }
+                            repo.performE2eChannelSync(cid: cid)
+                            completion(.success(channelPayload ?? info.channel))
+                        case .pending:
+                            _ = repo.mlsBootstrapCoordinator.handleTransmissionFailure(
+                                opToken,
+                                isDefinitePreCommit4xx: false
+                            )
+                            completion(.failure(failureError ?? ClientError.Unexpected("mls_bootstrap_outcome_pending")))
+                        }
+                    case .failure:
+                        _ = repo.mlsBootstrapCoordinator.handleTransmissionFailure(
+                            opToken,
+                            isDefinitePreCommit4xx: false
+                        )
+                        completion(.failure(failureError ?? ClientError.Unexpected("mls_bootstrap_outcome_pending")))
+                    }
+                }
+            }
+
+            let stageAndTransmitCreate: (String, String, [KeyPackage], [String]?, ChannelQuery) -> Void = {
+                kpScopeKey, idempotencyKey, keyPackages, welcomeTargetUserIds, baseQuery in
+                do {
+                    let prepared = try repo.prepareBootstrapMlsBundle(
+                        for: cid,
+                        memberKeypackages: keyPackages,
+                        expectedUserId: bootstrapScope.userId,
+                        expectedDeviceId: bootstrapScope.deviceId,
+                        verifyOwnership: isStillOwned
+                    )
+
+                    var updatedQuery = baseQuery
+                    updatedQuery.channelPayload?.cid = cid
+                    updatedQuery.channelPayload?.commit = prepared.commitBundle.commit.uint8Array
+                    updatedQuery.channelPayload?.welcome = prepared.commitBundle.welcome.flatMap {
+                        $0.isEmpty ? nil : $0.uint8Array
+                    }
+                    updatedQuery.channelPayload?.epoch = prepared.epoch
+                    updatedQuery.channelPayload?.ratchetTree = prepared.ratchetTreeBytes.uint8Array
+                    updatedQuery.channelPayload?.groupInfo = prepared.groupInfo.uint8Array
+                    updatedQuery.channelPayload?.mlsEnabled = baseQuery.mlsEnabled
+                    if isTopic {
+                        // B02-IOS-04 & #11-P0: Independent MLS topics MUST send `gate: true` and
+                        // explicit `welcome_target_user_ids` excluding ineligible parent members.
+                        updatedQuery.channelPayload?.gate = true
+                        if let welcomeBytes = updatedQuery.channelPayload?.welcome, !welcomeBytes.isEmpty {
+                            updatedQuery.channelPayload?.welcomeTargetUserIds = welcomeTargetUserIds
+                        } else {
+                            updatedQuery.channelPayload?.welcomeTargetUserIds = nil
+                        }
+                    }
+
+                    // Test seam (`B02-IOS-06`) to simulate interruption right after native save
+                    // and before durable staged-record persistence.
+                    if let hook = repo.onAfterBootstrapPrepareBeforeStagedPersist {
+                        try hook(cid)
+                    }
+
+                    let staged = try repo.mlsBootstrapCoordinator.recordStagedTransmissionOrThrow(
+                        token: opToken,
+                        cid: cid.rawValue,
+                        kpScopeKey: kpScopeKey,
+                        idempotencyKey: idempotencyKey,
+                        intentFingerprint: incomingIntentFingerprint,
+                        payload: updatedQuery,
+                        expectedGroupInfo: prepared.groupInfo,
+                        expectedGroupId: prepared.groupId,
+                        expectedRatchetTree: prepared.ratchetTreeBytes
+                    )
+
+                    api.request(endpoint: makeCreateEndpoint(updatedQuery)) { result in
+                        guard isStillOwned() else {
+                            repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                            completion(.failure(ClientError.Unexpected("mls_bootstrap_ownership_lost")))
+                            return
+                        }
+                        switch result {
+                        case .success(let payload):
+                            if payload.channel.mlsEnabled {
+                                // B02-AND-10: Confirm authoritative GroupInfo BEFORE merging!
+                                reconcileCreateOutcome(staged, payload, nil)
+                            } else {
+                                repo.removeStagedCandidateIfMatches(
+                                    cid: cid,
+                                    expectedGroupId: prepared.groupId,
+                                    expectedRatchetTree: prepared.ratchetTreeBytes,
+                                    expectedUserId: bootstrapScope.userId,
+                                    expectedDeviceId: bootstrapScope.deviceId,
+                                    verifyOwnership: isStillOwned
+                                )
+                                if repo.mlsBootstrapCoordinator.complete(opToken), !kpScopeKey.isEmpty {
+                                    repo.keyPackageIdempotency.retireKey(
+                                        scopeKey: kpScopeKey,
+                                        expectedKey: idempotencyKey
+                                    )
+                                }
+                                completion(.success(payload))
+                            }
+                        case .failure(let error):
+                            let isDefinite = KeyPackageIdempotency.isDefinitePreCommitRejection(error)
+                            if repo.mlsBootstrapCoordinator.canDeleteOnDefiniteFirstFailure(
+                                opToken,
+                                isDefinitePreCommit4xx: isDefinite
+                            ) {
+                                repo.removeStagedCandidateIfMatches(
+                                    cid: cid,
+                                    expectedGroupId: prepared.groupId,
+                                    expectedRatchetTree: prepared.ratchetTreeBytes,
+                                    expectedUserId: bootstrapScope.userId,
+                                    expectedDeviceId: bootstrapScope.deviceId,
+                                    verifyOwnership: isStillOwned
+                                )
+                            }
+                            if repo.mlsBootstrapCoordinator.handleTransmissionFailure(
+                                opToken,
+                                isDefinitePreCommit4xx: isDefinite
+                            ), !kpScopeKey.isEmpty {
+                                repo.keyPackageIdempotency.fenceReplayUnavailable(
+                                    scopeKey: kpScopeKey,
+                                    expectedKey: idempotencyKey
+                                )
+                            }
+                            completion(.failure(error))
+                        }
+                    }
+                } catch let error {
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                    log.error("Failed to stage MLS channel bootstrap", subsystems: .mls)
                     completion(.failure(error))
                 }
-            })
+            }
+
+            // Staged retry path (persisted across runtime resets / restarts — `B02-IOS-06`, `B02-IOS-11`):
+            if let staged = repo.mlsBootstrapCoordinator.getStaged(scope: bootstrapScope) {
+                let stagedFingerprint: String = {
+                    if !staged.intentFingerprint.isEmpty { return staged.intentFingerprint }
+                    if let q = staged.payload as? ChannelQuery {
+                        return MlsBootstrapOperationCoordinator.createIntentFingerprint(
+                            query: q,
+                            cid: cid,
+                            canonicalProjectId: canonicalProjectId
+                        )
+                    }
+                    return ""
+                }()
+                if stagedFingerprint != incomingIntentFingerprint {
+                    // B02-IOS-11: Different logical creation intent (e.g., changed roster/invites/gate)
+                    // MUST NEVER transmit the stale persisted ChannelQuery! Reconcile the existing
+                    // operation read-only and surface an explicit conflict/pending error.
+                    if staged.acceptedAwaitingLocalInstall {
+                        installAcceptedCreate(
+                            staged,
+                            staged.acceptedEpoch ?? 1,
+                            staged.needsCatchupSync,
+                            nil,
+                            ClientError.Unexpected("mls_create_intent_conflict_existing_channel_accepted")
+                        )
+                        return
+                    }
+                    repo.fetchAuthoritativeGroupInfo(cid: cid) { giResult in
+                        guard isStillOwned() else {
+                            repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                            completion(.failure(ClientError.Unexpected("mls_bootstrap_ownership_lost")))
+                            return
+                        }
+                        switch giResult {
+                        case .success(let info):
+                            let outcome = MlsBootstrapOperationCoordinator.verifyAuthoritativeGroupInfo(
+                                serverGroupInfo: Data(info.groupInfo),
+                                serverGroupId: info.groupId.map { Data($0) },
+                                serverEpoch: info.epoch,
+                                serverGroupGeneration: info.groupGeneration,
+                                isStale: info.isStale,
+                                expectedGroupInfo: staged.expectedGroupInfo
+                            )
+                            switch outcome {
+                            case .acceptedEpoch1:
+                                installAcceptedCreate(
+                                    staged,
+                                    max(1, info.epoch),
+                                    false,
+                                    nil,
+                                    ClientError.Unexpected("mls_create_intent_conflict_existing_channel_accepted")
+                                )
+                            case .acceptedAdvancedEpoch:
+                                installAcceptedCreate(
+                                    staged,
+                                    max(1, info.epoch),
+                                    true,
+                                    nil,
+                                    ClientError.Unexpected("mls_create_intent_conflict_existing_channel_accepted")
+                                )
+                            case .provenCompetingWinner:
+                                repo.removeStagedCandidateIfMatches(
+                                    cid: cid,
+                                    expectedGroupId: staged.expectedGroupId,
+                                    expectedRatchetTree: staged.expectedRatchetTree,
+                                    expectedUserId: bootstrapScope.userId,
+                                    expectedDeviceId: bootstrapScope.deviceId,
+                                    verifyOwnership: isStillOwned
+                                )
+                                _ = repo.mlsBootstrapCoordinator.complete(opToken)
+                                if !staged.kpScopeKey.isEmpty {
+                                    repo.keyPackageIdempotency.retireKey(
+                                        scopeKey: staged.kpScopeKey,
+                                        expectedKey: staged.idempotencyKey
+                                    )
+                                }
+                                repo.performE2eChannelSync(cid: cid)
+                                completion(.failure(ClientError.Unexpected("mls_create_intent_conflict_superseded")))
+                            case .pending:
+                                repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                                completion(.failure(ClientError.Unexpected("mls_create_intent_conflict_pending")))
+                            }
+                        case .failure:
+                            repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                            completion(.failure(ClientError.Unexpected("mls_create_intent_conflict_pending")))
+                        }
+                    }
+                    return
+                }
+                if staged.acceptedAwaitingLocalInstall {
+                    installAcceptedCreate(staged, staged.acceptedEpoch ?? 1, staged.needsCatchupSync, nil, nil)
+                    return
+                }
+                if let stagedQuery = staged.payload as? ChannelQuery {
+                    guard let updatedStaged = repo.mlsBootstrapCoordinator.recordStagedRetry(opToken) else {
+                        repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                        completion(.failure(ClientError.Unexpected("mls_bootstrap_persistence_failed")))
+                        return
+                    }
+                    api.request(endpoint: makeCreateEndpoint(stagedQuery)) { result in
+                        guard isStillOwned() else {
+                            repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                            completion(.failure(ClientError.Unexpected("mls_bootstrap_ownership_lost")))
+                            return
+                        }
+                        switch result {
+                        case .success(let payload):
+                            if payload.channel.mlsEnabled {
+                                reconcileCreateOutcome(updatedStaged, payload, nil)
+                            } else {
+                                repo.removeStagedCandidateIfMatches(
+                                    cid: cid,
+                                    expectedGroupId: updatedStaged.expectedGroupId,
+                                    expectedRatchetTree: updatedStaged.expectedRatchetTree,
+                                    expectedUserId: bootstrapScope.userId,
+                                    expectedDeviceId: bootstrapScope.deviceId,
+                                    verifyOwnership: isStillOwned
+                                )
+                                if repo.mlsBootstrapCoordinator.complete(opToken), !updatedStaged.kpScopeKey.isEmpty {
+                                    repo.keyPackageIdempotency.retireKey(
+                                        scopeKey: updatedStaged.kpScopeKey,
+                                        expectedKey: updatedStaged.idempotencyKey
+                                    )
+                                }
+                                completion(.success(payload))
+                            }
+                        case .failure(let error):
+                            reconcileCreateOutcome(updatedStaged, nil, error)
+                        }
+                    }
+                    return
+                }
+                // Staged record exists without reconstructable payload -> reconcile directly via GroupInfo!
+                reconcileCreateOutcome(staged, nil, nil)
+                return
+            }
+
+            // B02-IOS-06: Deterministic interrupted-preparation recovery (interrupted AFTER
+            // KP consume / native save and BEFORE durable staged-record persistence) with ZERO
+            // additional KeyPackage consumption!
+            if let prepIntent = repo.mlsBootstrapCoordinator.getPreparationIntent(scope: bootstrapScope) {
+                switch repo.inspectLocalGroupStateForBootstrap(cid: cid) {
+                case .established:
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                    completion(.failure(ClientError.Unexpected("mls_bootstrap_existing_established_group")))
+                    return
+                case .uncertainError(let err):
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                    completion(.failure(err))
+                    return
+                case .stagedEpoch0(let gid, let tree, _):
+                    let removed = repo.removeStagedCandidateIfMatches(
+                        cid: cid,
+                        expectedGroupId: prepIntent.expectedGroupId ?? gid,
+                        expectedRatchetTree: prepIntent.expectedRatchetTree ?? tree,
+                        expectedUserId: bootstrapScope.userId,
+                        expectedDeviceId: bootstrapScope.deviceId,
+                        verifyOwnership: isStillOwned
+                    )
+                    guard removed else {
+                        repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                        completion(.failure(ClientError.Unexpected("mls_interrupted_candidate_cleanup_failed")))
+                        return
+                    }
+                case .absent:
+                    break
+                }
+                if prepIntent.intentFingerprint != incomingIntentFingerprint {
+                    try? repo.mlsBootstrapCoordinator.clearPreparationIntent(opToken)
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                    completion(.failure(ClientError.Unexpected("mls_create_intent_conflict_interrupted_cleaned")))
+                    return
+                }
+                do {
+                    let recoveredKps = try prepIntent.consumedKeyPackageBytes.map {
+                        try KeyPackage.fromBytes(data: Data($0))
+                    }
+                    stageAndTransmitCreate(
+                        prepIntent.kpScopeKey,
+                        prepIntent.idempotencyKey,
+                        recoveredKps,
+                        prepIntent.welcomeTargetUserIds,
+                        channelQuery
+                    )
+                } catch {
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                    completion(.failure(error))
+                }
+                return
+            }
+
+            // #11-P0: Exclude ineligible parent members (`Pending`/`Rejected`/`Skipped`/`Banned`/`Blocked`)
+            // from gated topic KeyPackage fetches, ratchet tree construction, and `welcome_target_user_ids`
+            // while keeping Group Admin Muted (`restricted_until`) active members eligible (decision M2).
+            var gatedTopicExcludedUserIds: Set<String> = []
+            let kpTargetUserIds: [String]
+            if isTopic, let parentCid = channelQuery.parentCid {
+                var parentInputs: [KeyPackageIdempotency.MemberBootstrapEligibilityInput] = []
+                var parentRosterComplete = false
+                database.viewContext.performAndWait {
+                    guard let parentDTO = ChannelDTO.load(cid: parentCid, context: self.database.viewContext) else {
+                        return
+                    }
+                    parentInputs = parentDTO.members.map { member in
+                        KeyPackageIdempotency.MemberBootstrapEligibilityInput(
+                            userId: member.user.userId,
+                            role: member.channelRoleRaw.map(MemberRole.init(rawValue:)),
+                            isBanned: member.isBanned,
+                            isBlocked: member.isBlocked
+                        )
+                    }
+                    let loadedJoinedCount = parentDTO.members.filter(\.isJoined).count
+                    parentRosterComplete = parentDTO.memberCount > 0 && loadedJoinedCount >= parentDTO.memberCount
+                }
+                let filtered = KeyPackageIdempotency.filterGatedTopicBootstrapTargets(
+                    requestedUserIds: userIds,
+                    currentUserId: currentUserId,
+                    parentMembers: parentInputs,
+                    parentRosterComplete: parentRosterComplete
+                )
+                kpTargetUserIds = filtered.eligibleTargets
+                gatedTopicExcludedUserIds = filtered.excludedUserIds
+            } else {
+                kpTargetUserIds = userIds
+            }
+
+            let hasPeer = kpTargetUserIds.contains { !$0.isEmpty && $0 != currentUserId }
+            let purpose: KeyPackageConsumePurpose = {
+                if !hasPeer { return .ownDevices }
+                if isTopic { return .createGatedTopic }
+                if channelQuery.channelPayload?.type == .messaging { return .createDm }
+                return .createTeam
+            }()
+
+            repo.consumeKeyPackagesBatchTracked(
+                targetUserIds: kpTargetUserIds,
+                purpose: purpose,
+                cid: cid.rawValue,
+                parentCid: channelQuery.parentCid?.rawValue,
+                projectId: canonicalProjectId,
+                excludedUserIds: gatedTopicExcludedUserIds,
+                completion: { [cid] result in
+                    switch result {
+                    case .success(let tracked):
+                        guard isStillOwned() else {
+                            repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                            completion(.failure(ClientError.Unexpected("mls_bootstrap_ownership_lost")))
+                            return
+                        }
+                        // B02-IOS-04: Bellboy (`channel_topic.rs:460-464,493-496`) rejects gated
+                        // E2EE topics without a non-empty `welcome`. Defer explicitly without
+                        // staging an orphaned epoch-0 candidate when 0 recipient KPs are returned.
+                        if isTopic && tracked.keyPackages.isEmpty {
+                            if let scopeKey = tracked.kpScopeKey {
+                                repo.keyPackageIdempotency.retireKey(
+                                    scopeKey: scopeKey,
+                                    expectedKey: tracked.idempotencyKey
+                                )
+                            }
+                            repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                            completion(.failure(ClientError.Unexpected("mls_gated_topic_requires_recipient_key_packages")))
+                            return
+                        }
+                        let gatedWelcomeTargets: [String]? = isTopic
+                            ? KeyPackageIdempotency.resolveEnableWelcomeTargetUserIds(
+                                coveredUserIds: tracked.coveredUserIds.subtracting(gatedTopicExcludedUserIds),
+                                hasNonEmptyWelcome: !tracked.keyPackages.isEmpty
+                            )
+                            : nil
+                        do {
+                            let kpBytes = try tracked.keyPackages.map { Array(try $0.toBytes()) }
+                            try repo.mlsBootstrapCoordinator.beginPreparationIntent(
+                                token: opToken,
+                                cid: cid.rawValue,
+                                kpScopeKey: tracked.kpScopeKey ?? "",
+                                idempotencyKey: tracked.idempotencyKey,
+                                intentFingerprint: incomingIntentFingerprint,
+                                consumedKeyPackageBytes: kpBytes,
+                                welcomeTargetUserIds: gatedWelcomeTargets,
+                                createQuery: channelQuery
+                            )
+                            stageAndTransmitCreate(
+                                tracked.kpScopeKey ?? "",
+                                tracked.idempotencyKey,
+                                tracked.keyPackages,
+                                gatedWelcomeTargets,
+                                channelQuery
+                            )
+                        } catch let error {
+                            repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                            log.error("Failed to persist bootstrap preparation intent", subsystems: .mls)
+                            completion(.failure(error))
+                        }
+                    case .failure(let error):
+                        repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                        log.error("Consume channel's keypackage failed: \(error)", subsystems: .mls)
+                        completion(.failure(error))
+                    }
+                }
+            )
         } else {
             if isInRecoveryMode {
                 apiClient.recoveryRequest(endpoint: endpoint, completion: completion)
@@ -478,19 +1071,26 @@ class ChannelUpdater: Worker {
                 switch roster {
                 case .failure(let error): finishPreparation(error)
                 case .success(let ghosts):
-                    self.e2eRepository.consumeKeyPackagesBatch(targetUserIds: Array(userIds)) { [weak self] packages in
+                    self.e2eRepository.consumeKeyPackagesBatchTracked(
+                        targetUserIds: Array(userIds),
+                        purpose: .addMembers,
+                        cid: cid.rawValue,
+                        projectId: cid.projectId
+                    ) { [weak self] packages in
                         guard let self else {
                             finishPreparation(ClientError.Unexpected("ChannelUpdater deallocated"))
                             return
                         }
                         do {
-                            let resolvedPackages = try packages.get()
+                            let tracked = try packages.get()
+                            let resolvedPackages = tracked.keyPackages
                             if resolvedPackages.isEmpty {
                                 // Option B2 (uhm-021): all targets have 0 KeyPackages.
                                 // Send a membership-only add_members request (omitting all 5 MLS fields)
                                 // so Bellboy adds them as Pending invites without mutating MLS epoch;
                                 // they will External Join via GET /group_info after accepting.
                                 self.e2eRepository.clearMembershipMutationIntent(cid: cid)
+                                let repo = self.e2eRepository
                                 self.apiClient.request(
                                     endpoint: .addMembers(
                                         cid: cid,
@@ -502,6 +1102,12 @@ class ChannelUpdater: Worker {
                                         ?? ((result.error as? ClientError)?.underlyingError as? ErmisApiError),
                                        apiError.type == .alreadyIsMember
                                         || apiError.message.contains("member_already_exists_or_invited") {
+                                        if let kpScope = tracked.kpScopeKey {
+                                            repo.keyPackageIdempotency.retireKey(
+                                                scopeKey: kpScope,
+                                                expectedKey: tracked.idempotencyKey
+                                            )
+                                        }
                                         let attributedPending = userIds.count == 1 ? userIds.sorted() : []
                                         finishPreparation(
                                             ClientError.AddMembersAlreadyInvitedOrExisting(
@@ -512,12 +1118,25 @@ class ChannelUpdater: Worker {
                                         )
                                         return
                                     }
+                                    if result.error == nil, let kpScope = tracked.kpScopeKey {
+                                        // B02-IOS-05: Retire exact key on completed 0-KP membership-only add!
+                                        repo.keyPackageIdempotency.retireKey(
+                                            scopeKey: kpScope,
+                                            expectedKey: tracked.idempotencyKey
+                                        )
+                                    }
                                     finishPreparation(result.error)
                                 }
                                 return
                             }
-                            try self.e2eRepository.prepareMembershipAdd(cid: cid, targets: userIds,
-                                ghosts: ghosts, keyPackages: resolvedPackages)
+                            try self.e2eRepository.prepareMembershipAdd(
+                                cid: cid,
+                                targets: userIds,
+                                ghosts: ghosts,
+                                keyPackages: resolvedPackages,
+                                kpScopeKey: tracked.kpScopeKey,
+                                kpIdempotencyKey: tracked.idempotencyKey
+                            )
                             try self.e2eRepository.resumeMembershipMutation(cid: cid, action: "add", targets: userIds,
                                 completion: finishPreparation)
                         } catch { finishPreparation(error) }
@@ -627,34 +1246,62 @@ class ChannelUpdater: Worker {
         isMlsEnabled: Bool,
         userIds: Set<UserId>,
         isSelfLeave: Bool,
+        reason: String? = nil,
         completion: ((Error?) -> Void)? = nil
     ) {
-        if isMlsEnabled {
-            if isSelfLeave {
-                let leftRequestedAt = Date()
-                let body = LeaveChannelRequestBody(removeMembers: Array(userIds), selfRemove: true)
-                log.info("mls_self_leave stage=request cid=\(cid.rawValue)", subsystems: .mls)
-                apiClient.request(endpoint: .removeMembers(cid: cid, userIds: userIds, mlsBody: body)) { [weak self] result in
-                    guard let self else { return }
+        if isSelfLeave {
+            let leftRequestedAt = Date()
+            let api = self.apiClient
+            let repo = self.e2eRepository
+            api.fetchServerCapabilities { capabilities in
+                let body: LeaveChannelRequestBody
+                if capabilities.features.selfRemoveImplicit {
+                    body = LeaveChannelRequestBody.implicitSelfRemove(reason: reason)
+                } else {
+                    let fallbackMembers: [String]
+                    if !userIds.isEmpty {
+                        fallbackMembers = Array(userIds)
+                    } else if let selfId = currentUserId ?? repo.mlsClient.userId, !selfId.isEmpty {
+                        fallbackMembers = [selfId]
+                    } else {
+                        fallbackMembers = []
+                    }
+                    body = LeaveChannelRequestBody(
+                        removeMembers: fallbackMembers,
+                        selfRemove: true,
+                        reason: reason
+                    )
+                }
+                if isMlsEnabled {
+                    log.info("mls_self_leave stage=request cid=\(cid.rawValue)", subsystems: .mls)
+                }
+                api.request(endpoint: .removeMembers(cid: cid, userIds: userIds, mlsBody: body)) { result in
                     do {
                         _ = try result.get()
-                        log.info("mls_self_leave stage=ack cid=\(cid.rawValue)", subsystems: .mls)
-                        let deleted = try self.e2eRepository.deleteGroupIfNotSuperseded(
-                            cid: cid.rawValue,
-                            removedAt: leftRequestedAt
-                        )
-                        log.info(
-                            "mls_self_leave stage=\(deleted ? "group_deleted" : "skipped_superseded") cid=\(cid.rawValue)",
-                            subsystems: .mls
-                        )
+                        if isMlsEnabled {
+                            log.info("mls_self_leave stage=ack cid=\(cid.rawValue)", subsystems: .mls)
+                            let deleted = try repo.deleteGroupIfNotSuperseded(
+                                cid: cid.rawValue,
+                                removedAt: leftRequestedAt
+                            )
+                            log.info(
+                                "mls_self_leave stage=\(deleted ? "group_deleted" : "skipped_superseded") cid=\(cid.rawValue)",
+                                subsystems: .mls
+                            )
+                        }
                         completion?(nil)
                     } catch {
-                        log.info("mls_self_leave stage=failed cid=\(cid.rawValue)", subsystems: .mls)
+                        if isMlsEnabled {
+                            log.info("mls_self_leave stage=failed cid=\(cid.rawValue)", subsystems: .mls)
+                        }
                         completion?(error)
                     }
                 }
-                return
             }
+            return
+        }
+
+        if isMlsEnabled {
             do {
                 if try e2eRepository.resumeMembershipMutation(cid: cid, action: "remove", targets: userIds,
                     completion: { completion?($0) }) { return }
@@ -1211,118 +1858,470 @@ class ChannelUpdater: Worker {
     }
 
     func enableEncryption(in cid: ChannelId, completion: ((Error?) -> Void)? = nil) {
-        var precheckError: Error?
-        var requiredRecipientIds: [String]? = nil
-        let isDirect = cid.type == .messaging
-        database.viewContext.performAndWait {
-            guard let dto = ChannelDTO.load(cid: cid, context: self.database.viewContext) else {
-                return
-            }
-            if dto.mlsEnabled {
-                precheckError = ClientError.Unexpected("E2EE is already enabled on this channel.")
-                return
-            }
-            if cid.type == .topic && dto.gate?.boolValue != true {
-                precheckError = ClientError.Unexpected("Non-gated topics inherit E2EE from their parent channel. Enable E2EE on the parent channel instead.")
-                return
-            }
-            if isDirect && (dto.membership?.isBlocked == true || dto.members.contains(where: { $0.isBlocked })) {
-                precheckError = ClientError.Unexpected("Unblock this conversation before enabling E2EE.")
-                return
-            }
-            if isDirect && dto.members.contains(where: { $0.inboxBucket?.lowercased() == "stranger" }) {
-                precheckError = ClientError.Unexpected("The recipient must reply or accept your friend request before enabling E2EE.")
-                return
-            }
-            if let roleRaw = dto.membership?.channelRoleRaw,
-               roleRaw != MemberRole.owner.rawValue && roleRaw != MemberRole.admin.rawValue {
-                precheckError = ClientError.Unexpected("Only channel owners can enable E2EE.")
-                return
-            }
-            if isDirect {
-                if dto.members.contains(where: { !$0.isJoined }) {
-                    precheckError = ClientError.Unexpected("All members must accept their invites before enabling E2EE.")
-                    return
-                }
-                let ids = dto.members.map(\.user.userId)
-                requiredRecipientIds = ids.isEmpty ? nil : ids
-            } else {
-                // Q5 = A: Team & gated Topic ignore legacy rejected/skipped/blocked rows (Bellboy excludes them).
-                requiredRecipientIds = nil
-            }
-        }
-        if let precheckError {
-            completion?(precheckError)
+        let currentUserId = e2eRepository.mlsClient.userId ?? ""
+        let deviceScope = e2eRepository.mlsClient.currentDeviceId ?? ""
+        let canonicalProjectId = KeyPackageIdempotency.validUuidOrNil(cid.projectId) ?? cid.projectId
+        let bootstrapScope = MlsBootstrapOperationCoordinator.ScopeKey(
+            userId: currentUserId,
+            deviceId: deviceScope,
+            projectId: canonicalProjectId,
+            targetKey: "enable:\(cid.rawValue)"
+        )
+
+        // B02-IOS-06: Fail closed on corrupt/unreadable persisted bootstrap evidence BEFORE any
+        // KeyPackage consumption or destructive cleanup.
+        if e2eRepository.mlsBootstrapCoordinator.isPersistenceUnhealthy {
+            completion?(ClientError.Unexpected("mls_bootstrap_persistence_corrupt"))
             return
         }
 
-        e2eRepository.consumeKeyPackagesForEnable(
+        // B02-AND-11 & B02-IOS-06: Check for a retained staged enable candidate OR preparation
+        // intent BEFORE the ALREADY_ENABLED precheck so an accepted enable whose response dropped
+        // or an interrupted preparation can ALWAYS be reconciled!
+        let hasRetainedStagedEnable = e2eRepository.mlsBootstrapCoordinator.hasStaged(scope: bootstrapScope)
+            || e2eRepository.mlsBootstrapCoordinator.hasPreparationIntent(scope: bootstrapScope)
+
+        var precheckError: Error?
+        var requiredRecipientIds: [String]? = nil
+        let isDirect = cid.type == .messaging
+        if !hasRetainedStagedEnable {
+            database.viewContext.performAndWait {
+                guard let dto = ChannelDTO.load(cid: cid, context: self.database.viewContext) else {
+                    return
+                }
+                if dto.mlsEnabled {
+                    precheckError = ClientError.Unexpected("E2EE is already enabled on this channel.")
+                    return
+                }
+                if cid.type == .topic && dto.gate?.boolValue != true {
+                    precheckError = ClientError.Unexpected("Non-gated topics inherit E2EE from their parent channel. Enable E2EE on the parent channel instead.")
+                    return
+                }
+                if isDirect && (dto.membership?.isBlocked == true || dto.members.contains(where: { $0.isBlocked })) {
+                    precheckError = ClientError.Unexpected("Unblock this conversation before enabling E2EE.")
+                    return
+                }
+                if isDirect && dto.members.contains(where: { $0.inboxBucket?.lowercased() == "stranger" }) {
+                    precheckError = ClientError.Unexpected("The recipient must reply or accept your friend request before enabling E2EE.")
+                    return
+                }
+                if let roleRaw = dto.membership?.channelRoleRaw,
+                   roleRaw != MemberRole.owner.rawValue && roleRaw != MemberRole.admin.rawValue {
+                    precheckError = ClientError.Unexpected("Only channel owners can enable E2EE.")
+                    return
+                }
+                if isDirect {
+                    if dto.members.contains(where: { !$0.isJoined }) {
+                        precheckError = ClientError.Unexpected("All members must accept their invites before enabling E2EE.")
+                        return
+                    }
+                    let ids = dto.members.map(\.user.userId)
+                    requiredRecipientIds = ids.isEmpty ? nil : ids
+                } else {
+                    // Q5 = A: Team & gated Topic ignore legacy rejected/skipped/blocked rows (Bellboy excludes them).
+                    requiredRecipientIds = nil
+                }
+            }
+            if let precheckError {
+                completion?(precheckError)
+                return
+            }
+        }
+
+        // Capture long-lived collaborators directly so deallocating transient `ChannelUpdater`
+        // mid-consume/enable/GroupInfo NEVER strands `opToken` (`B02-IOS-07`)!
+        let repo = self.e2eRepository
+        let db = self.database
+        let channelRepo = self.channelRepository
+
+        // B02-IOS-06: Fail closed on orphaned epoch-0 candidates, already-established local groups,
+        // or uncertain provider read errors BEFORE consuming KeyPackages!
+        if !hasRetainedStagedEnable {
+            switch repo.inspectLocalGroupStateForBootstrap(cid: cid) {
+            case .established:
+                completion?(ClientError.Unexpected("E2EE is already enabled on this channel."))
+                return
+            case .stagedEpoch0:
+                completion?(ClientError.Unexpected("mls_orphaned_epoch0_candidate_without_evidence"))
+                return
+            case .uncertainError(let loadError):
+                completion?(loadError)
+                return
+            case .absent:
+                break
+            }
+        }
+
+        guard let opToken = repo.mlsBootstrapCoordinator.tryBegin(
+            scope: bootstrapScope,
+            cid: cid.rawValue
+        ) else {
+            completion?(ClientError.Unexpected("Enable E2EE operation is already in flight."))
+            return
+        }
+
+        let isStillOwned: () -> Bool = {
+            repo.mlsBootstrapCoordinator.isOwner(opToken)
+                && repo.mlsClient.userId == bootstrapScope.userId
+                && (repo.mlsClient.currentDeviceId ?? "") == bootstrapScope.deviceId
+        }
+
+        // B02-IOS-06, B02-IOS-09 & B02-IOS-10:
+        // - Perform serialized exact-candidate installation BEFORE retiring coordinator/UUID!
+        // - Preserve creator's epoch-1 decryptability (`mlsFirstDecryptableEpoch = 1`, NEVER
+        //   advanced `acceptedEpoch`), write `mlsEpoch = localInstalledEpoch` (1), and choose a
+        //   safe pre-enable sync anchor so intervening commits and epoch-1 messages are NEVER
+        //   skipped or marked `preJoinHistorical`!
+        // - When `needsCatchupSync == true`, hold readiness at `.restoring` until catch-up sync
+        //   completes and advances local epoch >= `acceptedEpoch`!
+        let finalizeEnabledLocally: (
+            MlsBootstrapOperationCoordinator.StagedBootstrap,
+            Int,
+            Bool
+        ) -> Void = { staged, acceptedEpoch, needsCatchupSync in
+            guard isStillOwned() else {
+                repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                completion?(ClientError.Unexpected("mls_bootstrap_ownership_lost"))
+                return
+            }
+            if needsCatchupSync {
+                repo.beginBootstrapCatchup(cid: cid, targetEpoch: UInt64(max(1, acceptedEpoch)))
+            }
+            let localInstalledEpoch: UInt64
+            do {
+                localInstalledEpoch = try repo.installAcceptedBootstrapCommit(
+                    cid: cid,
+                    expectedGroupId: staged.expectedGroupId,
+                    expectedRatchetTree: staged.expectedRatchetTree,
+                    expectedGroupInfo: staged.expectedGroupInfo,
+                    acceptedEpoch: acceptedEpoch,
+                    expectedUserId: bootstrapScope.userId,
+                    expectedDeviceId: bootstrapScope.deviceId,
+                    verifyOwnership: isStillOwned
+                )
+            } catch {
+                _ = repo.mlsBootstrapCoordinator.markAcceptedAwaitingLocalInstall(
+                    opToken,
+                    acceptedEpoch: acceptedEpoch,
+                    needsCatchupSync: needsCatchupSync
+                )
+                completion?(error)
+                return
+            }
+            let now = Date().bridgeDate
+            let skewSafeStart = Date(
+                timeIntervalSince1970: Double(max(1_000, staged.startedAtMs - 300_000)) / 1000.0
+            )
+            db.write { (session) in
+                if let channel = session.channel(cid: cid) {
+                    channel.mlsEnabled = true
+                    channel.mlsEnabledAt = now
+                    channel.mlsEpoch = max(1, Int(localInstalledEpoch))
+                    // B02-IOS-10: Creator was a member from epoch 1; NEVER advance
+                    // `mlsFirstDecryptableEpoch` to `acceptedEpoch` (`N >= 2`)!
+                    if let existingFirst = channel.mlsFirstDecryptableEpoch?.int64Value {
+                        channel.mlsFirstDecryptableEpoch = NSNumber(value: min(existingFirst, 1))
+                    } else {
+                        channel.mlsFirstDecryptableEpoch = NSNumber(value: 1)
+                    }
+                    // Safe pre-enable sync anchor so catch-up sync NEVER skips epoch-1 messages
+                    // or intervening commits when no durable cursor exists yet!
+                    let safeAnchor = [
+                        channel.createdAt.bridgeDate,
+                        channel.membership?.memberCreatedAt?.bridgeDate,
+                        skewSafeStart
+                    ].compactMap { $0 }.min() ?? Date(timeIntervalSince1970: 1)
+                    if needsCatchupSync {
+                        if channel.mlsGroupJoinedAt == nil || (channel.mlsGroupJoinedAt?.bridgeDate ?? now.bridgeDate) > safeAnchor {
+                            channel.mlsGroupJoinedAt = safeAnchor.bridgeDate
+                        }
+                    } else if channel.mlsGroupJoinedAt == nil {
+                        channel.mlsGroupJoinedAt = safeAnchor.bridgeDate
+                    }
+                    channel.notifyInheritedTopicsOfParentMlsEnabled(enabledAt: now)
+                }
+            } completion: { writeError in
+                if let writeError {
+                    _ = repo.mlsBootstrapCoordinator.markAcceptedAwaitingLocalInstall(
+                        opToken,
+                        acceptedEpoch: acceptedEpoch,
+                        needsCatchupSync: needsCatchupSync
+                    )
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        completion?(writeError)
+                    }
+                    return
+                }
+                // Release Core Data's `writableContext` queue BEFORE dispatching catch-up
+                // `performE2eChannelSync` or caller completion to avoid AB-BA lock inversion
+                // between `writableContext` and `MlsScopeLeaseCoordinator` / `MlsMutationExecutor`.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if repo.mlsBootstrapCoordinator.complete(opToken), !staged.kpScopeKey.isEmpty {
+                        repo.keyPackageIdempotency.retireKey(
+                            scopeKey: staged.kpScopeKey,
+                            expectedKey: staged.idempotencyKey
+                        )
+                    }
+                    if needsCatchupSync {
+                        repo.performE2eChannelSync(cid: cid) {
+                            repo.finishBootstrapCatchup(cid: cid, targetEpoch: UInt64(max(1, acceptedEpoch)))
+                            completion?(nil)
+                        }
+                    } else {
+                        repo.performE2eChannelSync(cid: cid)
+                        completion?(nil)
+                    }
+                }
+            }
+        }
+
+        let reconcileEnableOutcome: (
+            MlsBootstrapOperationCoordinator.StagedBootstrap,
+            Error?
+        ) -> Void = { staged, failureError in
+            repo.fetchAuthoritativeGroupInfo(cid: cid) { giResult in
+                guard isStillOwned() else {
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                    completion?(ClientError.Unexpected("mls_bootstrap_ownership_lost"))
+                    return
+                }
+                switch giResult {
+                case .success(let info):
+                    let outcome = MlsBootstrapOperationCoordinator.verifyAuthoritativeGroupInfo(
+                        serverGroupInfo: Data(info.groupInfo),
+                        serverGroupId: info.groupId.map { Data($0) },
+                        serverEpoch: info.epoch,
+                        serverGroupGeneration: info.groupGeneration,
+                        isStale: info.isStale,
+                        expectedGroupInfo: staged.expectedGroupInfo
+                    )
+                    switch outcome {
+                    case .acceptedEpoch1:
+                        finalizeEnabledLocally(staged, max(1, info.epoch), false)
+                    case .acceptedAdvancedEpoch:
+                        finalizeEnabledLocally(staged, max(1, info.epoch), true)
+                    case .provenCompetingWinner:
+                        // B02-IOS-02: Remove exact staged candidate WHILE opToken is still owned!
+                        repo.removeStagedCandidateIfMatches(
+                            cid: cid,
+                            expectedGroupId: staged.expectedGroupId,
+                            expectedRatchetTree: staged.expectedRatchetTree,
+                            expectedUserId: bootstrapScope.userId,
+                            expectedDeviceId: bootstrapScope.deviceId,
+                            verifyOwnership: isStillOwned
+                        )
+                        if repo.mlsBootstrapCoordinator.complete(opToken), !staged.kpScopeKey.isEmpty {
+                            repo.keyPackageIdempotency.retireKey(
+                                scopeKey: staged.kpScopeKey,
+                                expectedKey: staged.idempotencyKey
+                            )
+                        }
+                        repo.performE2eChannelSync(cid: cid)
+                        completion?(nil)
+                    case .pending:
+                        _ = repo.mlsBootstrapCoordinator.handleTransmissionFailure(
+                            opToken,
+                            isDefinitePreCommit4xx: false
+                        )
+                        completion?(failureError ?? ClientError.Unexpected("mls_bootstrap_outcome_pending"))
+                    }
+                case .failure:
+                    _ = repo.mlsBootstrapCoordinator.handleTransmissionFailure(
+                        opToken,
+                        isDefinitePreCommit4xx: false
+                    )
+                    completion?(failureError ?? ClientError.Unexpected("mls_bootstrap_outcome_pending"))
+                }
+            }
+        }
+
+        let stageAndTransmitEnable: (String, String, [KeyPackage], [String]?) -> Void = {
+            kpScopeKey, idempotencyKey, keyPackages, welcomeTargetUserIds in
+            do {
+                let prepared = try repo.prepareBootstrapMlsBundle(
+                    for: cid,
+                    memberKeypackages: keyPackages,
+                    expectedUserId: bootstrapScope.userId,
+                    expectedDeviceId: bootstrapScope.deviceId,
+                    verifyOwnership: isStillOwned
+                )
+                let body = EnableEncryptionRequestBody(
+                    commit: prepared.commitBundle.commit,
+                    welcome: prepared.commitBundle.welcome ?? Data(),
+                    ratchetTree: prepared.ratchetTreeBytes,
+                    epoch: prepared.epoch,
+                    groupInfo: prepared.groupInfo,
+                    welcomeTargetUserIds: welcomeTargetUserIds
+                )
+                // Test seam (`B02-IOS-06`) to simulate interruption right after native save
+                // and before durable staged-record persistence.
+                if let hook = repo.onAfterBootstrapPrepareBeforeStagedPersist {
+                    try hook(cid)
+                }
+                let staged = try repo.mlsBootstrapCoordinator.recordStagedTransmissionOrThrow(
+                    token: opToken,
+                    cid: cid.rawValue,
+                    kpScopeKey: kpScopeKey,
+                    idempotencyKey: idempotencyKey,
+                    payload: body,
+                    expectedGroupInfo: prepared.groupInfo,
+                    expectedGroupId: prepared.groupId,
+                    expectedRatchetTree: prepared.ratchetTreeBytes
+                )
+                channelRepo.enableEncryption(cid: cid, body: body) { result in
+                    guard isStillOwned() else {
+                        repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                        completion?(ClientError.Unexpected("mls_bootstrap_ownership_lost"))
+                        return
+                    }
+                    switch result {
+                    case .success:
+                        reconcileEnableOutcome(staged, nil)
+                    case .failure(let error):
+                        let isDefinite = KeyPackageIdempotency.isDefinitePreCommitRejection(error)
+                        if repo.mlsBootstrapCoordinator.canDeleteOnDefiniteFirstFailure(
+                            opToken,
+                            isDefinitePreCommit4xx: isDefinite
+                        ) {
+                            repo.removeStagedCandidateIfMatches(
+                                cid: cid,
+                                expectedGroupId: prepared.groupId,
+                                expectedRatchetTree: prepared.ratchetTreeBytes,
+                                expectedUserId: bootstrapScope.userId,
+                                expectedDeviceId: bootstrapScope.deviceId,
+                                verifyOwnership: isStillOwned
+                            )
+                        }
+                        if repo.mlsBootstrapCoordinator.handleTransmissionFailure(
+                            opToken,
+                            isDefinitePreCommit4xx: isDefinite
+                        ), !kpScopeKey.isEmpty {
+                            repo.keyPackageIdempotency.fenceReplayUnavailable(
+                                scopeKey: kpScopeKey,
+                                expectedKey: idempotencyKey
+                            )
+                        }
+                        completion?(error)
+                    }
+                }
+            } catch let error {
+                repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                log.error("Failed to stage enable encryption bootstrap", subsystems: .mls)
+                completion?(error)
+            }
+        }
+
+        if let staged = repo.mlsBootstrapCoordinator.getStaged(scope: bootstrapScope) {
+            if staged.acceptedAwaitingLocalInstall {
+                finalizeEnabledLocally(staged, staged.acceptedEpoch ?? 1, staged.needsCatchupSync)
+                return
+            }
+            if let stagedBody = staged.payload as? EnableEncryptionRequestBody {
+                guard let updatedStaged = repo.mlsBootstrapCoordinator.recordStagedRetry(opToken) else {
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                    completion?(ClientError.Unexpected("mls_bootstrap_persistence_failed"))
+                    return
+                }
+                channelRepo.enableEncryption(cid: cid, body: stagedBody) { result in
+                    guard isStillOwned() else {
+                        repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                        completion?(ClientError.Unexpected("mls_bootstrap_ownership_lost"))
+                        return
+                    }
+                    switch result {
+                    case .success:
+                        reconcileEnableOutcome(updatedStaged, nil)
+                    case .failure(let error):
+                        reconcileEnableOutcome(updatedStaged, error)
+                    }
+                }
+                return
+            }
+            reconcileEnableOutcome(staged, nil)
+            return
+        }
+
+        // B02-IOS-06: Deterministic interrupted-preparation recovery for enable with 0 extra KP consume!
+        if let prepIntent = repo.mlsBootstrapCoordinator.getPreparationIntent(scope: bootstrapScope) {
+            switch repo.inspectLocalGroupStateForBootstrap(cid: cid) {
+            case .established:
+                repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                completion?(ClientError.Unexpected("E2EE is already enabled on this channel."))
+                return
+            case .uncertainError(let err):
+                repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                completion?(err)
+                return
+            case .stagedEpoch0(let gid, let tree, _):
+                let removed = repo.removeStagedCandidateIfMatches(
+                    cid: cid,
+                    expectedGroupId: prepIntent.expectedGroupId ?? gid,
+                    expectedRatchetTree: prepIntent.expectedRatchetTree ?? tree,
+                    expectedUserId: bootstrapScope.userId,
+                    expectedDeviceId: bootstrapScope.deviceId,
+                    verifyOwnership: isStillOwned
+                )
+                guard removed else {
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                    completion?(ClientError.Unexpected("mls_interrupted_candidate_cleanup_failed"))
+                    return
+                }
+            case .absent:
+                break
+            }
+            do {
+                let recoveredKps = try prepIntent.consumedKeyPackageBytes.map {
+                    try KeyPackage.fromBytes(data: Data($0))
+                }
+                stageAndTransmitEnable(
+                    prepIntent.kpScopeKey,
+                    prepIntent.idempotencyKey,
+                    recoveredKps,
+                    prepIntent.welcomeTargetUserIds
+                )
+            } catch {
+                repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                completion?(error)
+            }
+            return
+        }
+
+        repo.consumeKeyPackagesForEnable(
             in: cid,
             targetUserIds: [],
             requiredRecipientIds: requiredRecipientIds,
-            completion: { [weak self] result in
-                guard let self else {
-                    return
-                }
+            projectId: canonicalProjectId,
+            completion: { result in
                 switch result {
                 case .success(let consumeResult):
+                    guard isStillOwned() else {
+                        repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                        completion?(ClientError.Unexpected("mls_bootstrap_ownership_lost"))
+                        return
+                    }
                     do {
-                        let (commitBundle, ratchetTree, groupInfo, epoch) = try e2eRepository.createChannelMlsBundle(
-                            for: cid,
-                            memberKeypackages: consumeResult.keyPackages
+                        let kpBytes = try consumeResult.keyPackages.map { Array(try $0.toBytes()) }
+                        try repo.mlsBootstrapCoordinator.beginPreparationIntent(
+                            token: opToken,
+                            cid: cid.rawValue,
+                            kpScopeKey: consumeResult.kpScopeKey,
+                            idempotencyKey: consumeResult.idempotencyKey,
+                            consumedKeyPackageBytes: kpBytes,
+                            welcomeTargetUserIds: consumeResult.welcomeTargetUserIds
                         )
-                        // Enable e2e
-                        let body = EnableEncryptionRequestBody(commit: commitBundle.commit,
-                                                               welcome: commitBundle.welcome ?? Data(),
-                                                               ratchetTree: ratchetTree.toBytes(),
-                                                               epoch: epoch,
-                                                               groupInfo: groupInfo,
-                                                               welcomeTargetUserIds: consumeResult.welcomeTargetUserIds)
-                        channelRepository.enableEncryption(cid: cid, body: body) { [weak self] result in
-                            guard let self else {
-                                return
-                            }
-                            switch result {
-                            case .success:
-                                do {
-                                    try e2eRepository.mergePendingCommit(in: cid)
-                                    let now = Date().bridgeDate
-                                    self.database.write { (session) in
-                                        if let channel = session.channel(cid: cid) {
-                                            channel.mlsEnabled = true
-                                            channel.mlsEnabledAt = now
-                                            channel.mlsEpoch = 1
-                                            if channel.mlsGroupJoinedAt == nil {
-                                                channel.mlsGroupJoinedAt = now
-                                            }
-                                            if channel.mlsFirstDecryptableEpoch == nil {
-                                                channel.mlsFirstDecryptableEpoch = NSNumber(value: 1)
-                                            }
-                                            channel.notifyInheritedTopicsOfParentMlsEnabled(enabledAt: now)
-                                        }
-                                    } completion: { [weak self] writeError in
-                                        if writeError == nil {
-                                            self?.e2eRepository.performE2eChannelSync(cid: cid)
-                                        }
-                                        completion?(writeError)
-                                    }
-                                } catch {
-                                    completion?(error)
-                                }
-                            case .failure(let error):
-                                do {
-                                    try e2eRepository.clearPendingCommit(in: cid)
-                                } catch let clearError {
-                                    log.error("Failed to clear pending commit after enableEncryption failure: \(clearError)", subsystems: .mls)
-                                }
-                                completion?(error)
-                            }
-                        }
+                        stageAndTransmitEnable(
+                            consumeResult.kpScopeKey,
+                            consumeResult.idempotencyKey,
+                            consumeResult.keyPackages,
+                            consumeResult.welcomeTargetUserIds
+                        )
                     } catch let error {
-                        log.error("Failed to add member to group", subsystems: .mls)
+                        repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
+                        log.error("Failed to persist enable preparation intent", subsystems: .mls)
                         completion?(error)
                     }
                 case .failure(let error):
+                    repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
                     log.error("Consume channel's keypackage failed: \(error)", subsystems: .mls)
                     completion?(error)
                 }

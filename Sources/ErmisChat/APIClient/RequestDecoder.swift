@@ -59,7 +59,14 @@ struct DefaultRequestDecoder: RequestDecoder {
         }
 
         // Handler ermis api error.
-        if let ermisErrorPayload = try? JSONDecoder.default.decode(ErmisErrorPayload.self, from: data) {
+        // B02-IOS-01: On HTTP 2xx responses, ONLY treat a decoded `ErmisErrorPayload` as an error
+        // when it carries an explicit `ermis_code` discriminator so valid 200 MLS generation,
+        // claim, complete, receipt, or message-bearing payloads are NEVER misclassified as errors!
+        // On non-2xx responses, allow relaxed structured `reason`/`state`/`message` Bellboy errors
+        // (preserving 403 `mls_device_unauthorized`, 409 idempotency errors, and 401 refresh).
+        let isHttpSuccess = (200...299).contains(httpResponse.statusCode)
+        if let ermisErrorPayload = try? JSONDecoder.default.decode(ErmisErrorPayload.self, from: data),
+           (!isHttpSuccess || ermisErrorPayload.hasExplicitErmisCode) {
             let ermisApiError: ErmisApiError
             ermisApiError = ErmisApiError(payload: ermisErrorPayload,
                                           httpStatusCode: httpResponse.statusCode)

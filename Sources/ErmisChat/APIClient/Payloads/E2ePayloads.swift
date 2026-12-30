@@ -108,17 +108,116 @@ public class MemberKeyPackages: Decodable {
     }
 }
 
-/// Request body for batch-consuming KeyPackages by user IDs.
+/// Request body for consuming KeyPackages in an existing channel (`POST /v1/e2ee/channels/{type}/{id}/key_packages`).
+public struct ConsumeKeyPackagesRequestBody: Encodable {
+    public let targetUserIds: [String]?
+    public let purpose: KeyPackageConsumePurpose?
+    public let projectId: String?
+    public let idempotencyKey: String?
+
+    public init(
+        targetUserIds: [String] = [],
+        purpose: KeyPackageConsumePurpose? = nil,
+        projectId: String? = nil,
+        idempotencyKey: String? = nil
+    ) {
+        self.targetUserIds = targetUserIds.isEmpty ? nil : targetUserIds
+        self.purpose = purpose
+        self.projectId = KeyPackageIdempotency.validUuidOrNil(projectId)
+        self.idempotencyKey = idempotencyKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false ? idempotencyKey?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case targetUserIds = "target_user_ids"
+        case purpose
+        case projectId = "project_id"
+        case idempotencyKey = "idempotency_key"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let targets = targetUserIds, !targets.isEmpty {
+            try container.encode(targets, forKey: .targetUserIds)
+        }
+        try container.encodeIfPresent(purpose?.rawValue, forKey: .purpose)
+        try container.encodeIfPresent(projectId, forKey: .projectId)
+        try container.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
+    }
+}
+
+/// Request body for batch-consuming KeyPackages by user IDs (`POST /v1/e2ee/key_packages/batch`).
 public struct ConsumeKeyPackagesBatchRequestBody: Encodable {
     /// The list of user IDs whose KeyPackages should be consumed.
     public let userIds: [String]
+    public let purpose: KeyPackageConsumePurpose?
+    public let cid: String?
+    public let parentCid: String?
+    public let countPerDevice: Int?
+    public let projectId: String?
+    public let idempotencyKey: String?
 
     public init(userIds: [String]) {
         self.userIds = userIds
+        self.purpose = nil
+        self.cid = nil
+        self.parentCid = nil
+        self.countPerDevice = nil
+        self.projectId = nil
+        self.idempotencyKey = nil
+    }
+
+    public init(
+        userIds: [String],
+        purpose: KeyPackageConsumePurpose?,
+        cid: String? = nil,
+        parentCid: String? = nil,
+        countPerDevice: Int? = nil,
+        projectId: String? = nil,
+        idempotencyKey: String? = nil
+    ) {
+        let cleanCid = cid?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? cid?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let cleanParentCid = parentCid?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? parentCid?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        self.userIds = userIds
+        self.purpose = purpose
+        // B02-IOS-04: Bellboy rejects differing `cid` + `parent_cid` on `create_gated_topic`
+        // (`kp_authorization.rs:360-370`). Keep child `cid` strictly in local idempotency scope
+        // and omit wire `cid` whenever `parent_cid` is supplied for `create_gated_topic`.
+        if purpose == .createGatedTopic, cleanParentCid != nil {
+            self.cid = nil
+        } else {
+            self.cid = cleanCid
+        }
+        self.parentCid = cleanParentCid
+        self.countPerDevice = (countPerDevice ?? 1) > 1 ? countPerDevice : nil
+        self.projectId = KeyPackageIdempotency.validUuidOrNil(projectId)
+        self.idempotencyKey = idempotencyKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false ? idempotencyKey?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
     }
 
     enum CodingKeys: String, CodingKey {
         case userIds = "user_ids"
+        case purpose
+        case cid
+        case parentCid = "parent_cid"
+        case countPerDevice = "count_per_device"
+        case projectId = "project_id"
+        case idempotencyKey = "idempotency_key"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(userIds, forKey: .userIds)
+        try container.encodeIfPresent(purpose?.rawValue, forKey: .purpose)
+        try container.encodeIfPresent(cid, forKey: .cid)
+        try container.encodeIfPresent(parentCid, forKey: .parentCid)
+        if let count = countPerDevice, count > 1 {
+            try container.encode(count, forKey: .countPerDevice)
+        }
+        try container.encodeIfPresent(projectId, forKey: .projectId)
+        try container.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
     }
 }
 
