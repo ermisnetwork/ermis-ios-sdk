@@ -79,7 +79,7 @@ final class MlsKeyPackageWorkStore {
                   !value.retries.prefix(i).contains(where: { $0.cursor == r.cursor }) else { throw failure("retry_invalid") }
         }
         if let job = value.upload {
-            guard UUID(uuidString: job.id) != nil, ["preparing", "ready", "retained_private_uncertain", "retained_invalid_or_expired", "retained_server_rejected", "retained_legacy_preparing_unbound", "retained_provider_replaced"].contains(job.status),
+            guard UUID(uuidString: job.id) != nil, ["preparing", "ready", "retained_private_uncertain", "retained_invalid_or_expired", "retained_server_rejected", "retained_device_unauthorized", "retained_legacy_preparing_unbound", "retained_provider_replaced"].contains(job.status),
                   job.createdAt > 0, job.createdAt.isFinite, (0...1_000_000).contains(job.attempts), job.retryAt >= 0, job.retryAt.isFinite,
                   job.bytes.count <= 100, job.bytes.count == job.refs.count, job.refs.allSatisfy({ $0.count == 32 }),
                   job.bytes.allSatisfy({ !$0.isEmpty }), job.bytes.reduce(0, { $0 + $1.count }) <= 3 * 1024 * 1024 else { throw failure("upload_invalid") }

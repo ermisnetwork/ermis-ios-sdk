@@ -481,7 +481,7 @@ public struct EnableEncryptionRequestBody: Encodable {
         try container.encodeE2eeBytes(self.commit, forKey: .commit)
         if !self.welcome.isEmpty {
             try container.encodeE2eeBytes(self.welcome, forKey: .welcome)
-            if let targets = self.welcomeTargetUserIds, !targets.isEmpty {
+            if let targets = self.welcomeTargetUserIds {
                 try container.encode(targets, forKey: .welcomeTargetUserIds)
             }
         }
