@@ -711,7 +711,7 @@ public class MlsClient {
         hashChannelId(projectId: projectId, userIds: userIds)
     }
 
-    private func createGroup(with cid: String) throws -> Group {
+    func createGroup(with cid: String) throws -> Group {
         assertMutationExecutor()
         guard let provider else {
             throw ClientError.MlsNoProviderError()

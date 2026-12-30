@@ -48,11 +48,22 @@ extension Endpoint {
     ///
     /// - Parameter cid: The identifier of the channel that all KeyPackages of users on it should be consumed.
     /// - Returns: The endpoint to consume KeyPackages for the target user.
-    static func consumeKeyPackages(cid: ChannelId, targetUserIds: [String] = []) -> Endpoint<ConsumeKeyPackagesPayload> {
+    static func consumeKeyPackages(
+        cid: ChannelId,
+        targetUserIds: [String] = [],
+        purpose: KeyPackageConsumePurpose? = nil,
+        projectId: String? = nil,
+        idempotencyKey: String? = nil
+    ) -> Endpoint<ConsumeKeyPackagesPayload> {
         .init(
             path: .consumeKeyPackages(cid),
             method: .post,
-            body: targetUserIds.isEmpty ? [:] : ["target_user_ids": targetUserIds],
+            body: ConsumeKeyPackagesRequestBody(
+                targetUserIds: targetUserIds,
+                purpose: purpose,
+                projectId: projectId,
+                idempotencyKey: idempotencyKey
+            ),
             needDeviceId: true
         )
     }
@@ -65,11 +76,27 @@ extension Endpoint {
     ///
     /// - Parameter userIds: The list of user IDs whose KeyPackages should be consumed.
     /// - Returns: The endpoint to batch-consume KeyPackages by user IDs.
-    static func consumeKeyPackagesBatch(userIds: [String]) -> Endpoint<ConsumeKeyPackagesPayload> {
+    static func consumeKeyPackagesBatch(
+        userIds: [String],
+        purpose: KeyPackageConsumePurpose? = nil,
+        cid: String? = nil,
+        parentCid: String? = nil,
+        countPerDevice: Int? = nil,
+        projectId: String? = nil,
+        idempotencyKey: String? = nil
+    ) -> Endpoint<ConsumeKeyPackagesPayload> {
         .init(
             path: .consumeKeyPackagesBatch,
             method: .post,
-            body: ConsumeKeyPackagesBatchRequestBody(userIds: userIds),
+            body: ConsumeKeyPackagesBatchRequestBody(
+                userIds: userIds,
+                purpose: purpose,
+                cid: cid,
+                parentCid: parentCid,
+                countPerDevice: countPerDevice,
+                projectId: projectId,
+                idempotencyKey: idempotencyKey
+            ),
             needDeviceId: true
         )
     }

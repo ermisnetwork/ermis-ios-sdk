@@ -134,6 +134,7 @@ struct ErmisApiError: Error {
     public let code: Int
     public let httpStatusCode: Int
     public let message: String
+    public let reason: String?
     public let channelConditions: [ChannelConditionPayload]?
     let mlsRebootstrapState: MlsRebootstrapState?
     let mlsRebootstrapReason: MlsRebootstrapReason?
@@ -144,25 +145,27 @@ struct ErmisApiError: Error {
         self.code = payload.ermisCode
         self.httpStatusCode = httpStatusCode
         self.message = payload.message
+        self.reason = payload.reason
         self.channelConditions = payload.channelCondtions
         self.mlsRebootstrapState = payload.mlsRebootstrapState
         self.mlsRebootstrapReason = payload.mlsRebootstrapReason
         self.mlsRebootstrapRetryable = payload.mlsRebootstrapRetryable
     }
 
-    init(type: ErmisErrorType, statusCode: Int, message: String) {
+    init(type: ErmisErrorType, statusCode: Int, message: String, reason: String? = nil) {
         self.type = type
         self.code = type.code
         self.httpStatusCode = statusCode
         self.message = message
+        self.reason = reason
         self.channelConditions = nil
         self.mlsRebootstrapState = nil
-        self.mlsRebootstrapReason = nil
+        self.mlsRebootstrapReason = reason.flatMap(MlsRebootstrapReason.init(rawValue:))
         self.mlsRebootstrapRetryable = nil
     }
 
     var ermisErrorPayload: ErmisErrorPayload {
-        return .init(ermisCode: code, message: message)
+        return .init(ermisCode: code, message: message, reason: reason)
     }
 }
 
