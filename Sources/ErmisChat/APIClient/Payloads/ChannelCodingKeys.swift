@@ -74,5 +74,6 @@ public enum ChannelCodingKeys: String, CodingKey, CaseIterable {
     case epoch
     case ratchetTree = "ratchet_tree"
     case groupInfo = "group_info"
+    case welcomeTargetUserIds = "welcome_target_user_ids"
     case channelId = "channel_id"
 }

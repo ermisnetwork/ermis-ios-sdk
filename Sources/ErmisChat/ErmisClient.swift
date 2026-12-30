@@ -877,6 +877,7 @@ public class ErmisClient {
     /// Disconnects the chat client from the chat servers. No further updates from the servers
     /// are received.
     public func disconnect(completion: @escaping () -> Void) {
+        apiClient.clearServerCapabilitiesCache()
         connectionRepository.disconnect(source: .userInitiated) {
             log.info("The `ErmisClient` has been disconnected.", subsystems: .webSocket)
             completion()
@@ -910,6 +911,7 @@ public class ErmisClient {
         activeChannelListControllers.removeAllObjects()
         databaseContainer.clearBlockedUsers(clearPersistedSnapshot: true)
         databaseContainer.clearProfileSnapshotVersions()
+        apiClient.clearServerCapabilitiesCache()
         clearChannelAttachmentsCaches()
         E2eeAttachmentPreviewCache.shared.clear()
         if case .purgeCurrentUser = localDataPolicy {

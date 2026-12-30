@@ -137,6 +137,89 @@ public enum KeyPackageIdempotency {
             Set(coveredUserIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         ).sorted()
     }
+
+    /// Member eligibility snapshot used when filtering gated-topic MLS bootstrap rosters (`#11-P0`).
+    ///
+    /// Matches Bellboy's `is_member_eligible_for_mls_bootstrap(&ChannelType::Topic, member)`:
+    /// - Eligible: active joined roles (`owner`, `admin`, `moder`, `member`) with `!isBanned && !isBlocked`.
+    ///   Group Admin Muted (`restricted_until`) active members remain eligible (decision `M2`).
+    /// - Excluded: `pending`, `rejected`, `skipped`, unknown/missing roles, `isBanned`, and `isBlocked`.
+    public struct MemberBootstrapEligibilityInput: Equatable {
+        public let userId: String
+        public let role: MemberRole?
+        public let isBanned: Bool
+        public let isBlocked: Bool
+
+        public init(
+            userId: String,
+            role: MemberRole?,
+            isBanned: Bool = false,
+            isBlocked: Bool = false
+        ) {
+            self.userId = userId
+            self.role = role
+            self.isBanned = isBanned
+            self.isBlocked = isBlocked
+        }
+
+        public var isEligibleForGatedTopicBootstrap: Bool {
+            guard !isBanned, !isBlocked, let role else { return false }
+            return role.isJoined
+        }
+    }
+
+    /// Filters gated-topic bootstrap targets against known parent channel members (`#11-P0`),
+    /// excluding `Pending`, `Rejected`, `Skipped`, `Banned`, and `Blocked` members (and non-members
+    /// when `parentRosterComplete` is `true`) from KeyPackage fetches and `welcome_target_user_ids`.
+    public static func filterGatedTopicBootstrapTargets(
+        requestedUserIds: [String],
+        currentUserId: String?,
+        parentMembers: [MemberBootstrapEligibilityInput],
+        parentRosterComplete: Bool
+    ) -> (eligibleTargets: [String], excludedUserIds: Set<String>) {
+        let normalizedRequested = Array(
+            Set(
+                requestedUserIds
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            )
+        ).sorted()
+
+        guard !parentMembers.isEmpty else {
+            return (eligibleTargets: normalizedRequested, excludedUserIds: [])
+        }
+
+        var eligibleParentIds = Set<String>()
+        var ineligibleParentIds = Set<String>()
+        for member in parentMembers {
+            let trimmedId = member.userId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedId.isEmpty else { continue }
+            if member.isEligibleForGatedTopicBootstrap {
+                eligibleParentIds.insert(trimmedId)
+            } else {
+                ineligibleParentIds.insert(trimmedId)
+            }
+        }
+        // If a user somehow appears in both, treat as ineligible (fail-closed).
+        eligibleParentIds.subtract(ineligibleParentIds)
+
+        var candidates: Set<String>
+        if normalizedRequested.isEmpty {
+            candidates = eligibleParentIds
+            if let current = currentUserId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !current.isEmpty,
+               !ineligibleParentIds.contains(current) {
+                candidates.insert(current)
+            }
+        } else {
+            candidates = Set(normalizedRequested).subtracting(ineligibleParentIds)
+            if parentRosterComplete {
+                candidates = candidates.intersection(eligibleParentIds)
+            }
+        }
+
+        return (eligibleTargets: Array(candidates).sorted(), excludedUserIds: ineligibleParentIds)
+    }
 }
 
 /// Thread-safe logical-operation idempotency key coordinator for KeyPackage consumption retries.
@@ -418,6 +501,7 @@ public final class MlsBootstrapOperationCoordinator {
         public let epoch: Int?
         public let ratchetTree: [UInt8]?
         public let groupInfo: [UInt8]?
+        public let welcomeTargetUserIds: [String]?
 
         init(query: ChannelQuery, cid: ChannelId) {
             self.cidRaw = cid.rawValue
@@ -441,6 +525,7 @@ public final class MlsBootstrapOperationCoordinator {
             self.epoch = query.channelPayload?.epoch
             self.ratchetTree = query.channelPayload?.ratchetTree
             self.groupInfo = query.channelPayload?.groupInfo
+            self.welcomeTargetUserIds = query.channelPayload?.welcomeTargetUserIds
         }
 
         func toChannelQuery() -> ChannelQuery? {
@@ -483,6 +568,7 @@ public final class MlsBootstrapOperationCoordinator {
             detail.epoch = epoch
             detail.ratchetTree = ratchetTree
             detail.groupInfo = groupInfo
+            detail.welcomeTargetUserIds = welcomeTargetUserIds
             detail.mlsEnabled = mlsEnabled
             return ChannelQuery(
                 channelPayload: detail,
