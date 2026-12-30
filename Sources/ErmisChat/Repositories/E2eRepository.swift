@@ -11076,7 +11076,8 @@ class E2eRepository: EventsControllerDelegate {
         parentCid: String? = nil,
         countPerDevice: Int? = nil,
         projectId: String? = nil,
-        completion: @escaping (Result<(keyPackages: [KeyPackage], kpScopeKey: String?, idempotencyKey: String), Error>) -> Void
+        excludedUserIds: Set<String> = [],
+        completion: @escaping (Result<(keyPackages: [KeyPackage], coveredUserIds: Set<String>, kpScopeKey: String?, idempotencyKey: String), Error>) -> Void
     ) {
         let resolvedProjectId = KeyPackageIdempotency.validUuidOrNil(projectId)
         let kpScopeKey: String?
@@ -11125,14 +11126,27 @@ class E2eRepository: EventsControllerDelegate {
                     if let kpScopeKey {
                         self?.keyPackageIdempotency.markCommitted(scopeKey: kpScopeKey, expectedKey: idempotencyKey)
                     }
-                    let memberKeyPackages = payload.members.reduce(into: [[UInt8]]()) { acc, memberPackage in
+                    let eligibleMembers = payload.members.filter { memberPackage in
+                        !excludedUserIds.contains(memberPackage.userId)
+                    }
+                    let coveredUserIds = Set(
+                        eligibleMembers
+                            .filter { !$0.keyPackages.isEmpty }
+                            .map(\.userId)
+                    )
+                    let memberKeyPackages = eligibleMembers.reduce(into: [[UInt8]]()) { acc, memberPackage in
                         acc.append(contentsOf: memberPackage.keyPackages.map(\.keyPackage))
                     }
                     do {
                         let keyPackages = try memberKeyPackages.map { bytes in
                             try KeyPackage.fromBytes(data: Data(bytes))
                         }
-                        completion(.success((keyPackages: keyPackages, kpScopeKey: kpScopeKey, idempotencyKey: idempotencyKey)))
+                        completion(.success((
+                            keyPackages: keyPackages,
+                            coveredUserIds: coveredUserIds,
+                            kpScopeKey: kpScopeKey,
+                            idempotencyKey: idempotencyKey
+                        )))
                     } catch {
                         completion(.failure(error))
                     }
@@ -11602,6 +11616,9 @@ class E2eRepository: EventsControllerDelegate {
     static func isMembershipEpochStale(_ error: Error) -> Bool {
         let api = (error as? ErmisApiError) ?? ((error as? ClientError)?.underlyingError as? ErmisApiError)
         guard let api, [400, 409].contains(api.httpStatusCode) else { return false }
+        if api.reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "epoch_stale" {
+            return true
+        }
         return api.message.lowercased().contains("epoch_stale:")
     }
 
@@ -11624,7 +11641,7 @@ class E2eRepository: EventsControllerDelegate {
         let normalized = api.message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return false }
         // Never abort epoch_stale or transition-pending retries.
-        if normalized.contains("mls_transition_pending") || normalized.contains("epoch_stale") {
+        if isMembershipEpochStale(error) || normalized.contains("mls_transition_pending") || normalized.contains("epoch_stale") {
             return false
         }
         if action == "add", isMembershipAlreadyExistsOrInvited(error) {
@@ -13610,6 +13627,7 @@ class E2eRepository: EventsControllerDelegate {
     
     public func reset() {
         loginTime = nil
+        apiClient.clearServerCapabilitiesCache()
         stopRuntimeOperations()
         do {
             try mlsClient.reset()
@@ -13624,6 +13642,7 @@ class E2eRepository: EventsControllerDelegate {
     func purgeCurrentUserState() throws {
         let currentUserId = mlsClient.userId
         loginTime = nil
+        apiClient.clearServerCapabilitiesCache()
         stopRuntimeOperations()
         if let currentUserId {
             var removedCursors = mlsClient.userDefaults.dictionary(forKey: Self.removedCursorKey) ?? [:]

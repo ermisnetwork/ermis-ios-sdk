@@ -6,6 +6,7 @@ import Foundation
 
 enum EndpointPath: Codable {
     case connect
+    case capabilities
     case mlsControl(String)
     case sync
     case friendContacts
@@ -156,6 +157,8 @@ enum EndpointPath: Codable {
         case .mlsControl(let path): return path
         case .connect: 
             return "connect"
+        case .capabilities:
+            return "v1/capabilities"
         case .sync:
             return "sync"
         case .friendContacts:

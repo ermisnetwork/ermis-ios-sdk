@@ -493,8 +493,8 @@ class ChannelUpdater: Worker {
                 }
             }
 
-            let stageAndTransmitCreate: (String, String, [KeyPackage], ChannelQuery) -> Void = {
-                kpScopeKey, idempotencyKey, keyPackages, baseQuery in
+            let stageAndTransmitCreate: (String, String, [KeyPackage], [String]?, ChannelQuery) -> Void = {
+                kpScopeKey, idempotencyKey, keyPackages, welcomeTargetUserIds, baseQuery in
                 do {
                     let prepared = try repo.prepareBootstrapMlsBundle(
                         for: cid,
@@ -515,8 +515,14 @@ class ChannelUpdater: Worker {
                     updatedQuery.channelPayload?.groupInfo = prepared.groupInfo.uint8Array
                     updatedQuery.channelPayload?.mlsEnabled = baseQuery.mlsEnabled
                     if isTopic {
-                        // B02-IOS-04: Independent MLS topics MUST send `gate: true`!
+                        // B02-IOS-04 & #11-P0: Independent MLS topics MUST send `gate: true` and
+                        // explicit `welcome_target_user_ids` excluding ineligible parent members.
                         updatedQuery.channelPayload?.gate = true
+                        if let welcomeBytes = updatedQuery.channelPayload?.welcome, !welcomeBytes.isEmpty {
+                            updatedQuery.channelPayload?.welcomeTargetUserIds = welcomeTargetUserIds
+                        } else {
+                            updatedQuery.channelPayload?.welcomeTargetUserIds = nil
+                        }
                     }
 
                     // Test seam (`B02-IOS-06`) to simulate interruption right after native save
@@ -780,6 +786,7 @@ class ChannelUpdater: Worker {
                         prepIntent.kpScopeKey,
                         prepIntent.idempotencyKey,
                         recoveredKps,
+                        prepIntent.welcomeTargetUserIds,
                         channelQuery
                     )
                 } catch {
@@ -789,7 +796,42 @@ class ChannelUpdater: Worker {
                 return
             }
 
-            let hasPeer = userIds.contains { !$0.isEmpty && $0 != currentUserId }
+            // #11-P0: Exclude ineligible parent members (`Pending`/`Rejected`/`Skipped`/`Banned`/`Blocked`)
+            // from gated topic KeyPackage fetches, ratchet tree construction, and `welcome_target_user_ids`
+            // while keeping Group Admin Muted (`restricted_until`) active members eligible (decision M2).
+            var gatedTopicExcludedUserIds: Set<String> = []
+            let kpTargetUserIds: [String]
+            if isTopic, let parentCid = channelQuery.parentCid {
+                var parentInputs: [KeyPackageIdempotency.MemberBootstrapEligibilityInput] = []
+                var parentRosterComplete = false
+                database.viewContext.performAndWait {
+                    guard let parentDTO = ChannelDTO.load(cid: parentCid, context: self.database.viewContext) else {
+                        return
+                    }
+                    parentInputs = parentDTO.members.map { member in
+                        KeyPackageIdempotency.MemberBootstrapEligibilityInput(
+                            userId: member.user.userId,
+                            role: member.channelRoleRaw.map(MemberRole.init(rawValue:)),
+                            isBanned: member.isBanned,
+                            isBlocked: member.isBlocked
+                        )
+                    }
+                    let loadedJoinedCount = parentDTO.members.filter(\.isJoined).count
+                    parentRosterComplete = parentDTO.memberCount > 0 && loadedJoinedCount >= parentDTO.memberCount
+                }
+                let filtered = KeyPackageIdempotency.filterGatedTopicBootstrapTargets(
+                    requestedUserIds: userIds,
+                    currentUserId: currentUserId,
+                    parentMembers: parentInputs,
+                    parentRosterComplete: parentRosterComplete
+                )
+                kpTargetUserIds = filtered.eligibleTargets
+                gatedTopicExcludedUserIds = filtered.excludedUserIds
+            } else {
+                kpTargetUserIds = userIds
+            }
+
+            let hasPeer = kpTargetUserIds.contains { !$0.isEmpty && $0 != currentUserId }
             let purpose: KeyPackageConsumePurpose = {
                 if !hasPeer { return .ownDevices }
                 if isTopic { return .createGatedTopic }
@@ -798,11 +840,12 @@ class ChannelUpdater: Worker {
             }()
 
             repo.consumeKeyPackagesBatchTracked(
-                targetUserIds: userIds,
+                targetUserIds: kpTargetUserIds,
                 purpose: purpose,
                 cid: cid.rawValue,
                 parentCid: channelQuery.parentCid?.rawValue,
                 projectId: canonicalProjectId,
+                excludedUserIds: gatedTopicExcludedUserIds,
                 completion: { [cid] result in
                     switch result {
                     case .success(let tracked):
@@ -825,6 +868,12 @@ class ChannelUpdater: Worker {
                             completion(.failure(ClientError.Unexpected("mls_gated_topic_requires_recipient_key_packages")))
                             return
                         }
+                        let gatedWelcomeTargets: [String]? = isTopic
+                            ? KeyPackageIdempotency.resolveEnableWelcomeTargetUserIds(
+                                coveredUserIds: tracked.coveredUserIds.subtracting(gatedTopicExcludedUserIds),
+                                hasNonEmptyWelcome: !tracked.keyPackages.isEmpty
+                            )
+                            : nil
                         do {
                             let kpBytes = try tracked.keyPackages.map { Array(try $0.toBytes()) }
                             try repo.mlsBootstrapCoordinator.beginPreparationIntent(
@@ -834,12 +883,14 @@ class ChannelUpdater: Worker {
                                 idempotencyKey: tracked.idempotencyKey,
                                 intentFingerprint: incomingIntentFingerprint,
                                 consumedKeyPackageBytes: kpBytes,
+                                welcomeTargetUserIds: gatedWelcomeTargets,
                                 createQuery: channelQuery
                             )
                             stageAndTransmitCreate(
                                 tracked.kpScopeKey ?? "",
                                 tracked.idempotencyKey,
                                 tracked.keyPackages,
+                                gatedWelcomeTargets,
                                 channelQuery
                             )
                         } catch let error {
@@ -1195,34 +1246,62 @@ class ChannelUpdater: Worker {
         isMlsEnabled: Bool,
         userIds: Set<UserId>,
         isSelfLeave: Bool,
+        reason: String? = nil,
         completion: ((Error?) -> Void)? = nil
     ) {
-        if isMlsEnabled {
-            if isSelfLeave {
-                let leftRequestedAt = Date()
-                let body = LeaveChannelRequestBody(removeMembers: Array(userIds), selfRemove: true)
-                log.info("mls_self_leave stage=request cid=\(cid.rawValue)", subsystems: .mls)
-                apiClient.request(endpoint: .removeMembers(cid: cid, userIds: userIds, mlsBody: body)) { [weak self] result in
-                    guard let self else { return }
+        if isSelfLeave {
+            let leftRequestedAt = Date()
+            let api = self.apiClient
+            let repo = self.e2eRepository
+            api.fetchServerCapabilities { capabilities in
+                let body: LeaveChannelRequestBody
+                if capabilities.features.selfRemoveImplicit {
+                    body = LeaveChannelRequestBody.implicitSelfRemove(reason: reason)
+                } else {
+                    let fallbackMembers: [String]
+                    if !userIds.isEmpty {
+                        fallbackMembers = Array(userIds)
+                    } else if let selfId = currentUserId ?? repo.mlsClient.userId, !selfId.isEmpty {
+                        fallbackMembers = [selfId]
+                    } else {
+                        fallbackMembers = []
+                    }
+                    body = LeaveChannelRequestBody(
+                        removeMembers: fallbackMembers,
+                        selfRemove: true,
+                        reason: reason
+                    )
+                }
+                if isMlsEnabled {
+                    log.info("mls_self_leave stage=request cid=\(cid.rawValue)", subsystems: .mls)
+                }
+                api.request(endpoint: .removeMembers(cid: cid, userIds: userIds, mlsBody: body)) { result in
                     do {
                         _ = try result.get()
-                        log.info("mls_self_leave stage=ack cid=\(cid.rawValue)", subsystems: .mls)
-                        let deleted = try self.e2eRepository.deleteGroupIfNotSuperseded(
-                            cid: cid.rawValue,
-                            removedAt: leftRequestedAt
-                        )
-                        log.info(
-                            "mls_self_leave stage=\(deleted ? "group_deleted" : "skipped_superseded") cid=\(cid.rawValue)",
-                            subsystems: .mls
-                        )
+                        if isMlsEnabled {
+                            log.info("mls_self_leave stage=ack cid=\(cid.rawValue)", subsystems: .mls)
+                            let deleted = try repo.deleteGroupIfNotSuperseded(
+                                cid: cid.rawValue,
+                                removedAt: leftRequestedAt
+                            )
+                            log.info(
+                                "mls_self_leave stage=\(deleted ? "group_deleted" : "skipped_superseded") cid=\(cid.rawValue)",
+                                subsystems: .mls
+                            )
+                        }
                         completion?(nil)
                     } catch {
-                        log.info("mls_self_leave stage=failed cid=\(cid.rawValue)", subsystems: .mls)
+                        if isMlsEnabled {
+                            log.info("mls_self_leave stage=failed cid=\(cid.rawValue)", subsystems: .mls)
+                        }
                         completion?(error)
                     }
                 }
-                return
             }
+            return
+        }
+
+        if isMlsEnabled {
             do {
                 if try e2eRepository.resumeMembershipMutation(cid: cid, action: "remove", targets: userIds,
                     completion: { completion?($0) }) { return }

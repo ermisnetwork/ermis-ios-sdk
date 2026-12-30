@@ -47,6 +47,17 @@ extension Endpoint {
         )
     }
 
+    /// Create the endpoint to discover public server capabilities (`GET /v1/capabilities`).
+    static func serverCapabilities() -> Endpoint<ServerCapabilitiesPayload> {
+        .init(
+            path: .capabilities,
+            method: .get,
+            needConnectionId: false,
+            needDeviceId: false,
+            needToken: false
+        )
+    }
+
     /// Create the endpoint for create or update channel.
     ///
     /// - Parameters:
@@ -55,12 +66,17 @@ extension Endpoint {
     ///   - query: The `ChannelQuery` to create or update channel.
     /// - Returns: The endpoint to create or update the channel.
     private static func createOrUpdateChannel(path: EndpointPath, query: ChannelQuery) -> Endpoint<ChannelPayload> {
-        .init(
+        let needsMlsDeviceId = query.mlsEnabled == true
+            || query.channelPayload?.mlsEnabled == true
+            || query.channelPayload?.groupInfo != nil
+            || query.channelPayload?.ratchetTree != nil
+        return .init(
             path: path,
             method: .post,
             query: nil,
             body: query,
-            needConnectionId: true
+            needConnectionId: true,
+            needDeviceId: needsMlsDeviceId
         )
     }
 
@@ -554,12 +570,17 @@ extension Endpoint {
     ///  - query: The `ChannelQuery` to update topic.
     ///  - Returns: The endpoint to update the topic.
     private static func createOrUpdateTopic(path: EndpointPath, query: ChannelQuery) -> Endpoint<ChannelPayload> {
-        .init(
+        let needsMlsDeviceId = query.mlsEnabled == true
+            || query.channelPayload?.mlsEnabled == true
+            || query.channelPayload?.groupInfo != nil
+            || query.channelPayload?.ratchetTree != nil
+        return .init(
             path: path,
             method: .post,
             query: nil,
             body: query,
-            needConnectionId: true
+            needConnectionId: true,
+            needDeviceId: needsMlsDeviceId
         )
     }
 }

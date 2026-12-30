@@ -28,6 +28,8 @@ struct ChannelEditDetailPayload: Encodable {
     var ratchetTree: [UInt8]?
     /// TLS-serialized GroupInfo bytes for MLS channel creation.
     var groupInfo: [UInt8]?
+    /// Optional explicit user IDs whose KeyPackages were included in `welcome` (`#11-P0`).
+    var welcomeTargetUserIds: [String]?
     /// Whether MLS encryption is enabled for this channel.
     var mlsEnabled: Bool?
     /// Whether this topic is an independently gated topic (`B02-IOS-04`).
@@ -115,6 +117,9 @@ struct ChannelEditDetailPayload: Encodable {
         try container.encodeIfPresent(epoch, forKey: .epoch)
         try container.encodeE2eeBytesIfPresent(ratchetTree, forKey: .ratchetTree)
         try container.encodeE2eeBytesIfPresent(groupInfo, forKey: .groupInfo)
+        if let welcome, !welcome.isEmpty, let welcomeTargetUserIds {
+            try container.encode(welcomeTargetUserIds, forKey: .welcomeTargetUserIds)
+        }
         try container.encodeIfPresent(mlsEnabled, forKey: .mlsEnabled)
         try container.encodeIfPresent(gate, forKey: .gate)
     }
