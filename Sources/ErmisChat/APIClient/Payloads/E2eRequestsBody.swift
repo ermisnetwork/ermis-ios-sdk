@@ -424,21 +424,51 @@ public struct RemoveMembersRequestBody: Encodable {
 
 public struct LeaveChannelRequestBody: Encodable {
     /// User IDs to remove from the channel.
-    public let removeMembers: [String]
+    /// Omitted (`nil`) when using Bellboy's implicit self-remove contract (`{"self_remove": true}`).
+    public let removeMembers: [String]?
     /// Is leave group or admin kick, true if user leave group.
     public let selfRemove: Bool
+    /// Optional leave reason persisted into `member_removal_history`.
+    public let reason: String?
 
     public init(
         removeMembers: [String],
         selfRemove: Bool,
+        reason: String? = nil
     ) {
         self.removeMembers = removeMembers
         self.selfRemove = selfRemove
+        let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reason = (trimmedReason?.isEmpty == false) ? trimmedReason : nil
+    }
+
+    /// Creates an implicit self-remove body (`#7`) encoding strictly `{"self_remove": true}`
+    /// (plus optional non-blank `"reason"`), omitting `"remove_members"` completely so
+    /// Bellboy's `EditChannelRequestBody::SelfRemove` (`#[serde(deny_unknown_fields)]`) matches.
+    public static func implicitSelfRemove(reason: String? = nil) -> LeaveChannelRequestBody {
+        LeaveChannelRequestBody(implicitReason: reason)
+    }
+
+    private init(implicitReason reason: String?) {
+        self.removeMembers = nil
+        self.selfRemove = true
+        let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reason = (trimmedReason?.isEmpty == false) ? trimmedReason : nil
     }
 
     enum CodingKeys: String, CodingKey {
         case removeMembers = "remove_members"
         case selfRemove = "self_remove"
+        case reason
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let removeMembers {
+            try container.encode(removeMembers, forKey: .removeMembers)
+        }
+        try container.encode(selfRemove, forKey: .selfRemove)
+        try container.encodeIfPresent(reason, forKey: .reason)
     }
 }
 
@@ -481,7 +511,7 @@ public struct EnableEncryptionRequestBody: Encodable {
         try container.encodeE2eeBytes(self.commit, forKey: .commit)
         if !self.welcome.isEmpty {
             try container.encodeE2eeBytes(self.welcome, forKey: .welcome)
-            if let targets = self.welcomeTargetUserIds, !targets.isEmpty {
+            if let targets = self.welcomeTargetUserIds {
                 try container.encode(targets, forKey: .welcomeTargetUserIds)
             }
         }
@@ -576,7 +606,7 @@ public struct UnrestrictMembersRequestBody: Encodable {
 /// Only performs MLS group cleanup — does NOT change channel membership.
 /// The target users were already removed from the channel by the self-leave event.
 public struct CommitEvictionRequestBody: Encodable {
-    /// User IDs of the ghost members to remove from the MLS group.
+    /// User IDs of the ghost members to remove from the MLS group (trimmed & deduplicated).
     public let targetUserIds: [String]
     /// TLS-serialized commit bytes for the member removal.
     public let commit: [UInt8]
@@ -584,17 +614,56 @@ public struct CommitEvictionRequestBody: Encodable {
     public let groupInfo: [UInt8]
     /// MLS group epoch before the commit (pre-merge epoch).
     public let epoch: Int
+    /// Optional authoritative MLS group generation.
+    public let groupGeneration: UInt64?
+    /// Optional base64-encoded authoritative MLS GroupId (when `groupGeneration > 0` or explicitly set).
+    public let groupId: String?
+
+    /// Trims whitespace, removes blank entries, deduplicates, and sorts target user IDs
+    /// canonically to match Bellboy's `normalize_commit_eviction_targets`.
+    public static func normalizeTargetUserIds(_ raw: [String]) -> [String] {
+        Array(
+            Set(
+                raw
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            )
+        ).sorted()
+    }
 
     public init(
         targetUserIds: [String],
         commit: Data,
         groupInfo: Data,
-        epoch: Int
+        epoch: Int,
+        groupGeneration: UInt64? = nil,
+        groupId: String? = nil
     ) {
-        self.targetUserIds = targetUserIds
+        self.targetUserIds = Self.normalizeTargetUserIds(targetUserIds)
         self.commit = commit.uint8Array
         self.groupInfo = groupInfo.uint8Array
         self.epoch = epoch
+        self.groupGeneration = groupGeneration
+        let trimmedGroupId = groupId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.groupId = (trimmedGroupId?.isEmpty == false) ? trimmedGroupId : nil
+    }
+
+    public init(
+        targetUserIds: [String],
+        commit: Data,
+        groupInfo: Data,
+        epoch: Int,
+        groupGeneration: UInt64? = nil,
+        groupIdData: Data?
+    ) {
+        self.init(
+            targetUserIds: targetUserIds,
+            commit: commit,
+            groupInfo: groupInfo,
+            epoch: epoch,
+            groupGeneration: groupGeneration,
+            groupId: groupIdData.flatMap { $0.isEmpty ? nil : $0.base64EncodedString() }
+        )
     }
 
     enum CodingKeys: String, CodingKey {
@@ -602,6 +671,8 @@ public struct CommitEvictionRequestBody: Encodable {
         case commit
         case groupInfo = "group_info"
         case epoch
+        case groupGeneration = "group_generation"
+        case groupId = "group_id"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -610,6 +681,8 @@ public struct CommitEvictionRequestBody: Encodable {
         try container.encodeE2eeBytes(commit, forKey: .commit)
         try container.encodeE2eeBytes(groupInfo, forKey: .groupInfo)
         try container.encode(epoch, forKey: .epoch)
+        try container.encodeIfPresent(groupGeneration, forKey: .groupGeneration)
+        try container.encodeIfPresent(groupId, forKey: .groupId)
     }
 }
 

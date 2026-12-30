@@ -217,9 +217,11 @@ final class MlsKeyPackagePipeline {
                 } catch {
                     if let rejection = error as? MlsKeyPackageUploadRejection, UUID(uuidString: rejection.batchId) == UUID(uuidString: job.id) {
                         var next = self.state; next.upload?.status = "retained_server_rejected"; try? self.save(next)
+                    } else if KeyPackageIdempotency.isMlsDeviceUnauthorized(error) {
+                        var next = self.state; next.upload?.status = "retained_device_unauthorized"; try? self.save(next)
                     }
                     self.finish()
-                } // Exact bytes remain for both typed rejection and unknown transport.
+                } // Exact bytes remain for both typed rejection, device authorization denial, and unknown transport.
             }
         } catch { finish() }
     }

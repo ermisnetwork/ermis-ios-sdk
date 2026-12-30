@@ -48,6 +48,7 @@ class APIClient {
     let session: URLSession
     private let sessionNetworkBudget = SessionNetworkBudget()
     private let channelMetadataRequests = SessionRequestCoalescer<ChannelListPayload>()
+    private let serverCapabilitiesCache = ServerCapabilitiesCache()
     
     /// The object which encode `Endpoint` objects into `URLRequest`s.
     let encoder: RequestEncoder
@@ -851,7 +852,29 @@ class APIClient {
 //        downloader.download(attachments: attachment, completion: completion)
 //    }
 
+    func fetchServerCapabilities(
+        forceRefresh: Bool = false,
+        completion: @escaping (ServerCapabilitiesPayload) -> Void
+    ) {
+        serverCapabilitiesCache.get(
+            forceRefresh: forceRefresh,
+            fetch: { [weak self] done in
+                guard let self else {
+                    done(.success(.fallback))
+                    return
+                }
+                self.request(endpoint: .serverCapabilities(), completion: done)
+            },
+            completion: completion
+        )
+    }
+
+    func clearServerCapabilitiesCache() {
+        serverCapabilitiesCache.clear()
+    }
+
     func flushRequestsQueue() {
+        serverCapabilitiesCache.clear()
         sessionNetworkBudget.invalidate()
         operationQueue.cancelAllOperations()
     }

@@ -769,6 +769,7 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
     public func removeMembers(
         userIds: Set<UserId>,
         isSelfLeave: Bool,
+        reason: String? = nil,
         completion: ((Error?) -> Void)? = nil
     ) {
         /// Perform action only if channel is already created on backend side and have a valid `cid`.
@@ -782,7 +783,8 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
             cid: cid,
             isMlsEnabled: isE2eeEnabled,
             userIds: userIds,
-            isSelfLeave: isSelfLeave
+            isSelfLeave: isSelfLeave,
+            reason: reason
         ) { [weak self] error in
             self?.callback {
                 completion?(error)
