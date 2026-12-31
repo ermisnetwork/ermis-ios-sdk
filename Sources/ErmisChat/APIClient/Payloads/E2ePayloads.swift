@@ -844,7 +844,9 @@ public struct ScopeSyncCursorPayload: Codable, Equatable {
         return eventId.lowercased() > other.eventId.lowercased()
     }
 
-    private static func parseRFC3339Timestamp(_ raw: String) -> (seconds: Int64, nanoseconds: Int32)? {
+    static let maxValidRFC3339EpochSeconds: UInt64 = 253_402_300_799 // 9999-12-31T23:59:59Z
+
+    static func parseRFC3339Timestamp(_ raw: String) -> (seconds: Int64, nanoseconds: Int32)? {
         let bytes = Array(raw.utf8)
         // Minimum RFC3339 timestamp: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes)
         guard bytes.count >= 20 else { return nil }
@@ -944,6 +946,190 @@ public struct ScopeSyncCursorPayload: Codable, Equatable {
         let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
         return era * 146_097 + doe - 719_468
+    }
+
+    private static func civilFromDays(_ z: Int64) -> (year: Int64, month: Int64, day: Int64) {
+        let shifted = z + 719_468
+        let era = (shifted >= 0 ? shifted : shifted - 146_096) / 146_097
+        let doe = shifted - era * 146_097
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+        let year = yoe + era * 400
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let day = doy - (153 * mp + 2) / 5 + 1
+        let month = mp + (mp < 10 ? 3 : -9)
+        return (year + (month <= 2 ? 1 : 0), month, day)
+    }
+
+    /// Formats non-negative microseconds since Unix epoch into canonical RFC3339 UTC with
+    /// exactly 6 fractional microsecond digits (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) using pure
+    /// 64-bit integer arithmetic (zero floating-point precision loss, zero local clock usage).
+    static func formatRFC3339Micros(totalMicros: Int64) -> String? {
+        guard totalMicros >= 0 else { return nil }
+        let outSeconds = totalMicros / 1_000_000
+        guard UInt64(outSeconds) <= maxValidRFC3339EpochSeconds else { return nil }
+        let outMicros = Int(totalMicros % 1_000_000)
+        let days = outSeconds / 86_400
+        let remSeconds = outSeconds % 86_400
+        let hour = Int(remSeconds / 3_600)
+        let minute = Int((remSeconds % 3_600) / 60)
+        let second = Int(remSeconds % 60)
+        let (year, month, day) = civilFromDays(days)
+        return String(
+            format: "%04lld-%02lld-%02lldT%02d:%02d:%02d.%06dZ",
+            year, month, day, hour, minute, second, outMicros
+        )
+    }
+}
+
+/// Inline canonical External Join receipt attached to `POST /v1/e2ee/channels/{type}/{id}/external_join`
+/// `200 OK` responses (`B06`).
+struct InlineExternalJoinReceiptPayload: Decodable {
+    let version: Int
+    let operationId: String
+    let cid: String
+    let state: String
+    let deliveryPending: Bool?
+    let groupGeneration: UInt64?
+    let epoch: UInt64?
+    let groupId: String?
+    let commitSha256: String?
+    let groupInfoSha256: String?
+    let eventId: String?
+    let acceptedAt: String?
+    let acceptanceContext: E2eeArchiveWire?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case operationId = "operation_id"
+        case cid
+        case state
+        case deliveryPending = "delivery_pending"
+        case groupGeneration = "group_generation"
+        case epoch
+        case groupId = "group_id"
+        case commitSha256 = "commit_sha256"
+        case groupInfoSha256 = "group_info_sha256"
+        case eventId = "event_id"
+        case acceptedAt = "accepted_at"
+        case acceptanceContext = "acceptance_context"
+    }
+
+    init(
+        version: Int,
+        operationId: String,
+        cid: String,
+        state: String,
+        deliveryPending: Bool? = false,
+        groupGeneration: UInt64? = nil,
+        epoch: UInt64? = nil,
+        groupId: String? = nil,
+        commitSha256: String? = nil,
+        groupInfoSha256: String? = nil,
+        eventId: String? = nil,
+        acceptedAt: String? = nil,
+        acceptanceContext: E2eeArchiveWire? = nil
+    ) {
+        self.version = version
+        self.operationId = operationId
+        self.cid = cid
+        self.state = state
+        self.deliveryPending = deliveryPending
+        self.groupGeneration = groupGeneration
+        self.epoch = epoch
+        self.groupId = groupId
+        self.commitSha256 = commitSha256
+        self.groupInfoSha256 = groupInfoSha256
+        self.eventId = eventId
+        self.acceptedAt = acceptedAt
+        self.acceptanceContext = acceptanceContext
+    }
+}
+
+/// Server-authored canonical acceptance cursor returned on `POST /v1/e2ee/channels/{type}/{id}/external_join`
+/// `200 OK` responses (`B06`).
+///
+/// NOTE: `acceptance_cursor` is NOT an atomic watermark of `e2ee_sync_index` (outbox delivery is
+/// eventual); clients MUST apply `recommended_overlap_ms` + local `event_id`/`epoch` deduplication
+/// and never disable required foreground/gap post-sync.
+public struct ExternalJoinAcceptanceCursorPayload: Decodable, Equatable {
+    public static let defaultOverlapMs: Int64 = 2_000
+    public static let maxOverlapMs: Int64 = 60_000
+    public static let canonicalOrdering = "created_at_us_asc_event_id_asc"
+    public static let zeroEventId = "00000000-0000-0000-0000-000000000000"
+
+    public let createdAt: String
+    public let eventId: String
+    public let ordering: String?
+    public let visibilityModel: String?
+    public let recommendedOverlapMs: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case createdAt = "created_at"
+        case eventId = "event_id"
+        case ordering
+        case visibilityModel = "visibility_model"
+        case recommendedOverlapMs = "recommended_overlap_ms"
+    }
+
+    public init(
+        createdAt: String,
+        eventId: String,
+        ordering: String? = nil,
+        visibilityModel: String? = nil,
+        recommendedOverlapMs: Int64? = nil
+    ) {
+        self.createdAt = createdAt
+        self.eventId = eventId
+        self.ordering = ordering
+        self.visibilityModel = visibilityModel
+        self.recommendedOverlapMs = recommendedOverlapMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        createdAt = try container.decode(String.self, forKey: .createdAt)
+        eventId = try container.decode(String.self, forKey: .eventId)
+        ordering = try container.decodeIfPresent(String.self, forKey: .ordering)
+        visibilityModel = try container.decodeIfPresent(String.self, forKey: .visibilityModel)
+        if !container.contains(.recommendedOverlapMs) {
+            recommendedOverlapMs = nil
+        } else if try container.decodeNil(forKey: .recommendedOverlapMs) {
+            recommendedOverlapMs = nil
+        } else if let signed = try? container.decode(Int64.self, forKey: .recommendedOverlapMs) {
+            recommendedOverlapMs = signed
+        } else {
+            let unsigned = try container.decode(UInt64.self, forKey: .recommendedOverlapMs)
+            recommendedOverlapMs = unsigned > UInt64(Int64.max) ? Int64.max : Int64(unsigned)
+        }
+    }
+
+    /// Computes a safe initial catch-up anchor cursor by subtracting the clamped overlap window
+    /// (`[0, 60_000] ms`, defaulting to `2000 ms`) from `createdAt` using exact 64-bit integer
+    /// microsecond arithmetic (never using the local device clock and never losing microsecond
+    /// precision) and setting `event_id` to the all-zero UUID.
+    public func overlapAnchorCursor() -> ScopeSyncCursorPayload? {
+        guard !eventId.isEmpty,
+              UUID(uuidString: eventId) != nil,
+              eventId.lowercased() != Self.zeroEventId else {
+            return nil
+        }
+        if let ordering, ordering != Self.canonicalOrdering {
+            return nil
+        }
+        guard let parsed = ScopeSyncCursorPayload.parseRFC3339Timestamp(createdAt),
+              parsed.seconds > 0,
+              UInt64(parsed.seconds) <= ScopeSyncCursorPayload.maxValidRFC3339EpochSeconds else {
+            return nil
+        }
+        let totalMicros = parsed.seconds * 1_000_000 + Int64(parsed.nanoseconds / 1_000)
+        let clampedOverlapMs = min(max(recommendedOverlapMs ?? Self.defaultOverlapMs, 0), Self.maxOverlapMs)
+        let overlapMicros = clampedOverlapMs * 1_000
+        let anchoredMicros = max(0, totalMicros - overlapMicros)
+        guard let formatted = ScopeSyncCursorPayload.formatRFC3339Micros(totalMicros: anchoredMicros) else {
+            return nil
+        }
+        return ScopeSyncCursorPayload(createdAt: formatted, eventId: Self.zeroEventId)
     }
 }
 

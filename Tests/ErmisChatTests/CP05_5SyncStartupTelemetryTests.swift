@@ -1322,7 +1322,7 @@ final class CP05_5SyncStartupTelemetryTests: XCTestCase {
         let snap = telemetry.snapshot()
         XCTAssertEqual(snap.phaseSummary["group_info"]?.count, 1)
         XCTAssertEqual(snap.phaseSummary["external_join"]?.count, 1)
-        XCTAssertEqual(snap.phaseSummary["receipt"]?.count, 2, "Initial receipt check + post-POST receipt check")
+        XCTAssertEqual(snap.phaseSummary["receipt"]?.count, 1, "Fresh join skips pre-POST receipt and runs post-POST receipt fallback on legacy server without inline receipt")
         XCTAssertEqual(snap.phaseSummary["first_send_ready"]?.count, 1, "first_send_ready must be idempotent")
 
         // Ensure zero leakage of message plaintexts!
