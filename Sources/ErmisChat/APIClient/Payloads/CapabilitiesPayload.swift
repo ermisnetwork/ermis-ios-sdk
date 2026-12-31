@@ -10,44 +10,79 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
         /// When `true`, `POST /channels/{type}/{id}` supports implicit self-leave
         /// (`{"self_remove": true}` plus optional `"reason"`, omitting `"remove_members"`).
         public let selfRemoveImplicit: Bool
+        /// When `true`, Bellboy supports `e2ee_invite_join_mode` (`"welcome" | "external_join"`)
+        /// on create/update channel & topic, membership-only `add_members`, and `accept_invite` responses (`B04`).
+        public let e2eeInviteJoinMode: Bool
+        /// When `true`, `GET /v1/e2ee/key_packages/count` returns additive v2 owner health inventory fields
+        /// (`usable_count`, `expiring_count`, `expiry_unknown_count`, `earliest_expiry_at`, `pool_status`,
+        /// `recommended_action`, `next_check_after_seconds`) (`B05`).
+        public let kpHealthV2: Bool
 
-        public init(selfRemoveImplicit: Bool = false) {
+        public init(
+            selfRemoveImplicit: Bool = false,
+            e2eeInviteJoinMode: Bool = false,
+            kpHealthV2: Bool = false
+        ) {
             self.selfRemoveImplicit = selfRemoveImplicit
+            self.e2eeInviteJoinMode = e2eeInviteJoinMode
+            self.kpHealthV2 = kpHealthV2
         }
 
         enum CodingKeys: String, CodingKey {
             case selfRemoveImplicit = "self_remove_implicit"
+            case e2eeInviteJoinMode = "e2ee_invite_join_mode"
+            case kpHealthV2 = "kp_health_v2"
         }
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             selfRemoveImplicit = try container.decodeIfPresent(Bool.self, forKey: .selfRemoveImplicit) ?? false
+            e2eeInviteJoinMode = try container.decodeIfPresent(Bool.self, forKey: .e2eeInviteJoinMode) ?? false
+            kpHealthV2 = try container.decodeIfPresent(Bool.self, forKey: .kpHealthV2) ?? false
         }
     }
 
     public let apiVersion: Int
     public let features: Features
+    /// When `true`, Bellboy's client version update policy is enabled (`B05B`).
+    public let clientVersionPolicyEnabled: Bool
+    /// Evaluated client version update policy for the requesting platform/version/build,
+    /// omitted (`nil`) when policy is disabled or client platform is unknown (`B05B`).
+    public let clientVersion: ClientVersionPolicyPayload?
 
     /// Conservative fallback used on 404, missing fields, decode failure, or network errors.
     public static let fallback = ServerCapabilitiesPayload(
         apiVersion: 1,
-        features: Features(selfRemoveImplicit: false)
+        features: Features(selfRemoveImplicit: false, e2eeInviteJoinMode: false, kpHealthV2: false),
+        clientVersionPolicyEnabled: false,
+        clientVersion: nil
     )
 
-    public init(apiVersion: Int = 1, features: Features = Features()) {
+    public init(
+        apiVersion: Int = 1,
+        features: Features = Features(),
+        clientVersionPolicyEnabled: Bool = false,
+        clientVersion: ClientVersionPolicyPayload? = nil
+    ) {
         self.apiVersion = apiVersion
         self.features = features
+        self.clientVersionPolicyEnabled = clientVersionPolicyEnabled
+        self.clientVersion = clientVersion
     }
 
     enum CodingKeys: String, CodingKey {
         case apiVersion = "api_version"
         case features
+        case clientVersionPolicyEnabled = "client_version_policy_enabled"
+        case clientVersion = "client_version"
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         apiVersion = try container.decodeIfPresent(Int.self, forKey: .apiVersion) ?? 1
         features = try container.decodeIfPresent(Features.self, forKey: .features) ?? Features()
+        clientVersionPolicyEnabled = try container.decodeIfPresent(Bool.self, forKey: .clientVersionPolicyEnabled) ?? false
+        clientVersion = (try? container.decodeIfPresent(ClientVersionPolicyPayload.self, forKey: .clientVersion)) ?? nil
     }
 }
 
@@ -63,6 +98,12 @@ final class ServerCapabilitiesCache {
     private var inFlight = false
     private var waiters: [(ServerCapabilitiesPayload) -> Void] = []
     private var generation: UInt64 = 0
+
+    var cachedValue: ServerCapabilitiesPayload? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cached
+    }
 
     func get(
         forceRefresh: Bool = false,

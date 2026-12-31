@@ -234,16 +234,18 @@ final class E2eeMlsRolloutControlsTests: XCTestCase {
 
     func testInviteActionsUseAuthenticatedChatAPI() throws {
         let cid = try ChannelId(cid: "messaging:project:channel")
-        let accept: Endpoint<EmptyResponse> = .acceptInvite(cid: cid)
+        let accept: Endpoint<AcceptInviteResponseBody> = .acceptInvite(cid: cid)
         let join: Endpoint<EmptyResponse> = .joinPublicChannel(cid: cid)
         XCTAssertEqual(accept.path.value, "invites/messaging/project:channel/accept")
         XCTAssertEqual(join.path.value, "invites/messaging/project:channel/join")
-        for endpoint in [accept, join] {
-            XCTAssertEqual(endpoint.method, .post)
-            XCTAssertEqual(endpoint.urlType, .normal)
-            XCTAssertTrue(endpoint.needToken)
-            XCTAssertNil(endpoint.query)
-        }
+        XCTAssertEqual(accept.method, .post)
+        XCTAssertEqual(accept.urlType, .normal)
+        XCTAssertTrue(accept.needToken)
+        XCTAssertNil(accept.query)
+        XCTAssertEqual(join.method, .post)
+        XCTAssertEqual(join.urlType, .normal)
+        XCTAssertTrue(join.needToken)
+        XCTAssertNil(join.query)
     }
 
     func testFreshLoginGroupInfoDecodesActiveRecoveryAndFailsClosed() throws {

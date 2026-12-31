@@ -19,6 +19,7 @@ final class MlsKeyPackagePipeline {
     private let started: Date
     private let operationId = UUID().uuidString
     private var finished = false
+    private var serverNextCheckAt: TimeInterval?
     private var deadline: Date { started.addingTimeInterval(30) }
     private var tracePrefix: String {
         let scopeHash = SHA256.hash(data: Data(store.scope.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -143,11 +144,20 @@ final class MlsKeyPackagePipeline {
             request(.keyPackagesCount(reason: reason)) { result in
                 do {
                     let count = try result.get()
-                    guard let normalSize = E2eeKeyPackageRefillPolicy.batchSize(remaining: count.remaining, target: count.target, lowWatermark: count.lowWatermark,
-                        requestedDelta: count.requestedDelta, refillGeneration: count.refillGeneration) else { throw ClientError.Unexpected("key_package_count_invalid") }
-                    let size = count.signerRecoveryRequired == true ? 1 : normalSize
-                    log.info("\(self.tracePrefix) phase=count remaining=\(count.remaining) target=\(count.target) delta=\(normalSize) generation=\(count.refillGeneration ?? 0)", subsystems: .mls)
-                    guard size > 0, remaining > 0 else { self.finish(); return }
+                    guard let normalSize = E2eeKeyPackageRefillPolicy.batchSize(for: count) else { throw ClientError.Unexpected("key_package_count_invalid") }
+                    let size = (count.signerRecoveryRequired == true || count.recommendedAction == "rotate_and_refill") ? 1 : normalSize
+                    log.info("\(self.tracePrefix) phase=count remaining=\(count.effectiveUsableCount) target=\(count.target) delta=\(normalSize) generation=\(count.refillGeneration ?? 0)", subsystems: .mls)
+                    if size == 0 {
+                        if let nextCheck = E2eeKeyPackageRefillPolicy.boundedNextCheckInterval(count.nextCheckAfterSeconds) {
+                            self.serverNextCheckAt = self.now().timeIntervalSince1970 + nextCheck
+                        } else {
+                            self.serverNextCheckAt = nil
+                        }
+                        self.finish()
+                        return
+                    }
+                    self.serverNextCheckAt = nil
+                    guard remaining > 0 else { self.finish(); return }
                     var next = self.state; next.upload = .init(id: UUID().uuidString, status: "preparing", createdAt: self.now().timeIntervalSince1970)
                     next.upload?.generationVersion = 1; next.upload?.batchSize = size; next.upload?.nativeProviderId = try self.providerId()
                     try self.save(next)
@@ -232,9 +242,14 @@ final class MlsKeyPackagePipeline {
         }
         finished = true
         log.info("\(tracePrefix) phase=finished pending_batch=\(state.upload != nil)", subsystems: .mls)
+        let hasPendingWork = state.upload != nil || state.cursor != nil || !state.retries.isEmpty || state.retryAt > 0
         let nextDue = min(state.retryAt > 0 ? state.retryAt : started.timeIntervalSince1970,
                           state.retries.map { $0.retryAt }.min() ?? .greatestFiniteMagnitude,
                           state.upload?.retryAt ?? .greatestFiniteMagnitude)
-        completion(max(deadline.timeIntervalSince1970, nextDue, state.leaseUntil))
+        if !hasPendingWork, let serverNextCheckAt {
+            completion(max(deadline.timeIntervalSince1970, serverNextCheckAt, state.leaseUntil))
+        } else {
+            completion(max(deadline.timeIntervalSince1970, nextDue, state.leaseUntil))
+        }
     }
 }

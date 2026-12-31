@@ -155,11 +155,17 @@ extension Endpoint {
     static func addMembers(
         cid: ChannelId,
         userIds: Set<UserId>,
-        mlsBody: AddMembersRequestBody? = nil
+        mlsBody: AddMembersRequestBody? = nil,
+        noPending: Bool = false
     ) -> Endpoint<EmptyResponse> {
         let body: AnyEncodable
         if let mlsBody {
             body = AnyEncodable(mlsBody)
+        } else if noPending {
+            body = AnyEncodable([
+                "add_members": AnyEncodable(userIds),
+                "no_pending": AnyEncodable(true),
+            ])
         } else {
             body = AnyEncodable(["add_members": AnyEncodable(userIds)])
         }
@@ -167,7 +173,7 @@ extension Endpoint {
             path: .channelUpdate(cid.apiPath),
             method: .post,
             body: body,
-            needDeviceId: true
+            needDeviceId: mlsBody != nil
         )
     }
 
@@ -202,12 +208,12 @@ extension Endpoint {
         )
     }
 
-    /// Create the endpoint to accept invitation to direct channel.
+    /// Create the endpoint to accept invitation to a channel (`B04` tolerant `AcceptInviteResponseBody`).
     ///
     /// - Parameters:
     ///   - cid: The channel identifier.
-    /// - Returns: The endpoint to accept invitation to a direct channel.
-    static func acceptInvite(cid: ChannelId) -> Endpoint<EmptyResponse> {
+    /// - Returns: The endpoint to accept invitation to a channel.
+    static func acceptInvite(cid: ChannelId) -> Endpoint<AcceptInviteResponseBody> {
         .init(
             path: .invite(cid: cid, type: "accept"),
             method: .post,

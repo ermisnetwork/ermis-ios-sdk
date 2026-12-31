@@ -77,6 +77,8 @@ class ChannelDTO: NSManagedObject {
     @NSManaged var mlsEnabledAt: DBDate?
     @NSManaged var mlsEpoch: Int
     @NSManaged var e2eeGroupId: String?
+    @NSManaged var e2eeInviteJoinModeRaw: String?
+    @NSManaged var mlsGroupGeneration: NSNumber?
     @NSManaged var gate: NSNumber?
     /// The `created_at` of the last successfully processed E2EE sync event for this channel.
     /// Used as a cursor for POST /v1/e2ee/sync. Falls back to `mlsGroupJoinedAt` when nil.
@@ -92,6 +94,11 @@ class ChannelDTO: NSManagedObject {
     /// envelope are retained as encrypted history and must never be offered to OpenMLS.
     @NSManaged var mlsFirstDecryptableCursorCreatedAt: DBDate?
     @NSManaged var mlsFirstDecryptableCursorEventId: String?
+
+    var e2eeInviteJoinMode: E2eeInviteJoinMode? {
+        get { e2eeInviteJoinModeRaw.flatMap(E2eeInviteJoinMode.init(rawValue:)) }
+        set { e2eeInviteJoinModeRaw = newValue?.rawValue }
+    }
 
     var projectId: String? {
         guard let channelId = try? ChannelId(cid: cid) else {
@@ -312,6 +319,26 @@ extension ChannelDTO {
             topic.updatedAt = touchDate
         }
     }
+    /// Cascades an authoritative parent `e2eeInviteJoinMode` update to non-gated child topics
+    /// (`gate != true`) so local topic snapshots remain consistent even before per-topic WS events arrive.
+    func cascadeInheritedTopicsInviteJoinMode(_ mode: E2eeInviteJoinMode, updatedAt: DBDate) {
+        guard mlsEnabled, typeRawValue != ChannelType.topic.rawValue, let context = managedObjectContext else { return }
+        var candidates = topics ?? []
+        let request = NSFetchRequest<ChannelDTO>(entityName: ChannelDTO.entityName)
+        request.predicate = NSPredicate(format: "parentcid == %@", cid)
+        if let fetched = try? context.fetch(request) {
+            candidates.formUnion(fetched)
+        }
+        for topic in candidates where topic.gate?.boolValue != true {
+            if topic.parent == nil {
+                topic.parent = self
+            }
+            if topic.e2eeInviteJoinModeRaw != mode.rawValue {
+                topic.e2eeInviteJoinModeRaw = mode.rawValue
+                topic.updatedAt = updatedAt
+            }
+        }
+    }
 }
 
 // MARK: Saving and loading the data
@@ -469,8 +496,24 @@ extension NSManagedObjectContext {
             dto.mlsEnabledAt = mlsEnabledAt.bridgeDate
         }
 
-        if let mlsEpoch = payload.mlsEpoch {
+        if let mlsEpoch = payload.mlsEpoch ?? payload.e2ee?.epoch {
             dto.mlsEpoch = mlsEpoch
+        }
+
+        if !payload.mlsEnabled {
+            dto.e2eeInviteJoinModeRaw = nil
+            dto.mlsGroupGeneration = nil
+        } else {
+            if let mode = payload.e2eeInviteJoinMode {
+                let modeChanged = dto.e2eeInviteJoinModeRaw != mode.rawValue
+                dto.e2eeInviteJoinModeRaw = mode.rawValue
+                if modeChanged {
+                    dto.cascadeInheritedTopicsInviteJoinMode(mode, updatedAt: payload.updatedAt.bridgeDate)
+                }
+            }
+            if let generation = payload.e2ee?.groupGeneration {
+                dto.mlsGroupGeneration = NSNumber(value: generation)
+            }
         }
 
         if didEnableMls {
@@ -994,6 +1037,9 @@ extension Channel {
             mlsEnabled: dto.mlsEnabled,
             mlsEnabledAt: dto.mlsEnabledAt?.bridgeDate,
             mlsEpoch: dto.mlsEpoch,
+            gate: dto.gate?.boolValue ?? false,
+            e2eeInviteJoinMode: dto.mlsEnabled ? dto.e2eeInviteJoinMode : nil,
+            mlsGroupGeneration: dto.mlsEnabled ? dto.mlsGroupGeneration?.uint64Value : nil,
             lastMessageFromCurrentUser: { fetchLatestMessageFromUser() },
             pinnedMessages: {
                 let blockedUserIds = context.blockedUserIds
