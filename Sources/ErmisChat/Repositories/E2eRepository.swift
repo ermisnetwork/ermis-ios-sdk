@@ -3590,8 +3590,9 @@ class E2eRepository: EventsControllerDelegate {
            hint.deviceId == mlsClient.currentDeviceId,
            hint.marker == mlsClient.loadGenerationMarker(cid: cidString),
            hint.cursor.eventId == Self.zeroEventId,
-           let start = Self.parseRemovedAt(hint.cursor.createdAt)?.timeIntervalSince1970,
-           start > 0, start <= Date().timeIntervalSince1970 + 300, start.rounded(.towardZero) == start {
+           let parsed = ScopeSyncCursorPayload.parseRFC3339Timestamp(hint.cursor.createdAt),
+           parsed.seconds > 0,
+           UInt64(parsed.seconds) <= ScopeSyncCursorPayload.maxValidRFC3339EpochSeconds {
             return hint.cursor
         }
         // A locally merged join still needs its exact canonical commit boundary.
@@ -13101,6 +13102,7 @@ class E2eRepository: EventsControllerDelegate {
                         externalJoinResult: externalJoinResult,
                         groupGeneration: groupInfo.groupGeneration,
                         groupId: groupInfo.groupId.map { Data($0) },
+                        freshlyPrepared: true,
                         externalJoinSpan: externalJoinSpan,
                         completion: completion
                     )
@@ -13187,7 +13189,7 @@ class E2eRepository: EventsControllerDelegate {
                 guard let candidate = try performMlsMutation(cidString: cid.rawValue, { try self.mlsClient.resumeExternalJoinCandidate(cid: cid.rawValue) }) else {
                     throw ClientError.Unexpected("External join checkpoint unavailable")
                 }
-                requestExternalJoin(to: cid, externalJoinResult: candidate, groupGeneration: Int(marker.generation), groupId: marker.groupId, completion: completion)
+                requestExternalJoin(to: cid, externalJoinResult: candidate, groupGeneration: Int(marker.generation), groupId: marker.groupId, freshlyPrepared: false, completion: completion)
             } catch { completion(error) }
             return true
         }
@@ -13309,7 +13311,7 @@ class E2eRepository: EventsControllerDelegate {
                     throw ClientError.Unexpected("External join candidate unavailable")
                 }
                 requestExternalJoin(to: cid, externalJoinResult: candidate, groupGeneration: Int(marker.generation),
-                    groupId: marker.groupId, completion: completion)
+                    groupId: marker.groupId, freshlyPrepared: false, completion: completion)
             } catch { completion(error) }
             return true
         case .prepared, .finalized:
@@ -13339,6 +13341,7 @@ class E2eRepository: EventsControllerDelegate {
         externalJoinResult: ExternalJoinResult,
         groupGeneration: Int,
         groupId: Data?,
+        freshlyPrepared: Bool = false,
         externalJoinSpan: StartupPhaseToken? = nil,
         completion: @escaping (Error?) -> Void
     ) {
@@ -13437,7 +13440,7 @@ class E2eRepository: EventsControllerDelegate {
                                            groupGeneration: groupGeneration,
                                            groupId: groupId,
                                            projectId: cid.projectId)
-        submitAtomicExternalJoin(cid: cid, body: body) { [weak self] result in
+        submitAtomicExternalJoin(cid: cid, body: body, freshlyPrepared: freshlyPrepared) { [weak self] result in
             guard let self else {
                 return
             }
@@ -13555,40 +13558,140 @@ class E2eRepository: EventsControllerDelegate {
 
     private typealias AtomicJoinAcceptance = (candidate: MlsClient.GroupGenerationMarker, initialCursor: ScopeSyncCursorPayload?)
 
+    struct ValidatedInlineExternalJoinAcceptance: Equatable {
+        let eventId: String
+        let initialCursor: ScopeSyncCursorPayload?
+    }
+
+    static func matchesExpectedExternalJoinGroupId(_ rawGroupId: String?, expectedGroupId: Data?) -> Bool {
+        if let rawGroupId {
+            guard let decoded = Data(base64Encoded: rawGroupId), let expectedGroupId else {
+                return false
+            }
+            return decoded == expectedGroupId
+        }
+        return expectedGroupId == nil
+    }
+
+    /// Strictly validates an inline `external_join_receipt` from `POST /external_join` `200 OK`
+    /// against the frozen candidate before allowing local activation without `GET /receipt` (`B06`).
+    ///
+    /// Returns `nil` on ANY mismatch or missing required proof so the caller falls back cleanly to
+    /// `GET /v1/e2ee/channels/{type}/{id}/external_join/operations/{operation_id}`.
+    static func validatedInlineExternalJoinAcceptance(
+        receipt: InlineExternalJoinReceiptPayload,
+        acceptanceCursor: ExternalJoinAcceptanceCursorPayload?,
+        expectedOperationId: String,
+        expectedCid: String,
+        expectedGeneration: UInt64,
+        expectedEpoch: UInt64,
+        expectedGroupId: Data?,
+        expectedCommitSha256: String,
+        expectedGroupInfoSha256: String
+    ) -> ValidatedInlineExternalJoinAcceptance? {
+        guard receipt.version == 1,
+              receipt.state == "accepted",
+              (receipt.deliveryPending ?? false) == false,
+              receipt.operationId == expectedOperationId,
+              receipt.cid == expectedCid,
+              receipt.groupGeneration == expectedGeneration,
+              receipt.epoch == expectedEpoch,
+              receipt.commitSha256 == expectedCommitSha256,
+              receipt.groupInfoSha256 == expectedGroupInfoSha256,
+              matchesExpectedExternalJoinGroupId(receipt.groupId, expectedGroupId: expectedGroupId),
+              let eventId = receipt.eventId,
+              !eventId.isEmpty,
+              UUID(uuidString: eventId) != nil,
+              eventId.lowercased() != zeroEventId else {
+            return nil
+        }
+
+        guard let context = receipt.acceptanceContext,
+              context["version"].number == 1,
+              context["provenance"].string == "bellboy_transition_v1",
+              context["event_id"].string == eventId,
+              context["cid"].string == expectedCid,
+              context["group_generation"].number == expectedGeneration,
+              context["epoch"].number == expectedEpoch,
+              context["payload_sha256"].string == expectedCommitSha256,
+              let contextAcceptedAt = context["accepted_at"].number,
+              contextAcceptedAt > 0,
+              contextAcceptedAt <= ScopeSyncCursorPayload.maxValidRFC3339EpochSeconds else {
+            return nil
+        }
+
+        var parsedReceiptAcceptedAt: (seconds: Int64, nanoseconds: Int32)?
+        if let acceptedAtRaw = receipt.acceptedAt {
+            guard let parsed = ScopeSyncCursorPayload.parseRFC3339Timestamp(acceptedAtRaw),
+                  parsed.seconds > 0,
+                  UInt64(parsed.seconds) <= ScopeSyncCursorPayload.maxValidRFC3339EpochSeconds,
+                  UInt64(parsed.seconds) == contextAcceptedAt else {
+                return nil
+            }
+            parsedReceiptAcceptedAt = parsed
+        }
+
+        let initialCursor: ScopeSyncCursorPayload?
+        if let acceptanceCursor,
+           acceptanceCursor.eventId == eventId,
+           let parsedCursor = ScopeSyncCursorPayload.parseRFC3339Timestamp(acceptanceCursor.createdAt),
+           parsedCursor.seconds > 0,
+           UInt64(parsedCursor.seconds) == contextAcceptedAt,
+           (parsedReceiptAcceptedAt == nil
+                || (parsedCursor.seconds == parsedReceiptAcceptedAt!.seconds
+                    && parsedCursor.nanoseconds == parsedReceiptAcceptedAt!.nanoseconds)),
+           let overlapAnchor = acceptanceCursor.overlapAnchorCursor() {
+            initialCursor = overlapAnchor
+        } else {
+            initialCursor = cursor(fromMilliseconds: Int64(contextAcceptedAt) * 1000)
+        }
+
+        return ValidatedInlineExternalJoinAcceptance(eventId: eventId, initialCursor: initialCursor)
+    }
+
     private struct AtomicJoinReceipt: Decodable {
         let version: Int
         let operation_id: String
         let cid: String
         let state: String
+        let delivery_pending: Bool?
         let group_generation: UInt64?
         let epoch: UInt64?
         let group_id: String?
         let commit_sha256: String?
         let group_info_sha256: String?
         let event_id: String?
+        let accepted_at: String?
         let rejection_reason: String?
         let rejected_at: String?
         let acceptance_context: E2eeArchiveWire?
 
         var initialCursor: ScopeSyncCursorPayload? {
-            guard let context = acceptance_context, let event = event_id, UUID(uuidString: event) != nil,
+            guard let context = acceptance_context, let event = event_id,
+                  !event.isEmpty, UUID(uuidString: event) != nil, event.lowercased() != E2eRepository.zeroEventId,
                   let generation = group_generation, let epoch, let digest = commit_sha256,
                   context["version"].number == 1, context["provenance"].string == "bellboy_transition_v1",
                   context["event_id"].string == event, context["cid"].string == cid,
                   context["group_generation"].number == generation, context["epoch"].number == epoch,
                   context["payload_sha256"].string == digest,
                   let second = context["accepted_at"].number, second > 0,
-                  second <= UInt64(Int64.max / 1000), Double(second) <= Date().timeIntervalSince1970 + 300 else { return nil }
+                  second <= ScopeSyncCursorPayload.maxValidRFC3339EpochSeconds else { return nil }
             return E2eRepository.cursor(fromMilliseconds: Int64(second) * 1000)
         }
     }
 
-    private func submitAtomicExternalJoin(cid: ChannelId, body: ExternalJoinRequestBody,
-        completion: @escaping (Result<AtomicJoinAcceptance, Error>) -> Void) {
+    private func submitAtomicExternalJoin(
+        cid: ChannelId,
+        body: ExternalJoinRequestBody,
+        freshlyPrepared: Bool,
+        completion: @escaping (Result<AtomicJoinAcceptance, Error>) -> Void
+    ) {
         do {
             guard let account = mlsClient.userId, var marker = mlsClient.loadPendingGenerationJoin(cid: cid.rawValue) else {
                 throw ClientError.Unexpected("Isolated external join checkpoint required")
             }
+            let alreadyPersistedBody = marker.externalJoinBody != nil
+            let isFreshSubmission = freshlyPrepared && !alreadyPersistedBody
             let encoded = try marker.externalJoinBody ?? JSONEncoder.ermis.encode(body)
             guard let json = try JSONSerialization.jsonObject(with: encoded) as? [String: Any],
                 let operation = json["operation_id"] as? String, UUID(uuidString: operation) != nil,
@@ -13608,17 +13711,22 @@ class E2eRepository: EventsControllerDelegate {
                 }
             }
             let hash: (Data) -> String = { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
-            let receiptEndpoint = Endpoint<AtomicJoinReceipt>(path: .mlsControl("v1/e2ee/channels/\(cid.apiPath)/external_join/operations/\(operation)"),
-                method: .get, needDeviceId: true)
-            log.info("session_join operation_id=\(operation.lowercased()) stage=receipt", subsystems: .mls)
+            let commitSha256 = hash(commit)
+            let giSha256 = hash(gi)
+            let expectedGroupId: Data? = frozen.generation > 0 ? frozen.groupId : nil
+            let receiptEndpoint = Endpoint<AtomicJoinReceipt>(
+                path: .mlsControl("v1/e2ee/channels/\(cid.apiPath)/external_join/operations/\(operation)"),
+                method: .get,
+                needDeviceId: true
+            )
             let settle: (Result<AtomicJoinReceipt, Error>) -> Void = { [weak self] result in
                 do {
                     try current()
                     let receipt = try result.get()
                     guard receipt.version == 1, receipt.operation_id == operation, receipt.cid == cid.rawValue,
                         receipt.group_generation == frozen.generation, receipt.epoch == frozen.epoch,
-                        receipt.commit_sha256 == hash(commit), receipt.group_info_sha256 == hash(gi),
-                        receipt.group_id.flatMap({ Data(base64Encoded: $0) }) == (frozen.generation > 0 ? frozen.groupId : nil) else {
+                        receipt.commit_sha256 == commitSha256, receipt.group_info_sha256 == giSha256,
+                        Self.matchesExpectedExternalJoinGroupId(receipt.group_id, expectedGroupId: expectedGroupId) else {
                         throw ClientError.Unexpected("External join outcome unknown or inconsistent")
                     }
                     if receipt.state == "rejected", receipt.rejection_reason == "head_conflict", receipt.rejected_at != nil {
@@ -13638,34 +13746,84 @@ class E2eRepository: EventsControllerDelegate {
                         throw ExternalJoinHeadConflict(generation: frozen.generation, attemptedEpoch: frozen.epoch,
                                                        groupId: frozen.generation == 0 ? nil : frozen.groupId)
                     }
-                    guard receipt.state == "accepted", receipt.event_id != nil else {
+                    guard receipt.state == "accepted",
+                          let eventId = receipt.event_id,
+                          !eventId.isEmpty,
+                          UUID(uuidString: eventId) != nil,
+                          eventId.lowercased() != Self.zeroEventId else {
                         throw ClientError.Unexpected("External join outcome unknown")
                     }
                     log.info("session_join operation_id=\(operation.lowercased()) stage=accepted", subsystems: .mls)
                     completion(.success((candidate: frozen, initialCursor: receipt.initialCursor)))
                 } catch { completion(.failure(error)) }
             }
-            let firstReceiptSpan = syncStartupTelemetry?.beginStartupPhase(.receipt)
-            apiClient.request(endpoint: receiptEndpoint) { [weak self] first in
-                firstReceiptSpan?.end()
+
+            let fetchReceiptFallback: () -> Void = { [weak self] in
                 do {
                     try current()
-                    let receipt = try first.get()
-                    if receipt.state != "outcome_unknown" { settle(first); return }
-                    guard !gi.isEmpty, gi.count <= 1024 * 1024 else { throw ClientError.Unexpected("Invalid external join GroupInfo size") }
+                    log.info("session_join operation_id=\(operation.lowercased()) stage=receipt", subsystems: .mls)
+                    let fallbackReceiptSpan = self?.syncStartupTelemetry?.beginStartupPhase(.receipt)
+                    self?.apiClient.request(endpoint: receiptEndpoint) { receiptResult in
+                        fallbackReceiptSpan?.end()
+                        settle(receiptResult)
+                    }
+                } catch { completion(.failure(error)) }
+            }
+
+            let submitPost: () -> Void = { [weak self] in
+                do {
+                    try current()
+                    guard !gi.isEmpty, gi.count <= 1024 * 1024 else {
+                        throw ClientError.Unexpected("Invalid external join GroupInfo size")
+                    }
                     log.info("session_join operation_id=\(operation.lowercased()) stage=submit", subsystems: .mls)
-                    self?.apiClient.request(endpoint: Endpoint<ChannelPayload>(path: .externalJoin(cid), method: .post,
-                        body: encoded, needDeviceId: true)) { [weak self] _ in
+                    self?.apiClient.request(
+                        endpoint: Endpoint<ChannelPayload>(
+                            path: .externalJoin(cid),
+                            method: .post,
+                            body: encoded,
+                            needDeviceId: true
+                        )
+                    ) { postResult in
                         do {
                             try current()
-                            let secondReceiptSpan = self?.syncStartupTelemetry?.beginStartupPhase(.receipt)
-                            self?.apiClient.request(endpoint: receiptEndpoint) { receiptResult in
-                                secondReceiptSpan?.end()
-                                settle(receiptResult)
+                            if case .success(let response) = postResult,
+                               let inlineReceipt = response.externalJoinReceipt,
+                               let validated = Self.validatedInlineExternalJoinAcceptance(
+                                   receipt: inlineReceipt,
+                                   acceptanceCursor: response.acceptanceCursor,
+                                   expectedOperationId: operation,
+                                   expectedCid: cid.rawValue,
+                                   expectedGeneration: frozen.generation,
+                                   expectedEpoch: frozen.epoch,
+                                   expectedGroupId: expectedGroupId,
+                                   expectedCommitSha256: commitSha256,
+                                   expectedGroupInfoSha256: giSha256
+                               ) {
+                                log.info("session_join operation_id=\(operation.lowercased()) stage=accepted", subsystems: .mls)
+                                completion(.success((candidate: frozen, initialCursor: validated.initialCursor)))
+                                return
                             }
+                            fetchReceiptFallback()
                         } catch { completion(.failure(error)) }
                     }
                 } catch { completion(.failure(error)) }
+            }
+
+            if isFreshSubmission {
+                submitPost()
+            } else {
+                log.info("session_join operation_id=\(operation.lowercased()) stage=receipt", subsystems: .mls)
+                let firstReceiptSpan = syncStartupTelemetry?.beginStartupPhase(.receipt)
+                apiClient.request(endpoint: receiptEndpoint) { first in
+                    firstReceiptSpan?.end()
+                    do {
+                        try current()
+                        let receipt = try first.get()
+                        if receipt.state != "outcome_unknown" { settle(first); return }
+                        submitPost()
+                    } catch { completion(.failure(error)) }
+                }
             }
         } catch { completion(.failure(error)) }
     }
