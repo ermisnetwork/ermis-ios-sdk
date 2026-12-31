@@ -492,8 +492,31 @@ public enum NseE2eeLiteReader {
         onTokenRefreshed: ((Token, String?) -> Void)?
     ) async -> E2eSyncPayload? {
         let body = E2eSyncRequestBody(cursors: [scopeCid: cursor], limit: 25)
+        let telemetry = client.syncStartupTelemetry
+        let scopeSyncSpan = telemetry.beginStartupPhase(.scopeSync)
+        defer { scopeSyncSpan.end() }
+        let scopeKey = SyncStartupTelemetry.scopeKey(for: [scopeCid])
+        let syncKind = SyncStartupTelemetry.classifySyncKind(for: .e2eSync) ?? .globalSync
+        func makeEndpoint(retryCount: Int) -> Endpoint<E2eSyncPayload> {
+            var endpoint = Endpoint<E2eSyncPayload>.e2eSync(body: body)
+            let handle = telemetry.beginSyncCall(
+                syncKind: syncKind,
+                trigger: .pushNotification,
+                scopeCount: 1,
+                scopeKey: scopeKey
+            )
+            if retryCount > 0 {
+                handle.setRetryCount(retryCount)
+            }
+            endpoint.localSyncTelemetryContext = SyncTelemetryRequestContext(
+                telemetry: telemetry,
+                handle: handle,
+                deferRecording: false
+            )
+            return endpoint
+        }
         do {
-            return try await client.apiClient.request(endpoint: .e2eSync(body: body))
+            return try await client.apiClient.request(endpoint: makeEndpoint(retryCount: 0))
         } catch {
             // Bounded single-shot token refresh when access token expired during sleep.
             let statusCode = (error as? ErmisApiError)?.httpStatusCode
@@ -512,7 +535,7 @@ public enum NseE2eeLiteReader {
             }
             client.setToken(token: newToken)
             onTokenRefreshed?(newToken, refreshed.refreshToken)
-            return try? await client.apiClient.request(endpoint: .e2eSync(body: body))
+            return try? await client.apiClient.request(endpoint: makeEndpoint(retryCount: 1))
         }
     }
 
