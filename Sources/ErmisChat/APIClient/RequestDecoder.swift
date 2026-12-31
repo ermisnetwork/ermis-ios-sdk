@@ -112,7 +112,7 @@ struct DefaultRequestDecoder: RequestDecoder {
 
         do {
             if data.isEmpty {
-                data = try JSONEncoder.default.encode("{}")
+                data = Data("{}".utf8)
             }
             let decodedPayload = try JSONDecoder.default.decode(ResponseType.self, from: data)
             return decodedPayload

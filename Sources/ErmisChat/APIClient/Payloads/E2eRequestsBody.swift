@@ -317,6 +317,8 @@ public struct AddMembersRequestBody: Encodable {
     public let groupGeneration: Int?
     /// Authoritative MLS GroupId bytes when `groupGeneration > 0`.
     public let groupId: [UInt8]?
+    /// When `true`, admin directly adds members as active without pending invitation (`B04`).
+    public let noPending: Bool?
 
     public init(
         addMembers: [String],
@@ -326,7 +328,8 @@ public struct AddMembersRequestBody: Encodable {
         epoch: Int,
         groupInfo: Data,
         groupGeneration: Int? = nil,
-        groupId: Data? = nil
+        groupId: Data? = nil,
+        noPending: Bool? = nil
     ) {
         self.addMembers = addMembers
         self.commit = commit.uint8Array
@@ -336,6 +339,7 @@ public struct AddMembersRequestBody: Encodable {
         self.groupInfo = groupInfo.uint8Array
         self.groupGeneration = groupGeneration
         self.groupId = groupId?.uint8Array
+        self.noPending = noPending
     }
 
     enum CodingKeys: String, CodingKey {
@@ -347,6 +351,7 @@ public struct AddMembersRequestBody: Encodable {
         case groupInfo = "group_info"
         case groupGeneration = "group_generation"
         case groupId = "group_id"
+        case noPending = "no_pending"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -360,6 +365,9 @@ public struct AddMembersRequestBody: Encodable {
         try container.encodeIfPresent(groupGeneration, forKey: .groupGeneration)
         if let groupId {
             try container.encodeE2eeBytes(groupId, forKey: .groupId)
+        }
+        if noPending == true {
+            try container.encode(true, forKey: .noPending)
         }
     }
 }

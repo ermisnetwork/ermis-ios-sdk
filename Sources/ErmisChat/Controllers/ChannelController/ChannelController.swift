@@ -302,6 +302,7 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
         members: Set<UserId> = [],
         coolDownDuration: Int? = nil,
         filterWords: [String]? = nil,
+        e2eeInviteJoinMode: E2eeInviteJoinMode? = nil,
         completion: ((Error?) -> Void)? = nil
     ) {
         /// Perform action only if channel is already created on backend side and have a valid `cid`.
@@ -320,7 +321,8 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
             members: members,
             invites: [],
             coolDownDuration: coolDownDuration,
-            filterWords: filterWords
+            filterWords: filterWords,
+            e2eeInviteJoinMode: e2eeInviteJoinMode
         )
         
         updater.updateChannel(channelPayload: payload) { [weak self] error in
@@ -328,6 +330,77 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
                 completion?(error)
             }
         }
+    }
+
+    /// Updates `e2ee_invite_join_mode` (`"welcome"` or `"external_join"`) for this E2EE channel
+    /// or gated E2EE topic (`B04`), routing automatically to `POST /channels/{type}/{id}` for
+    /// Team/DM channels or `POST /channels/{parent_type}/{parent_id}/topics` for gated topics.
+    ///
+    /// Rejects plaintext channels and non-gated topics without sending `e2ee_invite_join_mode`.
+    public func updateE2eeInviteJoinMode(
+        _ mode: E2eeInviteJoinMode,
+        completion: ((Error?) -> Void)? = nil
+    ) {
+        guard let cid = cid, isChannelAlreadyCreated else {
+            channelModificationFailed(completion)
+            return
+        }
+        var localMlsEnabled = channel?.mlsEnabled ?? false
+        var localGate = channel?.gate ?? false
+        var localParentCid = parentCid ?? channel?.parentCid
+        client.databaseContainer.viewContext.performAndWait {
+            if let dto = ChannelDTO.load(cid: cid, context: client.databaseContainer.viewContext) {
+                localMlsEnabled = dto.mlsEnabled
+                localGate = dto.gate?.boolValue ?? localGate
+                if localParentCid == nil, let rawParent = dto.parentcid {
+                    localParentCid = try? ChannelId(cid: rawParent)
+                }
+            }
+        }
+
+        guard localMlsEnabled else {
+            callback {
+                completion?(ClientError.Unexpected("e2ee_invite_join_mode requires mls_enabled=true"))
+            }
+            return
+        }
+
+        if cid.type == .topic {
+            guard localGate, let resolvedParentCid = localParentCid else {
+                callback {
+                    completion?(ClientError.Unexpected("e2ee_invite_join_mode cannot be updated on non-gated topics"))
+                }
+                return
+            }
+            let detail = ChannelEditDetailPayload(
+                cid: resolvedParentCid,
+                name: nil,
+                description: nil,
+                imageURL: nil,
+                isPublic: nil,
+                saveMessage: nil,
+                members: [],
+                invites: [],
+                coolDownDuration: nil,
+                filterWords: nil,
+                gate: nil,
+                e2eeInviteJoinMode: mode
+            )
+            let query = ChannelQuery(
+                channelPayload: detail,
+                projectId: channelQuery.projectId,
+                parentCid: resolvedParentCid,
+                topicCid: cid
+            )
+            updater.addTopic(isUpdate: true, query) { [weak self] error in
+                self?.callback {
+                    completion?(error)
+                }
+            }
+            return
+        }
+
+        updateChannel(e2eeInviteJoinMode: mode, completion: completion)
     }
     
     /// Mutes/Unmutes the channel this controller manages.
@@ -739,6 +812,7 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
     ///
     public func addMembers(
         userIds: Set<UserId>,
+        noPending: Bool = false,
         completion: ((Error?) -> Void)? = nil
     ) {
         /// Perform action only if channel is already created on backend side and have a valid `cid`.
@@ -751,7 +825,8 @@ public class ChannelController: DataController, DelegateCallable, DataStoreProvi
             currentUserId: client.currentUserId,
             cid: cid,
             isMlsEnabled: isE2eeEnabled,
-            userIds: userIds
+            userIds: userIds,
+            noPending: noPending
         ) { [weak self] error in
             self?.callback {
                 completion?(error)
@@ -1379,6 +1454,8 @@ extension ChannelController {
     
     public func createTopic(title: String,
                             imageURL: String? = nil,
+                            gate: Bool? = nil,
+                            e2eeInviteJoinMode: E2eeInviteJoinMode? = nil,
                             completion: ((Error?) -> Void)? = nil) {
         /// Perform action only if channel is already created on backend side and have a valid `cid`.
         guard let cid = cid, isChannelAlreadyCreated else {
@@ -1398,7 +1475,9 @@ extension ChannelController {
             members: [],
             invites: [],
             coolDownDuration: nil,
-            filterWords: nil)
+            filterWords: nil,
+            gate: gate,
+            e2eeInviteJoinMode: e2eeInviteJoinMode)
         
         updater.addTopic(isUpdate: parentCid != nil,
                          ChannelQuery(channelPayload: channelDetail,

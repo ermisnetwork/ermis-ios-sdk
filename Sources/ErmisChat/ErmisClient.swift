@@ -1864,34 +1864,46 @@ public class ErmisClient {
         }
         return result
     }
+    // MARK: - Server Capabilities
+
+    /// Returns the most recently cached server capabilities payload, if discovered in this session.
+    public var cachedServerCapabilities: ServerCapabilitiesPayload? {
+        apiClient.cachedServerCapabilities
+    }
+
+    /// Fetches (or returns cached) public server capabilities from `GET /v1/capabilities`.
+    /// Defaults conservatively to `.fallback` (all feature flags `false`) on 404, missing fields, or errors.
+    public func fetchServerCapabilities(
+        forceRefresh: Bool = false,
+        completion: @escaping (ServerCapabilitiesPayload) -> Void
+    ) {
+        apiClient.fetchServerCapabilities(forceRefresh: forceRefresh) { capabilities in
+            DispatchQueue.main.async {
+                completion(capabilities)
+            }
+        }
+    }
+
     // MARK: - Invite
     public func acceptInvite(cid: ChannelId, completion: @escaping ((Error?) -> Void)) {
         let acceptToken = e2eRepository.beginLocalInviteAccept(in: cid)
-        apiClient.request(endpoint: .acceptInvite(cid: cid)) { [weak self] result in
+        apiClient.request(endpoint: .acceptInvite(cid: cid)) { [weak self] (result: Result<AcceptInviteResponseBody, Error>) in
             guard let self else {
                 completion(result.error)
                 return
             }
-            guard result.error == nil else {
+            switch result {
+            case .failure(let error):
                 self.e2eRepository.cancelLocalInviteAccept(in: cid, token: acceptToken)
-                completion(result.error)
-                return
+                completion(error)
+            case .success(let response):
+                self.e2eRepository.completeAcceptInvite(
+                    cid: cid,
+                    response: response,
+                    acceptToken: acceptToken,
+                    completion: completion
+                )
             }
-            // Reconcile server membership before the ordered MLS bootstrap; do not
-            // depend on this device receiving its own accept notification.
-            var isMlsEnabled = false
-            self.databaseContainer.viewContext.performAndWait {
-                if let dto = ChannelDTO.load(cid: cid, context: self.databaseContainer.viewContext) {
-                    isMlsEnabled = dto.mlsEnabled
-                }
-            }
-            guard isMlsEnabled else {
-                self.e2eRepository.cancelLocalInviteAccept(in: cid, token: acceptToken)
-                completion(nil)
-                return
-            }
-            self.e2eRepository.reconcileAcceptedMembership(in: cid, locallyAccepted: true, localAcceptToken: acceptToken)
-            completion(result.error)
         }
     }
 

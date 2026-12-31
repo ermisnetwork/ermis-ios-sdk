@@ -852,6 +852,10 @@ class APIClient {
 //        downloader.download(attachments: attachment, completion: completion)
 //    }
 
+    var cachedServerCapabilities: ServerCapabilitiesPayload? {
+        serverCapabilitiesCache.cachedValue
+    }
+
     func fetchServerCapabilities(
         forceRefresh: Bool = false,
         completion: @escaping (ServerCapabilitiesPayload) -> Void

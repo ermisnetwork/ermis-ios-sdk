@@ -76,6 +76,7 @@ public extension ErmisClient {
         saveMessage: Bool = true,
         isPublic: Bool = false,
         mlsEnabled: Bool = false,
+        e2eeInviteJoinMode: E2eeInviteJoinMode? = nil,
         members: Set<UserId> = [],
         isCurrentUserMember: Bool = true,
         messageOrdering: MessageOrdering = .topToBottom,
@@ -96,7 +97,8 @@ public extension ErmisClient {
             members: members.union(isCurrentUserMember ? [currentUserId] : []),
             invites: invites,
             coolDownDuration: nil,
-            filterWords: nil
+            filterWords: nil,
+            e2eeInviteJoinMode: mlsEnabled ? e2eeInviteJoinMode : nil
         )
 
         return .init(
@@ -139,6 +141,7 @@ public extension ErmisClient {
         imageURL:String? = nil,
         isPublic: Bool = false,
         isEncryped: Bool = false,
+        e2eeInviteJoinMode: E2eeInviteJoinMode? = nil,
         channelListQuery: ChannelListQuery? = nil
     ) throws -> ChannelController {
         guard let currentUserId = currentUserId else { throw ClientError.CurrentUserDoesNotExist() }
@@ -152,7 +155,8 @@ public extension ErmisClient {
             isPublic: isPublic,
             saveMessage: true,
             members: members.union(isCurrentUserMember ? [currentUserId] : []),
-            invites: []
+            invites: [],
+            e2eeInviteJoinMode: isEncryped ? e2eeInviteJoinMode : nil
         )
 
         return .init(
