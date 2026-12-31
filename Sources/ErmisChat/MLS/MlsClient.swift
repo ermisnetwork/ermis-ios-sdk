@@ -101,6 +101,20 @@ public class MlsClient {
     private let installationSetupLock = NSRecursiveLock()
     private var providerScopeLeases: [MlsProviderScopeLease] = []
     var deviceBindingDidChange: (() -> Void)?
+    var syncStartupTelemetry: SyncStartupTelemetry?
+
+    /// Read-only check indicating whether a persisted MLS SQLite database already exists for `userId`.
+    func hasExistingDatabase(for userId: String) -> Bool {
+        guard let storageRoot = storageFolderURL ?? Self.defaultStorageFolderURL() else {
+            return false
+        }
+        let namespace = Self.storageNamespace(for: userId)
+        let dbName = "ermis_mls_" + namespace + ".db"
+        let destinationURL = storageRoot
+            .appendingPathComponent("mls", isDirectory: true)
+            .appendingPathComponent(dbName)
+        return FileManager.default.fileExists(atPath: destinationURL.path)
+    }
 
     func membershipMutationStore() throws -> MlsMembershipMutationStore {
         guard userId != nil, let providerDatabaseURL else { throw ClientError.MlsNoProviderError() }
@@ -325,6 +339,8 @@ public class MlsClient {
             }
             return
         }
+        let initSpan = syncStartupTelemetry?.beginStartupPhase(.wasmOrNativeInit)
+        defer { initSpan?.end() }
         // Incomplete initialization must never publish or keep a second provider owner.
         var setupCompleted = false
         defer {

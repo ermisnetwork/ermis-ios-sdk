@@ -769,6 +769,7 @@ class E2eRepository: EventsControllerDelegate {
     // True = active, false = settled for this session; fingerprints only.
     private var historyPagesInFlight: [String: Bool] = [:]
     let sessionProgress = SessionSyncProgress()
+    var syncStartupTelemetry: SyncStartupTelemetry?
     private var syncProgressTicket: SessionSyncProgress.Ticket?
     private var syncIncludesStandard = false
     private var standardSyncFinishing = false
@@ -1059,6 +1060,17 @@ class E2eRepository: EventsControllerDelegate {
     private var activeSyncCompletions: [() -> Void] = []
     private var pendingFullSyncAfterCurrent = false
     private var fullSyncQueuedOnThrottle = false
+    // CP05_5 sync/startup telemetry metadata (guarded by `syncLock`).
+    private var activeSyncTrigger: SyncTelemetryTrigger = .coldLogin
+    private var activeSyncCoalescedCount = 0
+    private var activeSyncEnqueuedAtMs: Double?
+    private var pendingFullSyncTrigger: SyncTelemetryTrigger?
+    private var pendingFullSyncCoalescedCount = 0
+    private var pendingChannelSyncTrigger: SyncTelemetryTrigger?
+    private var pendingChannelSyncCoalescedCount = 0
+    private var throttleCoalescedCount = 0
+    private var throttleQueuedAtMs: Double?
+    private var recentlyExternalJoinedScopes: Set<String> = []
     /// Monotonic connection lifecycle epoch incremented on every `ConnectionStatusUpdated`
     /// transition. While `> 0`, live WS decryption for a scope is gated until a `scope_sync`
     /// started in the current connection epoch completes for that scope. Guarded by `syncLock`.
@@ -1115,6 +1127,8 @@ class E2eRepository: EventsControllerDelegate {
         let cursors: [String: ScopeSyncCursorPayload]
         let requestedDemands: [String: UUID]
         let requestedConnectionEpoch: UInt64
+        let telemetryContext: SyncTelemetryRequestContext?
+        let scopeSyncSpan: StartupPhaseToken?
         var result: Result<E2eSyncPayload, Error>?
         var waitingConsumer: ((Result<E2eSyncPayload, Error>) -> Void)?
 
@@ -1122,12 +1136,16 @@ class E2eRepository: EventsControllerDelegate {
             owner: UUID,
             cursors: [String: ScopeSyncCursorPayload],
             requestedDemands: [String: UUID],
-            requestedConnectionEpoch: UInt64
+            requestedConnectionEpoch: UInt64,
+            telemetryContext: SyncTelemetryRequestContext? = nil,
+            scopeSyncSpan: StartupPhaseToken? = nil
         ) {
             self.owner = owner
             self.cursors = cursors
             self.requestedDemands = requestedDemands
             self.requestedConnectionEpoch = requestedConnectionEpoch
+            self.telemetryContext = telemetryContext
+            self.scopeSyncSpan = scopeSyncSpan
         }
     }
     private var prefetchedSyncChunk: PrefetchedSyncChunk?
@@ -1174,7 +1192,7 @@ class E2eRepository: EventsControllerDelegate {
                 subsystems: .mls
             )
             if let scope = try? ChannelId(cid: scopeCid) {
-                self.performE2eChannelSync(cid: scope)
+                self.performE2eChannelSync(cid: scope, telemetryTrigger: .channelGap)
             }
         }
     )
@@ -1221,6 +1239,69 @@ class E2eRepository: EventsControllerDelegate {
     /// Event-driven completion waiters fired (outside `durableApplyLock`, after `lease.release()`)
     /// when a `drainKey` finishes draining (`scheduleNext == false` or `!admitted`).
     private var durableDrainWaiters: [String: [() -> Void]] = [:]
+
+    /// Passive per-sync-page telemetry accumulator for `crypto_apply_ms` & `db_persist_ms`
+    /// across async durable drain turns. Never blocks or alters sync execution.
+    private final class SyncPageTelemetryRun: @unchecked Sendable {
+        private let lock = NSLock()
+        let context: SyncTelemetryRequestContext
+        let scopeSyncSpan: StartupPhaseToken?
+        let returnedEvents: Int
+        let httpStatus: Int?
+        private var outcome: SyncTelemetryResult
+        private var finalized = false
+
+        init(
+            context: SyncTelemetryRequestContext,
+            scopeSyncSpan: StartupPhaseToken?,
+            returnedEvents: Int,
+            outcome: SyncTelemetryResult = .success,
+            httpStatus: Int?
+        ) {
+            self.context = context
+            self.scopeSyncSpan = scopeSyncSpan
+            self.returnedEvents = returnedEvents
+            self.outcome = outcome
+            self.httpStatus = httpStatus
+        }
+
+        func setOutcome(_ outcome: SyncTelemetryResult) {
+            lock.lock()
+            self.outcome = outcome
+            lock.unlock()
+        }
+
+        func addCryptoApplyMs(_ ms: Double) {
+            guard ms > 0 else { return }
+            context.handle.addCryptoApplyMs(ms)
+        }
+
+        func addDbPersistMs(_ ms: Double) {
+            guard ms > 0 else { return }
+            context.handle.addDbPersistMs(ms)
+        }
+
+        func finalize(overrideResult: SyncTelemetryResult? = nil) {
+            lock.lock()
+            guard !finalized else {
+                lock.unlock()
+                return
+            }
+            finalized = true
+            let finalResult = overrideResult ?? outcome
+            lock.unlock()
+
+            let finalEvents = finalResult == .success ? returnedEvents : 0
+            context.handle.finish(
+                result: finalResult,
+                returnedEvents: finalEvents,
+                httpStatus: httpStatus
+            )
+            scopeSyncSpan?.end()
+        }
+    }
+    private var activeSyncPageRunsByDrainKey: [String: [SyncPageTelemetryRun]] = [:]
+    private var activeSyncPageRuns: [ObjectIdentifier: SyncPageTelemetryRun] = [:]
     /// Coalesced LKG backup counters for application decrypt batches: captured once per
     /// scope drain or every `lkgCoalesceMessageThreshold` messages during large catch-ups.
     /// Guarded by `durableApplyLock`.
@@ -1568,6 +1649,117 @@ class E2eRepository: EventsControllerDelegate {
         if let previewRequestHandlerId {
             E2eeAttachmentPreviewCache.shared.removePreviewRequestHandler(previewRequestHandlerId)
         }
+        finalizeAllPendingSyncPageTelemetryRuns(overrideResult: nil)
+    }
+
+    private func resolveCanonicalSyncTrigger(for legacyTrigger: String) -> SyncTelemetryTrigger {
+        switch legacyTrigger {
+        case "connection_established":
+            return syncStartupTelemetry?.startupSyncTrigger() ?? .websocketReconnect
+        case "bootstrap_continuation":
+            return syncStartupTelemetry?.startupSyncTrigger() ?? .coldLogin
+        case "coalesced_full_sync":
+            syncLock.lock()
+            let preserved = pendingFullSyncTrigger
+            syncLock.unlock()
+            return preserved ?? syncStartupTelemetry?.startupSyncTrigger() ?? .manualRefresh
+        case "progress_retry", "explicit":
+            return .manualRefresh
+        default:
+            return .manualRefresh
+        }
+    }
+
+    private func makeTelemetrySyncEndpoint(
+        cursors: [String: ScopeSyncCursorPayload],
+        limit: Int = 100,
+        removedCursor: RemovedSyncCursorPayload? = nil,
+        trigger: SyncTelemetryTrigger,
+        coalescedCount: Int = 0,
+        enqueuedAtMs: Double? = nil
+    ) -> (
+        endpoint: Endpoint<E2eSyncPayload>,
+        telemetryContext: SyncTelemetryRequestContext?,
+        scopeSyncSpan: StartupPhaseToken?
+    ) {
+        let body = E2eSyncRequestBody(cursors: cursors, limit: limit, removedCursor: removedCursor)
+        var endpoint = Endpoint<E2eSyncPayload>.e2eSync(body: body)
+        guard let telemetry = syncStartupTelemetry else {
+            return (endpoint, nil, nil)
+        }
+        let syncKind = SyncStartupTelemetry.classifySyncKind(for: .e2eSync) ?? .globalSync
+        let scopeKey = SyncStartupTelemetry.scopeKey(for: cursors.keys)
+        let handle = telemetry.beginSyncCall(
+            syncKind: syncKind,
+            trigger: trigger,
+            scopeCount: cursors.count,
+            scopeKey: scopeKey,
+            coalescedCount: coalescedCount
+        )
+        let ctx = SyncTelemetryRequestContext(
+            telemetry: telemetry,
+            handle: handle,
+            enqueuedAtMs: enqueuedAtMs,
+            deferRecording: true
+        )
+        endpoint.localSyncTelemetryContext = ctx
+        let span = telemetry.beginStartupPhase(.scopeSync)
+        return (endpoint, ctx, span)
+    }
+
+    private func addSyncDrainTimings(drainKey: String, cryptoApplyMs: Double = 0, dbPersistMs: Double = 0) {
+        guard cryptoApplyMs > 0 || dbPersistMs > 0 else { return }
+        durableApplyLock.lock()
+        let activeRun = activeSyncPageRunsByDrainKey[drainKey]?.first
+        durableApplyLock.unlock()
+        if cryptoApplyMs > 0 { activeRun?.addCryptoApplyMs(cryptoApplyMs) }
+        if dbPersistMs > 0 { activeRun?.addDbPersistMs(dbPersistMs) }
+    }
+
+    private func attachSyncPageRun(_ run: SyncPageTelemetryRun, toDrainKeys drainKeys: Set<String>) {
+        guard !drainKeys.isEmpty else { return }
+        let runId = ObjectIdentifier(run)
+        durableApplyLock.lock()
+        activeSyncPageRuns[runId] = run
+        for key in drainKeys {
+            if activeSyncPageRunsByDrainKey[key]?.contains(where: { $0 === run }) != true {
+                activeSyncPageRunsByDrainKey[key, default: []].append(run)
+            }
+        }
+        durableApplyLock.unlock()
+    }
+
+    private func awaitSyncPageRunDrain(_ run: SyncPageTelemetryRun, forDrainKeys drainKeys: Set<String>) {
+        guard !drainKeys.isEmpty else {
+            run.finalize()
+            return
+        }
+        let runId = ObjectIdentifier(run)
+        whenDurableDrainsSettle(drainKeys: drainKeys) { [weak self] in
+            if let self {
+                self.durableApplyLock.lock()
+                self.activeSyncPageRuns.removeValue(forKey: runId)
+                for key in drainKeys {
+                    self.activeSyncPageRunsByDrainKey[key]?.removeAll { $0 === run }
+                    if self.activeSyncPageRunsByDrainKey[key]?.isEmpty == true {
+                        self.activeSyncPageRunsByDrainKey.removeValue(forKey: key)
+                    }
+                }
+                self.durableApplyLock.unlock()
+            }
+            run.finalize()
+        }
+    }
+
+    private func finalizeAllPendingSyncPageTelemetryRuns(overrideResult: SyncTelemetryResult?) {
+        durableApplyLock.lock()
+        let runs = Array(activeSyncPageRuns.values)
+        activeSyncPageRuns.removeAll()
+        activeSyncPageRunsByDrainKey.removeAll()
+        durableApplyLock.unlock()
+        for run in runs {
+            run.finalize(overrideResult: overrideResult)
+        }
     }
 
     private lazy var mlsRolloutTelemetryBuffer = E2eeMlsRolloutTelemetryBuffer { [weak self] observations, completion in
@@ -1688,7 +1880,7 @@ class E2eRepository: EventsControllerDelegate {
         let scope = mlsGroupCid(for: event.cid)
         if isRealtimeAwaitingPostConnectSync(scope.rawValue) || !mlsClient.isGroupLoaded(cid: scope.rawValue) {
             if shouldTriggerPostConnectScopedSync(scopeCid: scope.rawValue) {
-                performE2eChannelSync(cid: scope)
+                performE2eChannelSync(cid: scope, telemetryTrigger: .channelGap)
             }
         }
     }
@@ -2079,7 +2271,7 @@ class E2eRepository: EventsControllerDelegate {
                 self.blockDurableScope(groupCid.rawValue, eventId: mlsEvent.protocolEnvelope?.eventId, error: error)
                 if mlsProtocol.type == .commit || mlsProtocol.type == .externalCommit {
                     self.markRealtimeScopeDeferred(groupCid.rawValue, gap: true)
-                    self.performE2eChannelSync(cid: groupCid)
+                    self.performE2eChannelSync(cid: groupCid, telemetryTrigger: .channelGap)
                 }
 
             }
@@ -2629,10 +2821,10 @@ class E2eRepository: EventsControllerDelegate {
                 if E2eeSelfHealingPolicy.shouldEscalateAutoHeal(attemptNumber: attempt) {
                     self.recoverRetainedGroups(targetChannelIds) { [weak self] in
                         guard let self, self.sessionProgress.owns(owner) else { return }
-                        self.performE2eChannelSync(cids: liveTargets) {}
+                        self.performE2eChannelSync(cids: liveTargets, telemetryTrigger: .periodicPoll) {}
                     }
                 } else {
-                    self.performE2eChannelSync(cids: liveTargets) {}
+                    self.performE2eChannelSync(cids: liveTargets, telemetryTrigger: .periodicPoll) {}
                 }
             }
             self.autoHealWorkItem = item
@@ -2914,7 +3106,7 @@ class E2eRepository: EventsControllerDelegate {
             markRealtimeScopeDeferred(scope.rawValue, gap: needsScopedSync)
             deferred(.scopeUnavailable)
             if needsScopedSync {
-                performE2eChannelSync(cid: scope)
+                performE2eChannelSync(cid: scope, telemetryTrigger: .channelGap)
             }
             return
         }
@@ -2986,7 +3178,7 @@ class E2eRepository: EventsControllerDelegate {
             if rowWasMissing || (!rowWasDeleted && rowCiphertextMismatch) {
                 rememberDeferredRealtimeMsgSeq(canonicalMessageSequence, messageId: messageId)
                 markRealtimeScopeDeferred(scope.rawValue, gap: true)
-                performE2eChannelSync(cid: scope)
+                performE2eChannelSync(cid: scope, telemetryTrigger: .channelGap)
             }
             return
         }
@@ -3430,14 +3622,28 @@ class E2eRepository: EventsControllerDelegate {
     /// Throttled entry point. Runs the leading call right away and coalesces a burst of
     /// follow-up triggers (pagination pages, repeated foreground/reconnect resyncs) into a
     /// single trailing run, instead of starting a full sync per trigger.
-    func performE2eSync(trigger: String = "explicit") {
+    func performE2eSync(trigger: String = "explicit", telemetryTrigger: SyncTelemetryTrigger? = nil) {
+        let canonicalTrigger = telemetryTrigger ?? resolveCanonicalSyncTrigger(for: trigger)
+        let syncKind = SyncStartupTelemetry.classifySyncKind(for: .e2eSync) ?? .globalSync
         if bootstrapQueue.deferFullSyncIfAdmitted(inventoryLoading: sessionProgress.isInventoryBootstrapDeferred) {
+            syncStartupTelemetry?.recordCoalescedSyncCall(
+                syncKind: syncKind,
+                trigger: canonicalTrigger,
+                scopeCount: 0,
+                scopeKey: "empty",
+                coalescedCount: 1,
+                matchAnyInFlightOfSameKind: true
+            )
             return
         }
         reconcilePendingGroupInfoRepairs()
         let owner = sessionProgress.owner
+        let queuedAtMs = syncStartupTelemetry?.nowMs()
         syncLock.lock()
         fullSyncQueuedOnThrottle = true
+        if throttleQueuedAtMs == nil {
+            throttleQueuedAtMs = queuedAtMs
+        }
         syncLock.unlock()
         syncThrottleQueue.async { [weak self] in
             guard let self, self.sessionProgress.owns(owner) else { return }
@@ -3446,12 +3652,27 @@ class E2eRepository: EventsControllerDelegate {
                 let elapsed = now.timeIntervalSince(last)
                 if elapsed < self.syncThrottleInterval {
                     // Within the throttle window — schedule one trailing run (coalesce).
+                    self.syncLock.lock()
+                    self.throttleCoalescedCount += 1
+                    self.syncLock.unlock()
+                    self.syncStartupTelemetry?.recordCoalescedSyncCall(
+                        syncKind: syncKind,
+                        trigger: canonicalTrigger,
+                        scopeCount: 0,
+                        scopeKey: "empty",
+                        coalescedCount: 1,
+                        matchAnyInFlightOfSameKind: true
+                    )
                     guard self.pendingSyncWorkItem == nil else { return }
                     let item = DispatchWorkItem { [weak self] in
                         guard let self, self.sessionProgress.owns(owner) else { return }
                         self.pendingSyncWorkItem = nil
                         self.lastSyncTriggeredAt = Date()
-                        self.performE2eSyncNow(trigger: trigger, clearThrottleQueueFlag: true)
+                        self.performE2eSyncNow(
+                            trigger: trigger,
+                            telemetryTrigger: canonicalTrigger,
+                            clearThrottleQueueFlag: true
+                        )
                     }
                     self.pendingSyncWorkItem = item
                     self.syncThrottleQueue.asyncAfter(
@@ -3462,7 +3683,11 @@ class E2eRepository: EventsControllerDelegate {
                 }
             }
             self.lastSyncTriggeredAt = now
-            self.performE2eSyncNow(trigger: trigger, clearThrottleQueueFlag: true)
+            self.performE2eSyncNow(
+                trigger: trigger,
+                telemetryTrigger: canonicalTrigger,
+                clearThrottleQueueFlag: true
+            )
         }
     }
 
@@ -3470,22 +3695,43 @@ class E2eRepository: EventsControllerDelegate {
     /// applying protocol messages and decrypting application messages in order.
     private func performE2eSyncNow(
         trigger: String,
+        telemetryTrigger: SyncTelemetryTrigger? = nil,
         completion: (() -> Void)? = nil,
         clearThrottleQueueFlag: Bool = false
     ) {
+        let canonicalTrigger = telemetryTrigger ?? resolveCanonicalSyncTrigger(for: trigger)
+        let syncKind = SyncStartupTelemetry.classifySyncKind(for: .e2eSync) ?? .globalSync
         syncLock.lock()
         if clearThrottleQueueFlag {
             fullSyncQueuedOnThrottle = false
         }
         guard !isSyncing else {
             pendingFullSyncAfterCurrent = true
+            if pendingFullSyncTrigger == nil {
+                pendingFullSyncTrigger = canonicalTrigger
+            }
+            pendingFullSyncCoalescedCount += 1
+            let activeScopeSnapshot = activeSyncCids
             if let completion { pendingSyncCompletions.append(completion) }
             syncLock.unlock()
+            syncStartupTelemetry?.recordCoalescedSyncCall(
+                syncKind: syncKind,
+                trigger: canonicalTrigger,
+                scopeCount: activeScopeSnapshot.count,
+                scopeKey: SyncStartupTelemetry.scopeKey(for: activeScopeSnapshot),
+                coalescedCount: 1,
+                matchAnyInFlightOfSameKind: true
+            )
             log.debug("[E2eSync] mode=full state=coalesced trigger=\(trigger)", subsystems: .mls)
             return
         }
         isSyncing = true
         pendingFullSyncAfterCurrent = false
+        activeSyncTrigger = canonicalTrigger
+        activeSyncCoalescedCount = throttleCoalescedCount
+        throttleCoalescedCount = 0
+        activeSyncEnqueuedAtMs = throttleQueuedAtMs ?? syncStartupTelemetry?.nowMs()
+        throttleQueuedAtMs = nil
         syncProgressTicket = sessionProgress.begin("preparing")
         syncIncludesStandard = true
         standardSyncFinishing = false
@@ -3713,10 +3959,15 @@ class E2eRepository: EventsControllerDelegate {
             .equal(.init(rawValue: "include_parent"), to: true)
         ]), messagesLimit: 0)
         query.shouldLoadAllChannels = true
+        let topicsQuerySpan = syncStartupTelemetry?.beginStartupPhase(.channelQuery)
         apiClient.requestChannelMetadata(query: query) { [weak self] result in
-            guard let self, self.sessionProgress.owns(ticket) else { return }
+            guard let self, self.sessionProgress.owns(ticket) else {
+                topicsQuerySpan?.end()
+                return
+            }
             switch result {
             case .failure:
+                topicsQuerySpan?.end()
                 self.sessionProgress.failInventory(ticket, retry: retry)
             case .success(let topics):
                 let size = max(1, query.pagination.pageSize)
@@ -3730,6 +3981,7 @@ class E2eRepository: EventsControllerDelegate {
                         for row in batch { _ = try session.saveChannel(payload: row, query: nil, cache: nil) }
                     }, completion: acknowledge)
                 }, completion: { [weak self] error in
+                    topicsQuerySpan?.end()
                     guard let self, self.sessionProgress.owns(ticket) else { return }
                     guard error == nil else { self.sessionProgress.failInventory(ticket, retry: retry); return }
                     self.syncThrottleQueue.async { [weak self] in
@@ -3759,6 +4011,9 @@ class E2eRepository: EventsControllerDelegate {
                         let restored = scopes.filter { joinedDates[$0] != nil && self.hasCompletedBootstrap($0, membershipDate: joinedDates[$0]) }
                         self.readinessLock.lock(); self.dormantBootstrapScopes.formUnion(restored); self.readinessLock.unlock()
                         self.sessionProgress.restoreBootstrapMilestones(Set(restored), owner: owner)
+                        if !restored.isEmpty {
+                            self.syncStartupTelemetry?.markStartupMilestone(.firstChannelReady)
+                        }
                         self.sessionProgress.finishInventory(ticket, channels: inventory.channels, retry: { [weak self] in
                             self?.retrySessionReadiness(owner: owner)
                         })
@@ -4081,7 +4336,7 @@ class E2eRepository: EventsControllerDelegate {
             readinessLock.lock()
             prioritySyncRequestedCids.insert(scopeCid)
             readinessLock.unlock()
-            runSync(forCidStrings: [scopeCid], completion: nil)
+            runSync(forCidStrings: [scopeCid], telemetryTrigger: .channelOpen, completion: nil)
         }
     }
 
@@ -4094,6 +4349,7 @@ class E2eRepository: EventsControllerDelegate {
         parallelSyncScheduler.setActiveScope(groupCid.rawValue)
         let current = readiness(for: groupCid)
         if current == .ready || current == .recovered || current == .historyIncomplete {
+            syncStartupTelemetry?.markStartupMilestone(.firstChannelReady)
             triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
             completion(current)
             return
@@ -4117,6 +4373,7 @@ class E2eRepository: EventsControllerDelegate {
                     }
                     let updated = self.readiness(for: groupCid)
                     if updated == .ready || updated == .recovered || updated == .historyIncomplete {
+                        self.syncStartupTelemetry?.markStartupMilestone(.firstChannelReady)
                         self.triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
                         completion(updated)
                         return
@@ -4233,7 +4490,8 @@ class E2eRepository: EventsControllerDelegate {
         let batch = Array(cids.prefix(batchSize))
         let remaining = Array(cids.dropFirst(batch.count))
         batch.forEach { setReadiness(.syncing, for: $0.rawValue) }
-        performE2eChannelSync(cids: Set(batch.map(\.rawValue))) { [weak self] in
+        let batchTrigger = syncStartupTelemetry?.startupSyncTrigger() ?? .coldLogin
+        performE2eChannelSync(cids: Set(batch.map(\.rawValue)), telemetryTrigger: batchTrigger) { [weak self] in
             guard let self else { return }
             self.recoverRetainedGroups(Array(batch)) { [weak self] in
                 guard let self else { return }
@@ -4317,7 +4575,7 @@ class E2eRepository: EventsControllerDelegate {
                     if error == nil {
                         self.setRetainedReplayBlock(cid.rawValue, blocked: false)
                         self.scheduleDurableDrain(cid: cid, cidString: cid.rawValue, resetProtocolBlock: true)
-                        self.performE2eChannelSync(cids: [cid.rawValue]) {
+                        self.performE2eChannelSync(cids: [cid.rawValue], telemetryTrigger: .postExternalJoin) {
                             self.reDecryptPendingMessages(in: cid, trigger: "retained_recovery")
                             completion()
                         }
@@ -4380,20 +4638,46 @@ class E2eRepository: EventsControllerDelegate {
             completion(.historyGap)
             return
         }
-        apiClient.request(endpoint: .e2eSync(body: .init(cursors: [cid.rawValue: cursor], limit: 100))) { [weak self] result in
-            guard let self else { return }
+        let (replayEndpoint, replayTelemetryCtx, replaySpan) = makeTelemetrySyncEndpoint(
+            cursors: [cid.rawValue: cursor],
+            limit: 100,
+            trigger: .channelGap
+        )
+        apiClient.request(endpoint: replayEndpoint) { [weak self] result in
+            guard let self else {
+                replayTelemetryCtx?.handle.finish(result: .cancelled, returnedEvents: 0)
+                replaySpan?.end()
+                return
+            }
             switch result {
-            case .failure:
+            case .failure(let error):
+                replayTelemetryCtx?.handle.finish(
+                    result: SyncStartupTelemetry.isCancellationError(error) ? .cancelled : .error,
+                    returnedEvents: 0,
+                    httpStatus: replayTelemetryCtx?.observedHttpStatus ?? SyncStartupTelemetry.extractHttpStatusCode(from: error)
+                )
+                replaySpan?.end()
                 completion(.transientFailure)
                 return
             case .success(let payload):
+                let returnedEvents = SyncStartupTelemetry.returnedEventsCount(from: payload)
                 guard let page = payload.channels[cid.rawValue] else {
+                    replayTelemetryCtx?.handle.finish(
+                        result: .success,
+                        returnedEvents: returnedEvents,
+                        httpStatus: replayTelemetryCtx?.observedHttpStatus
+                    )
+                    replaySpan?.end()
                     log.warning("[MLS] retained_recovery result=history_gap", subsystems: .mls)
                     completion(.historyGap)
                     return
                 }
                 let operation = BlockOperation { [weak self] in
-                    guard let self else { return }
+                    guard let self else {
+                        replayTelemetryCtx?.handle.finish(result: .cancelled, returnedEvents: 0)
+                        replaySpan?.end()
+                        return
+                    }
                     do {
                         for event in page.events {
                             guard case .protocol(let data) = event.event,
@@ -4404,13 +4688,31 @@ class E2eRepository: EventsControllerDelegate {
                             guard data.epoch == Int(localEpoch) + 1 else {
                                 throw E2eeSyncApplyError.epochMismatch(local: localEpoch, event: data.epoch)
                             }
+                            let dbStart = self.syncStartupTelemetry?.nowMs()
                             _ = try self.durableInboxStore.persistPage(accountId: accountId,
                                 scopeCid: cid.rawValue, events: [event], hasMore: false, nextCursor: nil)
+                            if let dbStart, let now = self.syncStartupTelemetry?.nowMs() {
+                                replayTelemetryCtx?.handle.addDbPersistMs(now - dbStart)
+                            }
+                            let cryptoStart = self.syncStartupTelemetry?.nowMs()
                             _ = try self.processSingleE2eSyncEvent(event, accountId: accountId,
                                 cid: cid, cidString: cid.rawValue)
+                            if let cryptoStart, let now = self.syncStartupTelemetry?.nowMs() {
+                                replayTelemetryCtx?.handle.addCryptoApplyMs(now - cryptoStart)
+                            }
+                            let markStart = self.syncStartupTelemetry?.nowMs()
                             try self.durableInboxStore.markRecoveredCommitApplied(accountId: accountId,
                                 scopeCid: cid.rawValue, eventId: event.eventId)
+                            if let markStart, let now = self.syncStartupTelemetry?.nowMs() {
+                                replayTelemetryCtx?.handle.addDbPersistMs(now - markStart)
+                            }
                         }
+                        replayTelemetryCtx?.handle.finish(
+                            result: .success,
+                            returnedEvents: returnedEvents,
+                            httpStatus: replayTelemetryCtx?.observedHttpStatus
+                        )
+                        replaySpan?.end()
                         let localEpoch = try self.mlsClient.loadGroup(with: cid.rawValue).epoch()
                         if localEpoch >= UInt64(targetEpoch) {
                             log.info("[MLS] retained_recovery result=caught_up", subsystems: .mls)
@@ -4427,6 +4729,12 @@ class E2eRepository: EventsControllerDelegate {
                             completion(.historyGap)
                         }
                     } catch {
+                        replayTelemetryCtx?.handle.finish(
+                            result: .error,
+                            returnedEvents: returnedEvents,
+                            httpStatus: replayTelemetryCtx?.observedHttpStatus
+                        )
+                        replaySpan?.end()
                         if error is MlsError || error is E2eeSyncApplyError {
                             self.setRetainedReplayBlock(cid.rawValue, blocked: true)
                             log.error("[MLS] retained_recovery result=blocked " + PrivacySafeLogMetadata.errorFields(error), subsystems: .mls)
@@ -4840,7 +5148,10 @@ class E2eRepository: EventsControllerDelegate {
             finishBootstrap(cid: cid, state: .needsRetry)
             return
         }
-        performE2eChannelSync(cids: scopes) { [weak self] in
+        let invitationTrigger: SyncTelemetryTrigger = activePrioritySyncCid(in: scopes) != nil
+            ? .channelOpen
+            : (syncStartupTelemetry?.startupSyncTrigger() ?? .coldLogin)
+        performE2eChannelSync(cids: scopes, telemetryTrigger: invitationTrigger) { [weak self] in
             guard let self, self.sessionProgress.owns(owner) else { return }
             guard self.observedScopeMembership(scope) == true,
                   self.syncMembershipDates(scopes)[scope] == invitationDate,
@@ -5197,12 +5508,14 @@ class E2eRepository: EventsControllerDelegate {
             finishBootstrap(cid: cid, state: .manualInterventionRequired)
             return
         }
+        let receiptSpan = syncStartupTelemetry?.beginStartupPhase(.receipt)
         apiClient.request(
             endpoint: .mlsRebootstrapReceipt(
                 cid: cid,
                 operationId: checkpoint.completeBody.operationId
             )
         ) { [weak self] result in
+            receiptSpan?.end()
             guard let self else { return }
             switch result {
             case .success(let receipt):
@@ -5588,11 +5901,19 @@ class E2eRepository: EventsControllerDelegate {
                 self.runNextBootstrap()
             }
         }
-        if full { performE2eSyncNow(trigger: "bootstrap_continuation", completion: completed) }
+        let batchRaw = Set(cids.map(\.rawValue))
+        syncLock.lock()
+        let hasPostExternalJoin = !recentlyExternalJoinedScopes.isDisjoint(with: batchRaw)
+        recentlyExternalJoinedScopes.subtract(batchRaw)
+        syncLock.unlock()
+        let batchTrigger: SyncTelemetryTrigger = hasPostExternalJoin
+            ? .postExternalJoin
+            : (syncStartupTelemetry?.startupSyncTrigger() ?? .coldLogin)
+        if full { performE2eSyncNow(trigger: "bootstrap_continuation", telemetryTrigger: batchTrigger, completion: completed) }
         else {
             let remaining = scopesNeedingBootstrapSync(cids)
             if remaining.isEmpty { completed() }
-            else { performE2eChannelSync(cids: Set(remaining.map(\.rawValue)), completion: completed) }
+            else { performE2eChannelSync(cids: Set(remaining.map(\.rawValue)), telemetryTrigger: batchTrigger, completion: completed) }
         }
     }
 
@@ -5674,7 +5995,7 @@ class E2eRepository: EventsControllerDelegate {
             runNextBootstrap()
             return
         }
-        performE2eChannelSync(cids: Set([cid.rawValue])) { [weak self] in
+        performE2eChannelSync(cids: Set([cid.rawValue]), telemetryTrigger: .postExternalJoin) { [weak self] in
             self?.runNextBootstrap()
         }
     }
@@ -5727,9 +6048,13 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
-    func performE2eChannelSync(cid: ChannelId, completion: @escaping () -> Void) {
+    func performE2eChannelSync(
+        cid: ChannelId,
+        telemetryTrigger: SyncTelemetryTrigger = .channelGap,
+        completion: @escaping () -> Void
+    ) {
         let scope = mlsGroupCid(for: cid)
-        runSync(forCidStrings: [scope.rawValue], completion: completion)
+        runSync(forCidStrings: [scope.rawValue], telemetryTrigger: telemetryTrigger, completion: completion)
     }
 
     private func setReadiness(
@@ -5774,7 +6099,10 @@ class E2eRepository: EventsControllerDelegate {
         else if [.failed, .infrastructureRetryable].contains(state) { progressResult = .failed }
         else if terminalStates.contains(state) { progressResult = .blocked }
         else { progressResult = .pending }
-        if successStates.contains(state) { checkpointBootstrap(cidString, owner: owner) }
+        if successStates.contains(state) {
+            checkpointBootstrap(cidString, owner: owner)
+            syncStartupTelemetry?.markStartupMilestone(.firstChannelReady)
+        }
         sessionProgress.record(scope: cidString, result: progressResult, owner: owner,
             invalidateReady: state == .joining || state == .rebootstrapping)
         E2eeJoinTrace.Context(cid: cidString).info(
@@ -5943,12 +6271,16 @@ class E2eRepository: EventsControllerDelegate {
     /// - Parameter cid: The channel to sync.
     func repairLiveScope(_ cid: ChannelId, completion: @escaping (E2eeChannelReadiness) -> Void) {
         let groupCid = mlsGroupCid(for: cid)
-        runSync(forCidStrings: [groupCid.rawValue]) { [weak self] in
+        runSync(forCidStrings: [groupCid.rawValue], telemetryTrigger: .manualRefresh) { [weak self] in
             self?.ensureE2eeReady(for: groupCid, completion: completion)
         }
     }
 
-    func performE2eChannelSync(cid: ChannelId, protocolEvent: MLSProtocolMessagePayload? = nil) {
+    func performE2eChannelSync(
+        cid: ChannelId,
+        protocolEvent: MLSProtocolMessagePayload? = nil,
+        telemetryTrigger: SyncTelemetryTrigger = .channelGap
+    ) {
         let scope = mlsGroupCid(for: cid)
         var protocolDigest: String?
         if let event = protocolEvent, let payload = event.processData {
@@ -5970,8 +6302,19 @@ class E2eRepository: EventsControllerDelegate {
         syncLock.unlock()
         // Preparation already owns this scope. Wakeups before its batch starts are
         // covered by that batch; wakeups during transport retain one trailing turn.
-        guard !bootstrapQueue.deferSyncIfAdmitted(scope) else { return }
-        runSync(forCidStrings: [scope.rawValue], completion: nil)
+        guard !bootstrapQueue.deferSyncIfAdmitted(scope) else {
+            let syncKind = SyncStartupTelemetry.classifySyncKind(for: .e2eSync) ?? .globalSync
+            syncStartupTelemetry?.recordCoalescedSyncCall(
+                syncKind: syncKind,
+                trigger: telemetryTrigger,
+                scopeCount: 1,
+                scopeKey: SyncStartupTelemetry.scopeKey(for: [scope.rawValue]),
+                coalescedCount: 1,
+                matchAnyInFlightOfSameKind: true
+            )
+            return
+        }
+        runSync(forCidStrings: [scope.rawValue], telemetryTrigger: telemetryTrigger, completion: nil)
     }
 
     /// Owner diagnostics: read at most 500 retained envelopes without changing cursor,
@@ -6029,7 +6372,7 @@ class E2eRepository: EventsControllerDelegate {
             return
         }
         let groupCid = mlsGroupCid(for: cid)
-        runSync(forCidStrings: [groupCid.rawValue]) { [weak self] in
+        runSync(forCidStrings: [groupCid.rawValue], telemetryTrigger: .sendBlocked) { [weak self] in
             guard let self else {
                 completion(.failure(E2eeMessageEpochRecoveryError.ownerReleased))
                 return
@@ -6057,21 +6400,44 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
-    private func performE2eChannelSync(cids: Set<String>, completion: @escaping () -> Void) {
-        runSync(forCidStrings: cids, completion: completion)
+    private func performE2eChannelSync(
+        cids: Set<String>,
+        telemetryTrigger: SyncTelemetryTrigger = .channelGap,
+        completion: @escaping () -> Void
+    ) {
+        runSync(forCidStrings: cids, telemetryTrigger: telemetryTrigger, completion: completion)
     }
 
     /// Runs an E2EE sync for a specific set of channels. If a sync is already in flight the
     /// requested channels are queued (`pendingChannelSyncCids`) and drained in `finishSync`, so a
     /// freshly accepted/received channel is synced as soon as the current sync ends instead of
     /// being dropped. Cursor resolution runs on a background context to avoid blocking the UI.
-    private func runSync(forCidStrings cidStrings: Set<String>, completion: (() -> Void)?) {
+    private func runSync(
+        forCidStrings cidStrings: Set<String>,
+        telemetryTrigger: SyncTelemetryTrigger = .channelGap,
+        coalescedCount: Int = 0,
+        completion: (() -> Void)?
+    ) {
         guard !cidStrings.isEmpty else { return }
+        let syncKind = SyncStartupTelemetry.classifySyncKind(for: .e2eSync) ?? .globalSync
         syncLock.lock()
         if isSyncing {
             pendingChannelSyncCids.formUnion(cidStrings)
+            if pendingChannelSyncTrigger == nil {
+                pendingChannelSyncTrigger = telemetryTrigger
+            }
+            pendingChannelSyncCoalescedCount += 1
+            let overlapsActive = !activeSyncCids.isDisjoint(with: cidStrings)
             if let completion { pendingSyncCompletions.append(completion) }
             syncLock.unlock()
+            syncStartupTelemetry?.recordCoalescedSyncCall(
+                syncKind: syncKind,
+                trigger: telemetryTrigger,
+                scopeCount: cidStrings.count,
+                scopeKey: SyncStartupTelemetry.scopeKey(for: cidStrings),
+                coalescedCount: 1,
+                duplicateOverride: overlapsActive
+            )
             log.debug(
                 "[E2eSync] mode=scoped state=coalesced scope_count=\(cidStrings.count)",
                 subsystems: .mls
@@ -6079,6 +6445,9 @@ class E2eRepository: EventsControllerDelegate {
             return
         }
         isSyncing = true
+        activeSyncTrigger = telemetryTrigger
+        activeSyncCoalescedCount = coalescedCount
+        activeSyncEnqueuedAtMs = syncStartupTelemetry?.nowMs()
         syncProgressTicket = sessionProgress.begin("preparing")
         activeSyncCids = cidStrings
         unverifiedLiveSyncScopes.formUnion(cidStrings)
@@ -6174,11 +6543,19 @@ class E2eRepository: EventsControllerDelegate {
         let nextCursors = pendingInitialSyncCursorBatches.removeFirst()
         let requestedDemands = Dictionary(uniqueKeysWithValues: nextCursors.keys.map { ($0, scopeSyncDemand[$0]?.id ?? owner) })
         let requestedConnectionEpoch = connectionSyncEpoch
+        let prefetchTrigger = activeSyncTrigger
+        let (prefetchEndpoint, prefetchTelemetryCtx, prefetchSpan) = makeTelemetrySyncEndpoint(
+            cursors: nextCursors,
+            removedCursor: loadRemovedSyncCursor(),
+            trigger: prefetchTrigger
+        )
         let chunk = PrefetchedSyncChunk(
             owner: owner,
             cursors: nextCursors,
             requestedDemands: requestedDemands,
-            requestedConnectionEpoch: requestedConnectionEpoch
+            requestedConnectionEpoch: requestedConnectionEpoch,
+            telemetryContext: prefetchTelemetryCtx,
+            scopeSyncSpan: prefetchSpan
         )
         prefetchedSyncChunk = chunk
         syncLock.unlock()
@@ -6186,12 +6563,17 @@ class E2eRepository: EventsControllerDelegate {
         for (cid, cursor) in nextCursors {
             log.info("mls_scope_trace stage=prefetched cid=\(cid) event_id=\(cursor.eventId) created_at=\(cursor.createdAt)", subsystems: .mls)
         }
-        let body = E2eSyncRequestBody(cursors: nextCursors, removedCursor: loadRemovedSyncCursor())
-        apiClient.request(endpoint: .e2eSync(body: body)) { [weak self] result in
-            guard let self, self.sessionProgress.owns(owner) else { return }
+        apiClient.request(endpoint: prefetchEndpoint) { [weak self] result in
+            guard let self, self.sessionProgress.owns(owner) else {
+                prefetchTelemetryCtx?.handle.finish(result: .cancelled, returnedEvents: 0)
+                prefetchSpan?.end()
+                return
+            }
             self.syncLock.lock()
             guard self.prefetchedSyncChunk === chunk else {
                 self.syncLock.unlock()
+                prefetchTelemetryCtx?.handle.finish(result: .cancelled, returnedEvents: 0)
+                prefetchSpan?.end()
                 return
             }
             chunk.result = result
@@ -6224,9 +6606,11 @@ class E2eRepository: EventsControllerDelegate {
         }
 
         syncLock.lock()
+        var cancelledPrefetched: PrefetchedSyncChunk?
         if let prefetched = prefetchedSyncChunk {
             prefetchedSyncChunk = nil
             prefetched.waitingConsumer = nil
+            cancelledPrefetched = prefetched
             pendingInitialSyncCursorBatches.insert(advance(prefetched.cursors), at: 0)
         }
         if !retiredBoundaries.isEmpty {
@@ -6234,6 +6618,10 @@ class E2eRepository: EventsControllerDelegate {
             deferredSyncCursors = advance(deferredSyncCursors)
         }
         syncLock.unlock()
+        if let cancelledPrefetched {
+            cancelledPrefetched.telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+            cancelledPrefetched.scopeSyncSpan?.end()
+        }
     }
 
     private func syncNextInitialBatchOrFinish() {
@@ -6282,6 +6670,8 @@ class E2eRepository: EventsControllerDelegate {
                     deferredSyncCursors[cid] = cursor
                 }
                 syncLock.unlock()
+                prefetched.telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+                prefetched.scopeSyncSpan?.end()
                 if let priorityCursor {
                     syncPage(cursors: [priorityCid: priorityCursor])
                     return
@@ -6298,12 +6688,18 @@ class E2eRepository: EventsControllerDelegate {
                     requestedDemands: prefetched.requestedDemands,
                     requestedConnectionEpoch: prefetched.requestedConnectionEpoch,
                     materializationRetries: [:],
-                    scopesWaitingForRemovals: nil
+                    scopesWaitingForRemovals: nil,
+                    telemetryContext: prefetched.telemetryContext,
+                    scopeSyncSpan: prefetched.scopeSyncSpan
                 )
                 return
             } else {
                 prefetched.waitingConsumer = { [weak self] result in
-                    guard let self, self.sessionProgress.owns(owner) else { return }
+                    guard let self, self.sessionProgress.owns(owner) else {
+                        prefetched.telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+                        prefetched.scopeSyncSpan?.end()
+                        return
+                    }
                     self.maybePrefetchNextInitialBatch(owner: owner)
                     self.handleSyncPageResult(
                         result,
@@ -6312,7 +6708,9 @@ class E2eRepository: EventsControllerDelegate {
                         requestedDemands: prefetched.requestedDemands,
                         requestedConnectionEpoch: prefetched.requestedConnectionEpoch,
                         materializationRetries: [:],
-                        scopesWaitingForRemovals: nil
+                        scopesWaitingForRemovals: nil,
+                        telemetryContext: prefetched.telemetryContext,
+                        scopeSyncSpan: prefetched.scopeSyncSpan
                     )
                 }
                 syncLock.unlock()
@@ -6359,13 +6757,28 @@ class E2eRepository: EventsControllerDelegate {
         syncLock.lock()
         let requestedDemands = Dictionary(uniqueKeysWithValues: cursors.keys.map { ($0, scopeSyncDemand[$0]?.id ?? owner) })
         let requestedConnectionEpoch = connectionSyncEpoch
+        let pageTrigger = activeSyncTrigger
+        let pageCoalescedCount = activeSyncCoalescedCount
+        activeSyncCoalescedCount = 0
+        let pageEnqueuedAtMs = activeSyncEnqueuedAtMs
+        activeSyncEnqueuedAtMs = nil
         syncLock.unlock()
         for (cid, cursor) in cursors {
             log.info("mls_scope_trace stage=requested cid=\(cid) event_id=\(cursor.eventId) created_at=\(cursor.createdAt)", subsystems: .mls)
         }
-        let body = E2eSyncRequestBody(cursors: cursors, removedCursor: loadRemovedSyncCursor())
-        apiClient.request(endpoint: .e2eSync(body: body)) { [weak self] result in
-            guard let self, self.sessionProgress.owns(owner) else { return }
+        let (syncEndpoint, telemetryContext, scopeSyncSpan) = makeTelemetrySyncEndpoint(
+            cursors: cursors,
+            removedCursor: loadRemovedSyncCursor(),
+            trigger: pageTrigger,
+            coalescedCount: pageCoalescedCount,
+            enqueuedAtMs: pageEnqueuedAtMs
+        )
+        apiClient.request(endpoint: syncEndpoint) { [weak self] result in
+            guard let self, self.sessionProgress.owns(owner) else {
+                telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+                scopeSyncSpan?.end()
+                return
+            }
             self.handleSyncPageResult(
                 result,
                 owner: owner,
@@ -6373,7 +6786,9 @@ class E2eRepository: EventsControllerDelegate {
                 requestedDemands: requestedDemands,
                 requestedConnectionEpoch: requestedConnectionEpoch,
                 materializationRetries: materializationRetries,
-                scopesWaitingForRemovals: scopesWaitingForRemovals
+                scopesWaitingForRemovals: scopesWaitingForRemovals,
+                telemetryContext: telemetryContext,
+                scopeSyncSpan: scopeSyncSpan
             )
         }
     }
@@ -6385,11 +6800,23 @@ class E2eRepository: EventsControllerDelegate {
         requestedDemands: [String: UUID],
         requestedConnectionEpoch: UInt64,
         materializationRetries: [String: Int],
-        scopesWaitingForRemovals: [String: ScopeSyncCursorPayload]?
+        scopesWaitingForRemovals: [String: ScopeSyncCursorPayload]?,
+        telemetryContext: SyncTelemetryRequestContext? = nil,
+        scopeSyncSpan: StartupPhaseToken? = nil
     ) {
-        guard sessionProgress.owns(owner) else { return }
+        guard sessionProgress.owns(owner) else {
+            telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+            scopeSyncSpan?.end()
+            return
+        }
         switch result {
         case .failure(let error):
+            telemetryContext?.handle.finish(
+                result: SyncStartupTelemetry.isCancellationError(error) ? .cancelled : .error,
+                returnedEvents: 0,
+                httpStatus: telemetryContext?.observedHttpStatus ?? SyncStartupTelemetry.extractHttpStatusCode(from: error)
+            )
+            scopeSyncSpan?.end()
             log.error(
                 "[E2eSync] state=request_failed \(PrivacySafeLogMetadata.errorFields(error))",
                 subsystems: .mls
@@ -6397,24 +6824,49 @@ class E2eRepository: EventsControllerDelegate {
             sessionProgress.markPartial()
             syncNextInitialBatchOrFinish()
         case .success(let payload):
+            let returnedEvents = SyncStartupTelemetry.returnedEventsCount(from: payload)
             guard let accountId = mlsClient.userId else {
+                telemetryContext?.handle.finish(
+                    result: .cancelled,
+                    returnedEvents: 0,
+                    httpStatus: telemetryContext?.observedHttpStatus
+                )
+                scopeSyncSpan?.end()
                 log.error("[E2eSync] Discarding response without an active account", subsystems: .mls)
                 finishSync()
                 return
             }
             // Finish user-scoped removals before scheduling the MLS timeline. If the removal
             // feed continues, drain it without re-reading scope pages or advancing their cursors.
+            let removedStartedAt = syncStartupTelemetry?.nowMs()
+            let hasRemovedWork = payload.removedChannels?.events.isEmpty == false
             handleRemovedChannelsDetailed(payload.removedChannels) { [weak self] result in
-                guard let self, self.sessionProgress.owns(owner), self.mlsClient.userId == accountId else { return }
+                guard let self, self.sessionProgress.owns(owner), self.mlsClient.userId == accountId else {
+                    telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+                    scopeSyncSpan?.end()
+                    return
+                }
+                if hasRemovedWork, let removedStartedAt, let now = self.syncStartupTelemetry?.nowMs() {
+                    telemetryContext?.handle.addDbPersistMs(now - removedStartedAt)
+                }
                 switch result {
                 case .failure(let error):
+                    telemetryContext?.handle.finish(
+                        result: .error,
+                        returnedEvents: 0,
+                        httpStatus: telemetryContext?.observedHttpStatus
+                    )
+                    scopeSyncSpan?.end()
                     self.syncLock.lock()
                     self.successfulSyncScopes.removeAll()
                     self.successfulSyncConnectionEpochs.removeAll()
                     self.pendingSyncReadinessScopes.removeAll()
+                    let droppedPrefetch = self.prefetchedSyncChunk
                     self.prefetchedSyncChunk?.waitingConsumer = nil
                     self.prefetchedSyncChunk = nil
                     self.syncLock.unlock()
+                    droppedPrefetch?.telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+                    droppedPrefetch?.scopeSyncSpan?.end()
                     log.error(
                         "[E2eSync] state=removed_cleanup_blocked " + PrivacySafeLogMetadata.errorFields(error),
                         subsystems: .mls
@@ -6435,9 +6887,21 @@ class E2eRepository: EventsControllerDelegate {
                         return updated
                     }
                     if outcome.hasMore {
+                        telemetryContext?.handle.finish(
+                            result: .success,
+                            returnedEvents: returnedEvents,
+                            httpStatus: telemetryContext?.observedHttpStatus
+                        )
+                        scopeSyncSpan?.end()
                         self.syncPage(cursors: [:], materializationRetries: materializationRetries,
                                       scopesWaitingForRemovals: advanceRetiredCursors(scopesWaitingForRemovals ?? cursors))
                     } else if let waiting = scopesWaitingForRemovals, !waiting.isEmpty {
+                        telemetryContext?.handle.finish(
+                            result: .success,
+                            returnedEvents: returnedEvents,
+                            httpStatus: telemetryContext?.observedHttpStatus
+                        )
+                        scopeSyncSpan?.end()
                         self.syncPage(cursors: advanceRetiredCursors(waiting), materializationRetries: materializationRetries)
                     } else {
                         var staleRetiredRefetchCursors: [String: ScopeSyncCursorPayload] = [:]
@@ -6450,7 +6914,10 @@ class E2eRepository: EventsControllerDelegate {
                             requestedDemands: requestedDemands, requestedConnectionEpoch: requestedConnectionEpoch,
                             cursors: cursors, materializationRetries: materializationRetries,
                             skipScopes: Set(staleRetiredRefetchCursors.keys),
-                            refetchCursors: staleRetiredRefetchCursors)
+                            refetchCursors: staleRetiredRefetchCursors,
+                            telemetryContext: telemetryContext,
+                            scopeSyncSpan: scopeSyncSpan,
+                            returnedEvents: returnedEvents)
                     }
                 }
             }
@@ -6462,11 +6929,24 @@ class E2eRepository: EventsControllerDelegate {
                                     cursors: [String: ScopeSyncCursorPayload],
                                     materializationRetries: [String: Int],
                                     skipScopes: Set<String> = [],
-                                    refetchCursors: [String: ScopeSyncCursorPayload] = [:]) {
+                                    refetchCursors: [String: ScopeSyncCursorPayload] = [:],
+                                    telemetryContext: SyncTelemetryRequestContext? = nil,
+                                    scopeSyncSpan: StartupPhaseToken? = nil,
+                                    returnedEvents: Int = 0) {
         var nextCursors: [String: ScopeSyncCursorPayload] = [:]
         var failedScopes: Set<String> = []
         var retryCursors: [String: ScopeSyncCursorPayload] = [:]
         var nextRetries = materializationRetries
+        var scheduledDrainKeysForTelemetry: Set<String> = []
+        let pageRunForTelemetry: SyncPageTelemetryRun? = telemetryContext.map {
+            SyncPageTelemetryRun(
+                context: $0,
+                scopeSyncSpan: scopeSyncSpan,
+                returnedEvents: returnedEvents,
+                outcome: .success,
+                httpStatus: $0.observedHttpStatus
+            )
+        }
 
         self.readinessLock.lock()
         let active = self.activeBootstrapCid
@@ -6560,10 +7040,14 @@ class E2eRepository: EventsControllerDelegate {
                 ))
             }
 
+            let persistStartedAt = self.syncStartupTelemetry?.nowMs()
             let persistResults = self.durableInboxStore.persistPagesBatch(
                 accountId: accountId,
                 pages: batchPages
             )
+            if let persistStartedAt, let now = self.syncStartupTelemetry?.nowMs() {
+                telemetryContext?.handle.addDbPersistMs(now - persistStartedAt)
+            }
 
             var batchFetchCursors: [String: ScopeSyncCursorPayload] = [:]
             var succeededEntries: [(cidString: String, cid: ChannelId, payload: E2eSyncChannelPayload, persisted: E2eeDurableInboxStore.PersistPageResult)] = []
@@ -6647,7 +7131,21 @@ class E2eRepository: EventsControllerDelegate {
 
             if !batchFetchCursors.isEmpty {
                 // Rollback-only mirror for versions predating the durable store (single write per chunk).
+                let cursorPersistStartedAt = self.syncStartupTelemetry?.nowMs()
                 self.saveSyncCursors(batchFetchCursors)
+                if let cursorPersistStartedAt, let now = self.syncStartupTelemetry?.nowMs() {
+                    telemetryContext?.handle.addDbPersistMs(now - cursorPersistStartedAt)
+                }
+            }
+
+            if let pageRunForTelemetry {
+                let batchDrainKeys = Set(succeededEntries.compactMap { item -> String? in
+                    item.persisted.insertedEvents.isEmpty ? nil : "\(accountId)|\(item.cidString)"
+                })
+                if !batchDrainKeys.isEmpty {
+                    scheduledDrainKeysForTelemetry.formUnion(batchDrainKeys)
+                    attachSyncPageRun(pageRunForTelemetry, toDrainKeys: batchDrainKeys)
+                }
             }
 
             for item in succeededEntries {
@@ -6669,6 +7167,13 @@ class E2eRepository: EventsControllerDelegate {
                     self.syncLock.unlock()
                 }
             }
+        }
+
+        if let pageRunForTelemetry {
+            pageRunForTelemetry.setOutcome(failedScopes.isEmpty ? .success : .error)
+            awaitSyncPageRunDrain(pageRunForTelemetry, forDrainKeys: scheduledDrainKeysForTelemetry)
+        } else {
+            scopeSyncSpan?.end()
         }
 
         publishCompletedSyncScopes(owner: owner)
@@ -6734,6 +7239,7 @@ class E2eRepository: EventsControllerDelegate {
                let priorityPrefetched = activePrioritySyncCid(in: prefetchedKeys) {
                 var priorityCursor: ScopeSyncCursorPayload?
                 var readyPrefetch: (PrefetchedSyncChunk, Result<E2eSyncPayload, Error>)?
+                var cancelledPrefetch: PrefetchedSyncChunk?
                 syncLock.lock()
                 if let prefetched = prefetchedSyncChunk,
                    let cursor = prefetched.cursors[priorityPrefetched] {
@@ -6743,6 +7249,7 @@ class E2eRepository: EventsControllerDelegate {
                     if let result = prefetched.result {
                         readyPrefetch = (prefetched, result)
                     } else {
+                        cancelledPrefetch = prefetched
                         priorityCursor = cursor
                         for (cid, c) in prefetched.cursors where cid != priorityPrefetched {
                             deferredSyncCursors[cid] = c
@@ -6750,6 +7257,10 @@ class E2eRepository: EventsControllerDelegate {
                     }
                 }
                 syncLock.unlock()
+                if let cancelledPrefetch {
+                    cancelledPrefetch.telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+                    cancelledPrefetch.scopeSyncSpan?.end()
+                }
                 if let (prefetched, result) = readyPrefetch {
                     handleSyncPageResult(
                         result,
@@ -6758,7 +7269,9 @@ class E2eRepository: EventsControllerDelegate {
                         requestedDemands: prefetched.requestedDemands,
                         requestedConnectionEpoch: prefetched.requestedConnectionEpoch,
                         materializationRetries: [:],
-                        scopesWaitingForRemovals: nil
+                        scopesWaitingForRemovals: nil,
+                        telemetryContext: prefetched.telemetryContext,
+                        scopeSyncSpan: prefetched.scopeSyncSpan
                     )
                     return
                 }
@@ -7181,12 +7694,21 @@ class E2eRepository: EventsControllerDelegate {
         isSyncing = false
         let runPendingFullSync = pendingFullSyncAfterCurrent
         pendingFullSyncAfterCurrent = false
+        let queuedFullTrigger = pendingFullSyncTrigger
+        pendingFullSyncTrigger = nil
+        let queuedFullCoalesced = pendingFullSyncCoalescedCount
+        pendingFullSyncCoalescedCount = 0
+        let queuedChannelTrigger = pendingChannelSyncTrigger
+        pendingChannelSyncTrigger = nil
+        let queuedChannelCoalesced = pendingChannelSyncCoalescedCount
+        pendingChannelSyncCoalescedCount = 0
         syncIncludesStandard = false
         standardSyncFinishing = false
         activeSyncCids.removeAll()
         let completions = activeSyncCompletions
         activeSyncCompletions.removeAll()
         pendingInitialSyncCursorBatches.removeAll()
+        let droppedPrefetch = prefetchedSyncChunk
         prefetchedSyncChunk?.waitingConsumer = nil
         prefetchedSyncChunk = nil
         // Same-demand duplicate notifications are already represented by this
@@ -7234,6 +7756,10 @@ class E2eRepository: EventsControllerDelegate {
             }
         }
         syncLock.unlock()
+        if let droppedPrefetch {
+            droppedPrefetch.telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+            droppedPrefetch.scopeSyncSpan?.end()
+        }
         for scopeCid in delivered {
             realtimeGapGate.unlockScope(scopeCid)
         }
@@ -7281,7 +7807,7 @@ class E2eRepository: EventsControllerDelegate {
                 let stillGapped = self.realtimeGapScopes.contains(scopeCid)
                 self.syncLock.unlock()
                 guard stillGapped else { return }
-                self.performE2eChannelSync(cid: cid)
+                self.performE2eChannelSync(cid: cid, telemetryTrigger: .channelGap)
             }
         }
 
@@ -7294,10 +7820,19 @@ class E2eRepository: EventsControllerDelegate {
                 pendingChannelSyncCids.formUnion(invitationPending)
                 syncLock.unlock()
             }
+            if queuedFullCoalesced > 0 {
+                syncLock.lock()
+                throttleCoalescedCount += queuedFullCoalesced
+                syncLock.unlock()
+            }
             log.debug("[E2eSync] Draining coalesced full sync", subsystems: .mls)
-            performE2eSyncNow(trigger: "coalesced_full_sync", completion: {
-                pendingCompletions.forEach { $0() }
-            })
+            performE2eSyncNow(
+                trigger: "coalesced_full_sync",
+                telemetryTrigger: queuedFullTrigger ?? syncStartupTelemetry?.startupSyncTrigger() ?? .manualRefresh,
+                completion: {
+                    pendingCompletions.forEach { $0() }
+                }
+            )
             return
         }
         guard !pending.isEmpty else {
@@ -7306,9 +7841,14 @@ class E2eRepository: EventsControllerDelegate {
             return
         }
         log.debug("[E2eSync] Draining \(pending.count) queued channel sync(s)", subsystems: .mls)
-        runSync(forCidStrings: pending, completion: {
-            pendingCompletions.forEach { $0() }
-        })
+        runSync(
+            forCidStrings: pending,
+            telemetryTrigger: queuedChannelTrigger ?? .channelGap,
+            coalescedCount: queuedChannelCoalesced,
+            completion: {
+                pendingCompletions.forEach { $0() }
+            }
+        )
     }
 
     /// Old clients acknowledged unknown caption events; merely fetching after their cursor
@@ -7388,16 +7928,29 @@ class E2eRepository: EventsControllerDelegate {
         isSyncing = false
         pendingFullSyncAfterCurrent = false
         fullSyncQueuedOnThrottle = false
+        activeSyncCoalescedCount = 0
+        activeSyncEnqueuedAtMs = nil
+        pendingFullSyncTrigger = nil
+        pendingFullSyncCoalescedCount = 0
+        pendingChannelSyncTrigger = nil
+        pendingChannelSyncCoalescedCount = 0
+        throttleCoalescedCount = 0
+        throttleQueuedAtMs = nil
+        recentlyExternalJoinedScopes.removeAll()
         activeSyncCids.removeAll()
         activeSyncCompletions.removeAll()
         pendingInitialSyncCursorBatches.removeAll()
         deferredSyncCursors.removeAll()
+        let droppedPrefetch = prefetchedSyncChunk
         prefetchedSyncChunk?.waitingConsumer = nil
         prefetchedSyncChunk = nil
         publishedCompletedSyncScopes.removeAll()
         pendingChannelSyncCids.removeAll()
         pendingSyncCompletions.removeAll()
         syncLock.unlock()
+        droppedPrefetch?.telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
+        droppedPrefetch?.scopeSyncSpan?.end()
+        finalizeAllPendingSyncPageTelemetryRuns(overrideResult: nil)
     }
     
     /// Enqueues each event for one channel onto `MlsMutationExecutor` as its own
@@ -7816,6 +8369,7 @@ class E2eRepository: EventsControllerDelegate {
             }
             if !nonCryptoBatch.isEmpty {
                 do {
+                    let nonCryptoDbStart = syncStartupTelemetry?.nowMs()
                     try durableInboxStore.markApplicationDispositionsAndApplied(
                         accountId: accountId,
                         scopeCid: cidString,
@@ -7828,6 +8382,9 @@ class E2eRepository: EventsControllerDelegate {
                     }
                     if !preJoinIds.isEmpty {
                         markMessagesTerminallyUnavailable(preJoinIds)
+                    }
+                    if let nonCryptoDbStart, let now = syncStartupTelemetry?.nowMs() {
+                        addSyncDrainTimings(drainKey: drainKey, dbPersistMs: now - nonCryptoDbStart)
                     }
                     durableApplyLock.lock()
                     awaitingWelcomeSyncScopes.remove(drainKey)
@@ -7912,6 +8469,7 @@ class E2eRepository: EventsControllerDelegate {
                         // (`SecretReuseError` / `MessageAlreadyConsumed` / past-epoch errors) so
                         // the entire scope batch completes in ONE Stage A pass without falling out
                         // to `60 ms/msg` serial `MlsMutationExecutor`!
+                        let stageACryptoStart = syncStartupTelemetry?.nowMs()
                         var offset = 0
                         while offset < batchCandidates.count {
                             let sliceCiphertexts = batchCandidates[offset...].map(\.ciphertext)
@@ -7977,6 +8535,10 @@ class E2eRepository: EventsControllerDelegate {
                             } else {
                                 break
                             }
+                        }
+
+                        if let stageACryptoStart, let now = syncStartupTelemetry?.nowMs() {
+                            addSyncDrainTimings(drainKey: drainKey, cryptoApplyMs: now - stageACryptoStart)
                         }
 
                         let totalHandled = decryptedItems.count + validationFailures.count + terminalCryptoFailures.count
@@ -8099,7 +8661,20 @@ class E2eRepository: EventsControllerDelegate {
                     let event = events[index]
                     index += 1
                     attempts += 1
-                    switch applyDurableEvent(event, accountId: accountId, cid: cid, cidString: cidString) {
+                    let serialStart = syncStartupTelemetry?.nowMs()
+                    let outcome = applyDurableEvent(event, accountId: accountId, cid: cid, cidString: cidString)
+                    if let serialStart, let now = syncStartupTelemetry?.nowMs() {
+                        let elapsed = now - serialStart
+                        switch event.event {
+                        case .protocol, .application:
+                            addSyncDrainTimings(drainKey: drainKey, cryptoApplyMs: elapsed)
+                        case .messageUpdated(let update) where update.message.encryptedData != nil:
+                            addSyncDrainTimings(drainKey: drainKey, cryptoApplyMs: elapsed)
+                        default:
+                            addSyncDrainTimings(drainKey: drainKey, dbPersistMs: elapsed)
+                        }
+                    }
+                    switch outcome {
                     case .applied:
                         durableApplyLock.lock()
                         awaitingWelcomeSyncScopes.remove(drainKey)
@@ -8109,7 +8684,7 @@ class E2eRepository: EventsControllerDelegate {
                         let shouldSync = awaitingWelcomeSyncScopes.insert(drainKey).inserted
                         durableApplyLock.unlock()
                         if shouldSync {
-                            performE2eChannelSync(cid: cid)
+                            performE2eChannelSync(cid: cid, telemetryTrigger: .channelGap)
                         }
                         return false
                     case .blocked:
@@ -8160,6 +8735,7 @@ class E2eRepository: EventsControllerDelegate {
         // 1. Bulk Core Data upsert for ALL decrypted plaintexts across ALL scopes in this micro-batch.
         var supersededIdsByScope: [String: Set<String>] = [:]
         if totalDecryptedCount > 0 {
+            let stageBDbStart = syncStartupTelemetry?.nowMs()
             do {
                 try database.writeAndWait { session in
                     let context = session as? NSManagedObjectContext
@@ -8265,6 +8841,13 @@ class E2eRepository: EventsControllerDelegate {
                 }
                 return
             }
+            if let stageBDbStart, let now = syncStartupTelemetry?.nowMs() {
+                let decryptedScopes = scopes.filter { !$0.decryptedItems.isEmpty }
+                let share = (now - stageBDbStart) / Double(max(1, decryptedScopes.count))
+                for scope in decryptedScopes {
+                    addSyncDrainTimings(drainKey: "\(scope.accountId)|\(scope.cidString)", dbPersistMs: share)
+                }
+            }
         }
 
         // 2. Capture pre-save receive checkpoints, then persist ALL ratchet-mutated groups in ONE SQLite WAL SAVEPOINT!
@@ -8272,6 +8855,7 @@ class E2eRepository: EventsControllerDelegate {
         let ratchetMutatedScopes = handledScopes.filter(\.hasRatchetMutation)
         var capturedCheckpoints: [String: Bool] = [:]
         if !ratchetMutatedScopes.isEmpty {
+            let stateSaveStart = syncStartupTelemetry?.nowMs()
             for scope in ratchetMutatedScopes {
                 capturedCheckpoints[scope.effectiveCid.rawValue] = mlsClient.captureReceiveCheckpoint(
                     cid: scope.effectiveCid.rawValue,
@@ -8311,6 +8895,12 @@ class E2eRepository: EventsControllerDelegate {
                     scope.onBlocked()
                 }
                 return
+            }
+            if let stateSaveStart, let now = syncStartupTelemetry?.nowMs() {
+                let share = (now - stateSaveStart) / Double(max(1, ratchetMutatedScopes.count))
+                for scope in ratchetMutatedScopes {
+                    addSyncDrainTimings(drainKey: "\(scope.accountId)|\(scope.cidString)", dbPersistMs: share)
+                }
             }
         }
 
@@ -8362,11 +8952,18 @@ class E2eRepository: EventsControllerDelegate {
                 ))
             }
 
+            let markAppliedStart = syncStartupTelemetry?.nowMs()
             let accountErrors = durableInboxStore.markBatchScopesApplied(
                 accountId: accountId,
                 scopes: batchInputs,
                 terminalMessageIds: terminalMessageIds
             )
+            if let markAppliedStart, let now = syncStartupTelemetry?.nowMs() {
+                let share = (now - markAppliedStart) / Double(max(1, accountScopes.count))
+                for scope in accountScopes {
+                    addSyncDrainTimings(drainKey: "\(scope.accountId)|\(scope.cidString)", dbPersistMs: share)
+                }
+            }
             for (scopeCid, err) in accountErrors {
                 applyErrorsByScope[scopeCid] = err
             }
@@ -9103,7 +9700,7 @@ class E2eRepository: EventsControllerDelegate {
             "mls_telemetry event=same_epoch_lkg_rescue_restored scope=\(cidString) epoch=\(incomingEpoch)",
             subsystems: .mls
         )
-        performE2eChannelSync(cid: cid)
+        performE2eChannelSync(cid: cid, telemetryTrigger: .channelGap)
         scheduleDurableDrain(cid: cid, cidString: cidString, resetProtocolBlock: true)
         return true
     }
@@ -10119,7 +10716,7 @@ class E2eRepository: EventsControllerDelegate {
         } else if accepted {
             enqueueBootstrap(for: cid)
         } else {
-            performE2eChannelSync(cid: cid)
+            performE2eChannelSync(cid: cid, telemetryTrigger: .channelGap)
         }
     }
 
@@ -11381,7 +11978,11 @@ class E2eRepository: EventsControllerDelegate {
         cid: ChannelId,
         completion: @escaping (Result<GroupInfoPayload, Error>) -> Void
     ) {
-        apiClient.request(endpoint: .getGroupInfo(cid: cid), completion: completion)
+        let groupInfoSpan = syncStartupTelemetry?.beginStartupPhase(.groupInfo)
+        apiClient.request(endpoint: .getGroupInfo(cid: cid)) { result in
+            groupInfoSpan?.end()
+            completion(result)
+        }
     }
 
     enum LocalBootstrapGroupState {
@@ -11736,7 +12337,7 @@ class E2eRepository: EventsControllerDelegate {
         if record.needsEpochSync == true {
             completion(ClientError.Unexpected("Membership mutation requires canonical epoch sync"))
             // Sync completion may observe this record; only an explicit retry requests another sync.
-            if action != nil, membershipMutationSender == nil { performE2eChannelSync(cid: cid) }
+            if action != nil, membershipMutationSender == nil { performE2eChannelSync(cid: cid, telemetryTrigger: .sendBlocked) }
             return true
         }
         membershipRequestLock.lock()
@@ -11794,7 +12395,7 @@ class E2eRepository: EventsControllerDelegate {
             let stage = result == nil ? "settled" : (stillStaged ? "retained" : "aborted")
             log.info("mls_membership_trace stage=\(stage) action=\(record.action) epoch=\(record.epoch) commit_hash=\(hash)", subsystems: .mls)
             completion(result)
-            if result != nil, self.membershipMutationSender == nil { self.performE2eChannelSync(cid: cid) }
+            if result != nil, self.membershipMutationSender == nil { self.performE2eChannelSync(cid: cid, telemetryTrigger: .sendBlocked) }
         }
         if record.acknowledged { settle(nil); return true }
         if let sender = membershipMutationSender { sender(record, settle); return true }
@@ -12340,7 +12941,9 @@ class E2eRepository: EventsControllerDelegate {
             groupLoaded: mlsClient.isGroupLoaded(cid: cid.rawValue),
             retriesRemaining: retriesRemaining
         )
+        let groupInfoSpan = syncStartupTelemetry?.beginStartupPhase(.groupInfo)
         apiClient.request(endpoint: .getGroupInfo(cid: cid)) { [weak self] (result: Result<GroupInfoPayload, Error>) in
+            groupInfoSpan?.end()
             guard let self else {
                 return
             }
@@ -12432,35 +13035,43 @@ class E2eRepository: EventsControllerDelegate {
                     return
                 }
                 do {
+                    let externalJoinSpan = self.syncStartupTelemetry?.beginStartupPhase(.externalJoin)
                     // Re-check inside the mutation executor: a queued Welcome may have created
                     // the group while the group_info request was in flight.
-                    let externalJoinResult: ExternalJoinResult? = try performMlsMutation(cidString: cid.rawValue) {
-                        let groupId = groupInfo.groupId.map { Data($0) }
-                            ?? (refresh == nil ? nil : Data(cid.rawValue.utf8))
-                        let targetEpoch = refresh.map { _ in UInt64(groupInfo.epoch) + 1 }
-                        if let refresh { try self.requireFreshExternalJoinOwner(cid.rawValue, refresh: refresh) }
-                        if replaceRetainedGroup {
-                            guard requiresActiveMemberRecovery,
-                                  let retained = try? self.mlsClient.loadGroup(with: cid.rawValue),
-                                  (self.hasRetainedReplayBlock(cid.rawValue)
-                                      && retained.epoch() < UInt64(groupInfo.epoch))
-                                    || (self.mlsClient.hasNonOperationalGroup(cid: cid.rawValue)
-                                        && retained.epoch() <= UInt64(groupInfo.epoch)) else {
-                                throw ClientError.Unexpected("Retained recovery is not authorized.")
+                    let externalJoinResult: ExternalJoinResult?
+                    do {
+                        externalJoinResult = try performMlsMutation(cidString: cid.rawValue) {
+                            let groupId = groupInfo.groupId.map { Data($0) }
+                                ?? (refresh == nil ? nil : Data(cid.rawValue.utf8))
+                            let targetEpoch = refresh.map { _ in UInt64(groupInfo.epoch) + 1 }
+                            if let refresh { try self.requireFreshExternalJoinOwner(cid.rawValue, refresh: refresh) }
+                            if replaceRetainedGroup {
+                                guard requiresActiveMemberRecovery,
+                                      let retained = try? self.mlsClient.loadGroup(with: cid.rawValue),
+                                      (self.hasRetainedReplayBlock(cid.rawValue)
+                                          && retained.epoch() < UInt64(groupInfo.epoch))
+                                        || (self.mlsClient.hasNonOperationalGroup(cid: cid.rawValue)
+                                            && retained.epoch() <= UInt64(groupInfo.epoch)) else {
+                                    throw ClientError.Unexpected("Retained recovery is not authorized.")
+                                }
+                            } else if self.mlsClient.isGroupLoaded(cid: cid.rawValue) {
+                                return nil
                             }
-                        } else if self.mlsClient.isGroupLoaded(cid: cid.rawValue) {
-                            return nil
-                        }
-                        if let targetEpoch {
+                            if let targetEpoch {
+                                return try self.mlsClient.externalJoinIsolated(cid: cid.rawValue,
+                                    generation: UInt64(groupInfo.groupGeneration), groupInfo: groupInfo.groupInfo.data,
+                                    expectedGroupId: groupId, expectedTargetEpoch: targetEpoch)
+                            }
                             return try self.mlsClient.externalJoinIsolated(cid: cid.rawValue,
                                 generation: UInt64(groupInfo.groupGeneration), groupInfo: groupInfo.groupInfo.data,
-                                expectedGroupId: groupId, expectedTargetEpoch: targetEpoch)
+                                expectedGroupId: groupId)
                         }
-                        return try self.mlsClient.externalJoinIsolated(cid: cid.rawValue,
-                            generation: UInt64(groupInfo.groupGeneration), groupInfo: groupInfo.groupInfo.data,
-                            expectedGroupId: groupId)
+                    } catch {
+                        externalJoinSpan?.end()
+                        throw error
                     }
                     guard let externalJoinResult else {
+                        externalJoinSpan?.end()
                         trace.info(
                             stage: "external_join_finished",
                             source: "external_join",
@@ -12490,6 +13101,7 @@ class E2eRepository: EventsControllerDelegate {
                         externalJoinResult: externalJoinResult,
                         groupGeneration: groupInfo.groupGeneration,
                         groupId: groupInfo.groupId.map { Data($0) },
+                        externalJoinSpan: externalJoinSpan,
                         completion: completion
                     )
                 } catch (let error) {
@@ -12727,8 +13339,19 @@ class E2eRepository: EventsControllerDelegate {
         externalJoinResult: ExternalJoinResult,
         groupGeneration: Int,
         groupId: Data?,
+        externalJoinSpan: StartupPhaseToken? = nil,
         completion: @escaping (Error?) -> Void
     ) {
+        let joinSpan = externalJoinSpan ?? syncStartupTelemetry?.beginStartupPhase(.externalJoin)
+        let completion: (Error?) -> Void = { [weak self] error in
+            joinSpan?.end()
+            if error == nil, let self {
+                self.syncLock.lock()
+                self.recentlyExternalJoinedScopes.insert(cid.rawValue)
+                self.syncLock.unlock()
+            }
+            completion(error)
+        }
         let trace = E2eeJoinTrace.Context(cid: cid.rawValue)
         guard let accountId = mlsClient.userId,
               let requestDeviceId = mlsClient.currentDeviceId else {
@@ -13022,7 +13645,9 @@ class E2eRepository: EventsControllerDelegate {
                     completion(.success((candidate: frozen, initialCursor: receipt.initialCursor)))
                 } catch { completion(.failure(error)) }
             }
+            let firstReceiptSpan = syncStartupTelemetry?.beginStartupPhase(.receipt)
             apiClient.request(endpoint: receiptEndpoint) { [weak self] first in
+                firstReceiptSpan?.end()
                 do {
                     try current()
                     let receipt = try first.get()
@@ -13031,8 +13656,14 @@ class E2eRepository: EventsControllerDelegate {
                     log.info("session_join operation_id=\(operation.lowercased()) stage=submit", subsystems: .mls)
                     self?.apiClient.request(endpoint: Endpoint<ChannelPayload>(path: .externalJoin(cid), method: .post,
                         body: encoded, needDeviceId: true)) { [weak self] _ in
-                        do { try current(); self?.apiClient.request(endpoint: receiptEndpoint, completion: settle) }
-                        catch { completion(.failure(error)) }
+                        do {
+                            try current()
+                            let secondReceiptSpan = self?.syncStartupTelemetry?.beginStartupPhase(.receipt)
+                            self?.apiClient.request(endpoint: receiptEndpoint) { receiptResult in
+                                secondReceiptSpan?.end()
+                                settle(receiptResult)
+                            }
+                        } catch { completion(.failure(error)) }
                     }
                 } catch { completion(.failure(error)) }
             }

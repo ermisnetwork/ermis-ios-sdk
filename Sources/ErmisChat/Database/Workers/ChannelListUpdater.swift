@@ -38,6 +38,7 @@ class ChannelListUpdater: Worker {
             let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             log.info("channel_list_load stage=\(stage) request_id=\(requestId) count=\(count) elapsed_ms=\(elapsed)", subsystems: .mls)
         }
+        let channelQuerySpan = e2eRepository?.syncStartupTelemetry?.beginStartupPhase(.channelQuery)
         trace("query_started", count: 0)
         fetch(channelListQuery: channelListQuery) { [weak self] in
             switch $0 {
@@ -54,6 +55,7 @@ class ChannelListUpdater: Worker {
                 }
 
                 let finish: (Result<[Channel], Error>) -> Void = { result in
+                    channelQuerySpan?.end()
                     switch result {
                     case .success(let channels): trace("store_finished", count: channels.count)
                     case .failure: trace("store_failed", count: 0)
@@ -78,6 +80,7 @@ class ChannelListUpdater: Worker {
                     completion: finish
                 )
             case let .failure(error):
+                channelQuerySpan?.end()
                 trace("query_failed", count: 0)
                 completion?(.failure(error))
                 if let inventory { self?.e2eRepository?.failSessionInventory(inventory, retry: retry) }
@@ -97,11 +100,12 @@ class ChannelListUpdater: Worker {
 
         var unwantedCids = Set<ChannelId>()
         let snapshotOwner = apiClient.captureSessionNetworkOwner()
+        let channelQuerySpan = e2eRepository?.syncStartupTelemetry?.beginStartupPhase(.channelQuery)
         // Fetches the channels matching the query, and stores them in the database.
         apiClient.requestChannelMetadata(query: updatedQuery, isRecovery: true) { [weak self] result in
             switch result {
             case .success(var channelListPayload):
-                do { try snapshotOwner() } catch { completion(.failure(error)); return }
+                do { try snapshotOwner() } catch { channelQuerySpan?.end(); completion(.failure(error)); return }
                 channelListPayload.sessionOwner = snapshotOwner
                 self?.writeChannelListPayload(
                     payload: channelListPayload,
@@ -134,6 +138,7 @@ class ChannelListUpdater: Worker {
                         unwantedCids = localNotInRemote.subtracting(watchedAndSynchedChannelIds)
                     },
                     completion: { result in
+                        channelQuerySpan?.end()
                         switch result {
                         case let .success(newSynchedAndWatchedChannels):
                             completion(.success((newSynchedAndWatchedChannels, unwantedCids)))
@@ -143,6 +148,7 @@ class ChannelListUpdater: Worker {
                     }
                 )
             case let .failure(error):
+                channelQuerySpan?.end()
                 completion(.failure(error))
             }
         }

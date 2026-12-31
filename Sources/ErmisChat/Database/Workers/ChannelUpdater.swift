@@ -372,7 +372,7 @@ class ChannelUpdater: Worker {
                         }
                     }
                     if needsCatchupSync {
-                        repo.performE2eChannelSync(cid: cid) {
+                        repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin) {
                             repo.finishBootstrapCatchup(cid: cid, targetEpoch: UInt64(max(1, acceptedEpoch)))
                             finishDelivery()
                         }
@@ -427,7 +427,7 @@ class ChannelUpdater: Worker {
                                         expectedKey: staged.idempotencyKey
                                     )
                                 }
-                                repo.performE2eChannelSync(cid: cid)
+                                repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin)
                                 completion(.success(channelPayload ?? info.channel))
                             case .pending:
                                 _ = repo.mlsBootstrapCoordinator.handleTransmissionFailure(
@@ -636,7 +636,7 @@ class ChannelUpdater: Worker {
                                             expectedKey: staged.idempotencyKey
                                         )
                                     }
-                                    repo.performE2eChannelSync(cid: cid)
+                                    repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin)
                                     completion(.failure(ClientError.Unexpected("mls_create_intent_conflict_superseded")))
                                 case .pending:
                                     repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
@@ -2244,12 +2244,12 @@ class ChannelUpdater: Worker {
                         )
                     }
                     if needsCatchupSync {
-                        repo.performE2eChannelSync(cid: cid) {
+                        repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin) {
                             repo.finishBootstrapCatchup(cid: cid, targetEpoch: UInt64(max(1, acceptedEpoch)))
                             completion?(nil)
                         }
                     } else {
-                        repo.performE2eChannelSync(cid: cid)
+                        repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin)
                         completion?(nil)
                     }
                 }
@@ -2297,7 +2297,7 @@ class ChannelUpdater: Worker {
                                 expectedKey: staged.idempotencyKey
                             )
                         }
-                        repo.performE2eChannelSync(cid: cid)
+                        repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin)
                         completion?(nil)
                     case .pending:
                         _ = repo.mlsBootstrapCoordinator.handleTransmissionFailure(

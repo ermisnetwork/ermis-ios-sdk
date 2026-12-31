@@ -50,6 +50,7 @@ class APIClient {
     private let channelMetadataRequests = SessionRequestCoalescer<ChannelListPayload>()
     private let serverCapabilitiesCache = ServerCapabilitiesCache()
     private let clientUpdatePolicyStore = ClientUpdatePolicyStore()
+    var syncStartupTelemetry: SyncStartupTelemetry?
     
     /// The object which encode `Endpoint` objects into `URLRequest`s.
     let encoder: RequestEncoder
@@ -401,7 +402,29 @@ class APIClient {
         var didRefreshAuthentication = false
         var endpoint = endpoint
         var didRetainBody = false
-        return AsyncOperation(maxRetries: endpoint.localMlsGuard == nil ? maximumRequestRetries : 1) { [weak self] operation, done in
+        if endpoint.localSyncTelemetryContext == nil,
+           let telemetry = syncStartupTelemetry,
+           let syncKind = SyncStartupTelemetry.classifySyncKind(for: endpoint.path) {
+            let inferred = SyncStartupTelemetry.inferredScopeMetadata(for: endpoint.path, body: endpoint.body)
+            let handle = telemetry.beginSyncCall(
+                syncKind: syncKind,
+                trigger: telemetry.startupSyncTrigger(),
+                scopeCount: inferred.count,
+                scopeKey: inferred.key
+            )
+            endpoint.localSyncTelemetryContext = SyncTelemetryRequestContext(
+                telemetry: telemetry,
+                handle: handle,
+                deferRecording: false
+            )
+        }
+        let syncTelemetryContext = endpoint.localSyncTelemetryContext
+        var didRequeueForTelemetry = false
+        let finishRequest: (Result<Response, Error>) -> Void = { result in
+            syncTelemetryContext?.completeTransport(result: result)
+            completion(result)
+        }
+        let op = AsyncOperation(maxRetries: endpoint.localMlsGuard == nil ? maximumRequestRetries : 1) { [weak self] operation, done in
             guard let self = self else {
                 done(.continue)
                 return
@@ -418,7 +441,7 @@ class APIClient {
                     }
                     didRetainBody = true
                 }
-            } catch { completion(.failure(error)); done(.continue); return }
+            } catch { finishRequest(.failure(error)); done(.continue); return }
 
             log.debug(
                 "[API_REQUEST] state=queued refreshing_token=\(self.isRefreshingToken) queue_suspended=\(self.operationQueue.isSuspended)",
@@ -428,6 +451,8 @@ class APIClient {
             guard !self.isRefreshingToken || endpoint.path.isRefreshToken else {
                 // Requeue request
                 log.debug("[API_REQUEST] state=requeued reason=token_refresh", subsystems: .httpRequests)
+                didRequeueForTelemetry = true
+                syncTelemetryContext?.markRetryOrRequeue()
                 self.request(endpoint: endpoint, completion: completion)
                 done(.continue)
                 return
@@ -437,6 +462,8 @@ class APIClient {
                 switch result {
                 case .failure(_ as ClientError.RefreshingToken):
                     // Requeue request
+                    didRequeueForTelemetry = true
+                    syncTelemetryContext?.markRetryOrRequeue()
                     self?.request(endpoint: endpoint, completion: completion)
                     done(.continue)
                 case .failure(_ as ClientError.TokenRefreshed):
@@ -445,20 +472,22 @@ class APIClient {
                     // or claim policy). Keep this retry finite instead of resetting the budget and
                     // entering an unbounded refresh -> retry callback loop.
                     if operation.canRetry {
+                        syncTelemetryContext?.markRetryOrRequeue()
                         done(.retry)
                     } else {
-                        completion(.failure(ClientError.TokenRefreshRetryLimitExceeded()))
+                        finishRequest(.failure(ClientError.TokenRefreshRetryLimitExceeded()))
                         done(.continue)
                     }
                 case .failure(_ as ClientError.RefreshTokenExpired):
-                    completion(result)
+                    finishRequest(result)
                     done(.continue)
                 case .failure(_ as ClientError.WaiterTimeout):
                     // When waiters timeout, chances are that we are still connecting. We are going to retry until we reach max retries
                     if endpoint.localMlsGuard == nil && operation.canRetry {
+                        syncTelemetryContext?.markRetryOrRequeue()
                         done(.retry)
                     } else {
-                        completion(result)
+                        finishRequest(result)
                         done(.continue)
                         return
                     }
@@ -467,6 +496,8 @@ class APIClient {
                     // retries left
                     let inRecoveryMode = self?.isInRecoveryMode == true
                     if endpoint.localMlsGuard == nil && inRecoveryMode && !isRecoveryOperation && operation.canRetry {
+                        didRequeueForTelemetry = true
+                        syncTelemetryContext?.markRetryOrRequeue()
                         self?.request(endpoint: endpoint, completion: completion)
                         done(.continue)
                         return
@@ -474,28 +505,36 @@ class APIClient {
                     
                     // Do not retry unless its a connection problem and we still have retries left
                     if endpoint.localMlsGuard == nil && operation.canRetry {
+                        syncTelemetryContext?.markRetryOrRequeue()
                         done(.retry)
                         return
                     }
                     
                     if inRecoveryMode {
-                        completion(.failure(ClientError.ConnectionError()))
+                        finishRequest(.failure(ClientError.ConnectionError()))
                     } else {
                         // Offline Queuing
                         if endpoint.localMlsGuard == nil { self?.queueOfflineRequest?(endpoint.withDataResponse) }
-                        completion(result)
+                        finishRequest(result)
                     }
                     
                     done(.continue)
                     return
                 case .success, .failure:
                     log.debug("[API_REQUEST] state=operation_completed", subsystems: .offlineSupport)
-                    completion(result)
+                    finishRequest(result)
                     done(.continue)
                     return
                 }
             }
         }
+        if let syncTelemetryContext {
+            op.completionBlock = { [weak op] in
+                guard op?.isCancelled == true, !didRequeueForTelemetry else { return }
+                syncTelemetryContext.completeCancelledBeforeTransport()
+            }
+        }
+        return op
     }
     
     private func unmanagedOperation<Response: Decodable>(
@@ -625,7 +664,15 @@ class APIClient {
                 if budget?.isFinished == true { permit.release(); return }
                 if let deadline = endpoint.localMlsDeadline, deadline <= Date() { throw ClientError.Unexpected(endpoint.localMlsTimeoutReason) }
             } catch { permit.release(); complete(.failure(error)); return }
+            let syncTelemetryContext = endpoint.localSyncTelemetryContext
+            var syncAttemptStartedAt: Double?
             let task = self.session.dataTask(with: urlRequest) { [decoder = self.decoder] (data, response, error) in
+                if let startedAt = syncAttemptStartedAt {
+                    syncTelemetryContext?.markHttpAttemptCompleted(
+                        startedAtMs: startedAt,
+                        httpStatus: (response as? HTTPURLResponse)?.statusCode
+                    )
+                }
                 traceListHttp(error == nil ? "response_received" : "network_failed",
                               status: (response as? HTTPURLResponse)?.statusCode ?? 0, bytes: data?.count ?? 0)
                 permit.release()
@@ -709,6 +756,7 @@ class APIClient {
                 if let deadline = endpoint.localMlsDeadline, deadline <= Date() { throw ClientError.Unexpected(endpoint.localMlsTimeoutReason) }
                 if budget?.isFinished != true {
                     traceListHttp("network_resumed")
+                    syncAttemptStartedAt = syncTelemetryContext?.markHttpAttemptStarted()
                     task.resume()
                 } else { task.cancel(); permit.release() }
             } catch { task.cancel(); permit.release(); complete(.failure(error)) }
@@ -923,7 +971,9 @@ class APIClient {
                     done(.success(.fallback))
                     return
                 }
+                let authSpan = self.syncStartupTelemetry?.beginStartupPhase(.auth)
                 self.request(endpoint: .serverCapabilities()) { result in
+                    authSpan?.end()
                     if case .success(let payload) = result {
                         self.applyCapabilitiesClientVersionPolicy(payload)
                     }
