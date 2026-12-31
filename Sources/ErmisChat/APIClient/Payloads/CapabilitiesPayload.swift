@@ -13,24 +13,32 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
         /// When `true`, Bellboy supports `e2ee_invite_join_mode` (`"welcome" | "external_join"`)
         /// on create/update channel & topic, membership-only `add_members`, and `accept_invite` responses (`B04`).
         public let e2eeInviteJoinMode: Bool
+        /// When `true`, `GET /v1/e2ee/key_packages/count` returns additive v2 owner health inventory fields
+        /// (`usable_count`, `expiring_count`, `expiry_unknown_count`, `earliest_expiry_at`, `pool_status`,
+        /// `recommended_action`, `next_check_after_seconds`) (`B05`).
+        public let kpHealthV2: Bool
 
         public init(
             selfRemoveImplicit: Bool = false,
-            e2eeInviteJoinMode: Bool = false
+            e2eeInviteJoinMode: Bool = false,
+            kpHealthV2: Bool = false
         ) {
             self.selfRemoveImplicit = selfRemoveImplicit
             self.e2eeInviteJoinMode = e2eeInviteJoinMode
+            self.kpHealthV2 = kpHealthV2
         }
 
         enum CodingKeys: String, CodingKey {
             case selfRemoveImplicit = "self_remove_implicit"
             case e2eeInviteJoinMode = "e2ee_invite_join_mode"
+            case kpHealthV2 = "kp_health_v2"
         }
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             selfRemoveImplicit = try container.decodeIfPresent(Bool.self, forKey: .selfRemoveImplicit) ?? false
             e2eeInviteJoinMode = try container.decodeIfPresent(Bool.self, forKey: .e2eeInviteJoinMode) ?? false
+            kpHealthV2 = try container.decodeIfPresent(Bool.self, forKey: .kpHealthV2) ?? false
         }
     }
 
@@ -40,7 +48,7 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
     /// Conservative fallback used on 404, missing fields, decode failure, or network errors.
     public static let fallback = ServerCapabilitiesPayload(
         apiVersion: 1,
-        features: Features(selfRemoveImplicit: false, e2eeInviteJoinMode: false)
+        features: Features(selfRemoveImplicit: false, e2eeInviteJoinMode: false, kpHealthV2: false)
     )
 
     public init(apiVersion: Int = 1, features: Features = Features()) {

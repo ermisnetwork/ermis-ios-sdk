@@ -659,13 +659,17 @@ enum E2eeKeyPackageRefillPolicy {
     static let maximumAttempts = 5
     static let retryBaseDelay: TimeInterval = 0.25
     static let cooldown: TimeInterval = 60
+    static let minimumNextCheckInterval: TimeInterval = 60
+    static let maximumNextCheckInterval: TimeInterval = 3600
 
     static func batchSize(
         remaining: Int,
         target: Int,
         lowWatermark: Int,
         requestedDelta: Int,
-        refillGeneration: Int?
+        refillGeneration: Int?,
+        recommendedAction: String? = nil,
+        signerRecoveryRequired: Bool = false
     ) -> Int? {
         guard remaining >= 0,
               (1...maximumTarget).contains(target),
@@ -675,15 +679,56 @@ enum E2eeKeyPackageRefillPolicy {
         else {
             return nil
         }
-        guard let refillGeneration, refillGeneration > 0 else {
-            return requestedDelta == 0 || remaining > lowWatermark ? 0 : nil
+        if let refillGeneration, refillGeneration > 0 {
+            guard requestedDelta > 0,
+                  requestedDelta <= target
+            else {
+                return requestedDelta == 0 ? 0 : nil
+            }
+            return requestedDelta
         }
-        guard requestedDelta > 0,
-              requestedDelta <= target
-        else {
-            return requestedDelta == 0 ? 0 : nil
+        // B05 #16: Honor server-advised proactive refill (`recommended_action == "refill"`)
+        // when expiring KPs warrant replenishment even before a durable refill_generation opens.
+        if recommendedAction == "refill" {
+            guard requestedDelta > 0,
+                  requestedDelta <= target
+            else {
+                return requestedDelta == 0 ? 0 : nil
+            }
+            return requestedDelta
         }
-        return requestedDelta
+        if signerRecoveryRequired || recommendedAction == "rotate_and_refill" {
+            return requestedDelta <= target ? requestedDelta : nil
+        }
+        return requestedDelta == 0 || remaining > lowWatermark ? 0 : nil
+    }
+
+    static func batchSize(for count: KeyPackagesCountPayload) -> Int? {
+        if let usableCount = count.usableCount, usableCount != count.remaining {
+            return nil
+        }
+        if let expiringCount = count.expiringCount, expiringCount < 0 {
+            return nil
+        }
+        if let expiryUnknownCount = count.expiryUnknownCount, expiryUnknownCount < 0 {
+            return nil
+        }
+        return batchSize(
+            remaining: count.effectiveUsableCount,
+            target: count.target,
+            lowWatermark: count.lowWatermark,
+            requestedDelta: count.requestedDelta,
+            refillGeneration: count.refillGeneration,
+            recommendedAction: count.recommendedAction,
+            signerRecoveryRequired: count.signerRecoveryRequired == true
+        )
+    }
+
+    /// Bounds server-advised `next_check_after_seconds` to `[60s, 3600s]`.
+    /// Returns `nil` for absent or non-positive values so legacy servers retain default behavior.
+    static func boundedNextCheckInterval(_ seconds: Int?) -> TimeInterval? {
+        guard let seconds, seconds > 0 else { return nil }
+        return min(maximumNextCheckInterval, max(minimumNextCheckInterval, TimeInterval(seconds)))
     }
 
     static func shouldReconcileHealthCheck(
@@ -1570,7 +1615,12 @@ class E2eRepository: EventsControllerDelegate {
             reconcileKeyPackageInventory(reason: "manual", trigger: "connection")
         } else if let event = event as? HealthCheckEvent {
             handleHealthCheckEvent(event)
-        } else if event is KeyPackageRefillEvent {
+        } else if let event = event as? KeyPackageRefillEvent {
+            if let currentDeviceId = mlsClient.currentDeviceId,
+               !currentDeviceId.isEmpty,
+               event.deviceId != currentDeviceId {
+                return
+            }
             reconcileKeyPackageInventory(reason: "manual", trigger: "demand")
         } else if let event = event as? MessageNewEvent {
             decryptNewMessageEventIfNeeded(
