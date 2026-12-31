@@ -32,6 +32,8 @@ struct ChannelEditDetailPayload: Encodable {
     var welcomeTargetUserIds: [String]?
     /// Whether MLS encryption is enabled for this channel.
     var mlsEnabled: Bool?
+    /// E2EE invite join mode (`"welcome"` or `"external_join"`, `B04`).
+    var e2eeInviteJoinMode: E2eeInviteJoinMode?
     /// Whether this topic is an independently gated topic (`B02-IOS-04`).
     var gate: Bool?
 
@@ -46,7 +48,8 @@ struct ChannelEditDetailPayload: Encodable {
         invites: Set<UserId>,
         coolDownDuration: Int?,
         filterWords: [String]?,
-        gate: Bool? = nil
+        gate: Bool? = nil,
+        e2eeInviteJoinMode: E2eeInviteJoinMode? = nil
     ) {
         id = cid.id
         self.cid = cid
@@ -61,6 +64,7 @@ struct ChannelEditDetailPayload: Encodable {
         self.coolDownDuration = coolDownDuration
         self.filterWords = filterWords
         self.gate = gate
+        self.e2eeInviteJoinMode = e2eeInviteJoinMode
     }
 
     init(
@@ -74,7 +78,8 @@ struct ChannelEditDetailPayload: Encodable {
         invites: Set<UserId> = [],
         coolDownDuration: Int? = nil,
         filterWords: [String]? = nil,
-        gate: Bool? = nil
+        gate: Bool? = nil,
+        e2eeInviteJoinMode: E2eeInviteJoinMode? = nil
     ) {
         id = nil
         self.cid = nil
@@ -89,6 +94,7 @@ struct ChannelEditDetailPayload: Encodable {
         self.coolDownDuration = coolDownDuration
         self.filterWords = filterWords
         self.gate = gate
+        self.e2eeInviteJoinMode = e2eeInviteJoinMode
     }
 
     func encode(to encoder: Encoder) throws {
@@ -121,6 +127,7 @@ struct ChannelEditDetailPayload: Encodable {
             try container.encode(welcomeTargetUserIds, forKey: .welcomeTargetUserIds)
         }
         try container.encodeIfPresent(mlsEnabled, forKey: .mlsEnabled)
+        try container.encodeIfPresent(e2eeInviteJoinMode, forKey: .e2eeInviteJoinMode)
         try container.encodeIfPresent(gate, forKey: .gate)
     }
 }

@@ -196,6 +196,17 @@ public struct Channel {
     public var mlsEnabled: Bool
     public var mlsEnabledAt: Date?
     public var mlsEpoch: Int
+    /// Whether this topic has its own isolated MLS group (`gate == true`).
+    public var gate: Bool
+    /// Invite admission mode for E2EE channels (`"welcome"` or `"external_join"`, `nil` on plaintext channels).
+    public var e2eeInviteJoinMode: E2eeInviteJoinMode?
+    /// Latest persisted authoritative MLS group generation from channel/accept metadata.
+    public var mlsGroupGeneration: UInt64?
+
+    /// Effective E2EE invite join mode (explicit setting when present, else channel-type default).
+    public var effectiveE2eeInviteJoinMode: E2eeInviteJoinMode {
+        E2eeInviteJoinModePolicy.effectiveMode(explicitMode: e2eeInviteJoinMode, channelType: type)
+    }
 
     // "Move to async?"
     @CoreDataLazy private var _topics: [Channel]?
@@ -260,6 +271,9 @@ public struct Channel {
         mlsEnabled: Bool = false,
         mlsEnabledAt: Date? = nil,
         mlsEpoch: Int = 0,
+        gate: Bool = false,
+        e2eeInviteJoinMode: E2eeInviteJoinMode? = nil,
+        mlsGroupGeneration: UInt64? = nil,
         lastMessageFromCurrentUser: @escaping (() -> ChatMessage?) = { nil },
         pinnedMessages: @escaping (() -> [ChatMessage]) = { [] },
         previewMessage: @escaping () -> ChatMessage?,
@@ -303,6 +317,9 @@ public struct Channel {
         self.mlsEnabled = mlsEnabled
         self.mlsEnabledAt = mlsEnabledAt
         self.mlsEpoch = mlsEpoch
+        self.gate = gate
+        self.e2eeInviteJoinMode = mlsEnabled ? e2eeInviteJoinMode : nil
+        self.mlsGroupGeneration = mlsEnabled ? mlsGroupGeneration : nil
         $_unreadCount = (unreadCount, underlyingContext)
         $_latestMessages = (latestMessages, underlyingContext)
         $_lastMessageFromCurrentUser = (lastMessageFromCurrentUser, underlyingContext)

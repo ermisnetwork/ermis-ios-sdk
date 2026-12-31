@@ -68,6 +68,8 @@ public extension EventType {
     static let channelTopicDisable: Self = "channel.topic.disabled"
     /// When a channel topic was created.
     static let channelTopicCreated: Self = "channel.topic.created"
+    /// When a channel topic was updated (`B04`).
+    static let channelTopicUpdated: Self = "channel.topic.updated"
     /// When a channel topic was closed.
     static let channelTopicClosed: Self = "channel.topic.closed"
     /// When a channel topic was reopened.
@@ -230,6 +232,7 @@ extension EventType {
         case .channelTopicEnable: return try ChannelTopicEnableEventDTO(from: response)
         case .channelTopicDisable: return try ChannelTopicDisableEventDTO(from: response)
         case .channelTopicCreated: return try ChannelTopicCreatedEventDTO(from: response)
+        case .channelTopicUpdated: return try ChannelTopicUpdatedEventDTO(from: response)
         case .channelTopicClosed: return try ChannelTopicClosedEventDTO(from: response)
         case .channelTopicReopen: return try ChannelTopicReopenedEventDTO(from: response)
         case .mlsProtocol: return try MLSEventDTO(from: response)

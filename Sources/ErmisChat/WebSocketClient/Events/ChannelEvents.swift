@@ -508,6 +508,53 @@ public struct ChannelTopicCreatedEvent: TopicSpecificEvent {
     public let createdAt: Date
 }
 
+class ChannelTopicUpdatedEventDTO: EventDTO {
+    let cid: ChannelId
+    let parentCid: ChannelId
+    let channelId: String
+    let channelType: ChannelType
+    let createdAt: Date
+    let user: UserPayload?
+    let channel: ChannelDetailPayload
+    let payload: EventPayload
+
+    init(from response: EventPayload) throws {
+        channel = try response.value(at: \.channel)
+        cid = (try? response.value(at: \.cid)) ?? channel.cid
+        parentCid = try response.value(at: \.parentCid)
+        channelId = (try? response.value(at: \.channelId)) ?? channel.cid.id
+        channelType = (try? response.value(at: \.channelType)) ?? channel.cid.type
+        createdAt = (try? response.value(at: \.createdAt)) ?? channel.updatedAt
+        user = try? response.value(at: \.user)
+        payload = response
+    }
+
+    func toDomainEvent(session: DatabaseSession) -> Event? {
+        guard let channelDTO = session.channel(cid: channel.cid) else { return nil }
+        let userDTO = user.flatMap { session.user(id: $0.id, projectId: cid.projectId) }
+        return try? ChannelTopicUpdatedEvent(
+            cid: cid,
+            parentCid: parentCid,
+            user: userDTO?.asModel(),
+            channelId: channelId,
+            channelType: channelType,
+            channel: channelDTO.asModel(),
+            createdAt: createdAt
+        )
+    }
+}
+
+/// Triggered when a channel topic is updated (`channel.topic.updated`, `B04`).
+public struct ChannelTopicUpdatedEvent: TopicSpecificEvent {
+    public let cid: ChannelId
+    public let parentCid: ChannelId
+    public let user: ChatUser?
+    public let channelId: String
+    public let channelType: ChannelType
+    public let channel: Channel
+    public let createdAt: Date
+}
+
 
 class ChannelTopicClosedEventDTO: TopicSpecificEvent {
     let cid: ChannelId

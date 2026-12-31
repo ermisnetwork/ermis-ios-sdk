@@ -68,6 +68,8 @@ public enum ChannelCodingKeys: String, CodingKey, CaseIterable {
     case mlsEnabledAt = "mls_enabled_at"
     case mlsEpoch = "mls_epoch"
     case e2eeGroupId = "e2ee_group_id"
+    case e2eeInviteJoinMode = "e2ee_invite_join_mode"
+    case e2ee
     case gate
     case commit
     case welcome

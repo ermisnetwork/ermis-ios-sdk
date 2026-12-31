@@ -659,13 +659,17 @@ enum E2eeKeyPackageRefillPolicy {
     static let maximumAttempts = 5
     static let retryBaseDelay: TimeInterval = 0.25
     static let cooldown: TimeInterval = 60
+    static let minimumNextCheckInterval: TimeInterval = 60
+    static let maximumNextCheckInterval: TimeInterval = 3600
 
     static func batchSize(
         remaining: Int,
         target: Int,
         lowWatermark: Int,
         requestedDelta: Int,
-        refillGeneration: Int?
+        refillGeneration: Int?,
+        recommendedAction: String? = nil,
+        signerRecoveryRequired: Bool = false
     ) -> Int? {
         guard remaining >= 0,
               (1...maximumTarget).contains(target),
@@ -675,15 +679,56 @@ enum E2eeKeyPackageRefillPolicy {
         else {
             return nil
         }
-        guard let refillGeneration, refillGeneration > 0 else {
-            return requestedDelta == 0 || remaining > lowWatermark ? 0 : nil
+        if let refillGeneration, refillGeneration > 0 {
+            guard requestedDelta > 0,
+                  requestedDelta <= target
+            else {
+                return requestedDelta == 0 ? 0 : nil
+            }
+            return requestedDelta
         }
-        guard requestedDelta > 0,
-              requestedDelta <= target
-        else {
-            return requestedDelta == 0 ? 0 : nil
+        // B05 #16: Honor server-advised proactive refill (`recommended_action == "refill"`)
+        // when expiring KPs warrant replenishment even before a durable refill_generation opens.
+        if recommendedAction == "refill" {
+            guard requestedDelta > 0,
+                  requestedDelta <= target
+            else {
+                return requestedDelta == 0 ? 0 : nil
+            }
+            return requestedDelta
         }
-        return requestedDelta
+        if signerRecoveryRequired || recommendedAction == "rotate_and_refill" {
+            return requestedDelta <= target ? requestedDelta : nil
+        }
+        return requestedDelta == 0 || remaining > lowWatermark ? 0 : nil
+    }
+
+    static func batchSize(for count: KeyPackagesCountPayload) -> Int? {
+        if let usableCount = count.usableCount, usableCount != count.remaining {
+            return nil
+        }
+        if let expiringCount = count.expiringCount, expiringCount < 0 {
+            return nil
+        }
+        if let expiryUnknownCount = count.expiryUnknownCount, expiryUnknownCount < 0 {
+            return nil
+        }
+        return batchSize(
+            remaining: count.effectiveUsableCount,
+            target: count.target,
+            lowWatermark: count.lowWatermark,
+            requestedDelta: count.requestedDelta,
+            refillGeneration: count.refillGeneration,
+            recommendedAction: count.recommendedAction,
+            signerRecoveryRequired: count.signerRecoveryRequired == true
+        )
+    }
+
+    /// Bounds server-advised `next_check_after_seconds` to `[60s, 3600s]`.
+    /// Returns `nil` for absent or non-positive values so legacy servers retain default behavior.
+    static func boundedNextCheckInterval(_ seconds: Int?) -> TimeInterval? {
+        guard let seconds, seconds > 0 else { return nil }
+        return min(maximumNextCheckInterval, max(minimumNextCheckInterval, TimeInterval(seconds)))
     }
 
     static func shouldReconcileHealthCheck(
@@ -1170,6 +1215,7 @@ class E2eRepository: EventsControllerDelegate {
     private let durableApplyLock = NSLock()
     private var blockedDurableScopes: Set<String> = []
     private var awaitingWelcomeSyncScopes: Set<String> = []
+    private var acceptedAuthoritativeGenerations: [String: UInt64] = [:]
     private var enqueuedDurableEvents: Set<String> = []
     private var scheduledDurableDrains: Set<String> = []
     /// Event-driven completion waiters fired (outside `durableApplyLock`, after `lease.release()`)
@@ -1312,9 +1358,115 @@ class E2eRepository: EventsControllerDelegate {
         enqueueGroupOperation(operation, cidString: cid.rawValue)
     }
 
+    func recordAuthoritativeGroupGeneration(_ generation: UInt64, for scopeCid: String) {
+        durableApplyLock.lock()
+        let existing = acceptedAuthoritativeGenerations[scopeCid] ?? 0
+        acceptedAuthoritativeGenerations[scopeCid] = max(existing, generation)
+        durableApplyLock.unlock()
+    }
+
+    func authoritativeGroupGeneration(for scopeCid: String) -> UInt64? {
+        durableApplyLock.lock()
+        defer { durableApplyLock.unlock() }
+        return acceptedAuthoritativeGenerations[scopeCid]
+    }
+
+    /// Persists the `AcceptInviteResponseBody` returned by `POST /invites/{type}/{id}/accept`
+    /// (`channel.e2ee_invite_join_mode`, `mls_enabled`, `mls_epoch`, `e2ee.group_generation`)
+    /// into Core Data and kicks off Welcome-first -> External Join reconciliation for E2EE channels.
+    ///
+    /// Shared by both `ChannelUpdater.acceptInvite` and `ErmisClient.acceptInvite`.
+    func completeAcceptInvite(
+        cid: ChannelId,
+        response: AcceptInviteResponseBody,
+        acceptToken: UUID,
+        completion: ((Error?) -> Void)? = nil
+    ) {
+        let authoritativeGen = response.effectiveGroupGeneration
+        let scopeCid = mlsGroupCid(for: cid).rawValue
+        if let authoritativeGen {
+            recordAuthoritativeGroupGeneration(authoritativeGen, for: scopeCid)
+        }
+
+        if let channelDetail = response.channel {
+            let currentUserId = mlsClient.userId
+            database.write({ session in
+                let dto = try session.saveChannel(payload: channelDetail, query: nil, cache: nil)
+                if channelDetail.mlsEnabled, let authoritativeGen {
+                    dto.mlsGroupGeneration = NSNumber(value: authoritativeGen)
+                }
+                let resolvedUserId = currentUserId ?? session.currentUser?.user(of: cid.projectId)?.userId
+                if let resolvedUserId,
+                   let memberPayload = channelDetail.members?.first(where: { $0.userId == resolvedUserId }) {
+                    let savedMember = try session.saveMember(
+                        payload: memberPayload,
+                        channelId: channelDetail.cid,
+                        query: nil,
+                        cache: nil
+                    )
+                    dto.membership = savedMember
+                    dto.members.insert(savedMember)
+                }
+            }, completion: { [weak self] _ in
+                guard let self else {
+                    completion?(nil)
+                    return
+                }
+                guard channelDetail.mlsEnabled else {
+                    self.cancelLocalInviteAccept(in: cid, token: acceptToken)
+                    completion?(nil)
+                    return
+                }
+                self.reconcileAcceptedMembership(
+                    in: cid,
+                    locallyAccepted: true,
+                    localAcceptToken: acceptToken,
+                    authoritativeGroupGeneration: authoritativeGen
+                )
+                completion?(nil)
+            })
+            return
+        }
+
+        // Backward-compatible path when an older server returns an empty `{}` or empty body.
+        var isMlsEnabled = false
+        database.viewContext.performAndWait {
+            if let dto = ChannelDTO.load(cid: cid, context: self.database.viewContext) {
+                isMlsEnabled = dto.mlsEnabled
+            }
+        }
+        if isMlsEnabled, let authoritativeGen {
+            database.write { session in
+                if let dto = session.channel(cid: cid) {
+                    dto.mlsGroupGeneration = NSNumber(value: authoritativeGen)
+                }
+            }
+        }
+        guard isMlsEnabled else {
+            cancelLocalInviteAccept(in: cid, token: acceptToken)
+            completion?(nil)
+            return
+        }
+        reconcileAcceptedMembership(
+            in: cid,
+            locallyAccepted: true,
+            localAcceptToken: acceptToken,
+            authoritativeGroupGeneration: authoritativeGen
+        )
+        completion?(nil)
+    }
+
     /// Also used by local accept when realtime delivery is missing or arrives later.
-    func reconcileAcceptedMembership(in cid: ChannelId, locallyAccepted: Bool = false, localAcceptToken: UUID? = nil) {
+    func reconcileAcceptedMembership(
+        in cid: ChannelId,
+        locallyAccepted: Bool = false,
+        localAcceptToken: UUID? = nil,
+        authoritativeGroupGeneration: UInt64? = nil
+    ) {
         let scope = mlsGroupCid(for: cid)
+        if let authoritativeGroupGeneration {
+            recordAuthoritativeGroupGeneration(authoritativeGroupGeneration, for: scope.rawValue)
+        }
         if locallyAccepted {
             if bootstrapQueue.ownsForegroundInvitation(scope) {
                 return
@@ -1463,7 +1615,12 @@ class E2eRepository: EventsControllerDelegate {
             reconcileKeyPackageInventory(reason: "manual", trigger: "connection")
         } else if let event = event as? HealthCheckEvent {
             handleHealthCheckEvent(event)
-        } else if event is KeyPackageRefillEvent {
+        } else if let event = event as? KeyPackageRefillEvent {
+            if let currentDeviceId = mlsClient.currentDeviceId,
+               !currentDeviceId.isEmpty,
+               event.deviceId != currentDeviceId {
+                return
+            }
             reconcileKeyPackageInventory(reason: "manual", trigger: "demand")
         } else if let event = event as? MessageNewEvent {
             decryptNewMessageEventIfNeeded(
@@ -2655,6 +2812,14 @@ class E2eRepository: EventsControllerDelegate {
     }
 
     private func clearRealtimeState(forCids cids: Set<String>, scope: String?) {
+        durableApplyLock.lock()
+        for rawCid in cids {
+            acceptedAuthoritativeGenerations.removeValue(forKey: rawCid)
+        }
+        if let scope {
+            acceptedAuthoritativeGenerations.removeValue(forKey: scope)
+        }
+        durableApplyLock.unlock()
         syncLock.lock()
         for rawCid in cids {
             realtimeContiguousMsgSeqByCid.removeValue(forKey: rawCid)
@@ -3682,20 +3847,37 @@ class E2eRepository: EventsControllerDelegate {
 
     private func welcomeAdmission(in cid: ChannelId, accountId: String, eventDate: Date,
                                   generation: Int, epoch: Int) -> WelcomeAdmission {
-        let (admission, olderBinding): (WelcomeAdmission, Bool) = e2eReadContext.performAndWait {
-            guard let channel = ChannelDTO.load(cid: cid, context: e2eReadContext) else { return (.waiting, false) }
-            if channel.deletedAt != nil { return (.obsolete, false) }
-            guard let member = channel.membership, member.user.userId == accountId else { return (.waiting, false) }
+        let inMemoryAuthoritativeGen = authoritativeGroupGeneration(for: cid.rawValue)
+        let (admission, olderBinding, persistedAuthoritativeGen): (WelcomeAdmission, Bool, UInt64?) = e2eReadContext.performAndWait {
+            guard let channel = ChannelDTO.load(cid: cid, context: e2eReadContext) else { return (.waiting, false, nil) }
+            if channel.deletedAt != nil { return (.obsolete, false, nil) }
+            let storedGen = channel.mlsGroupGeneration?.uint64Value
+            guard let member = channel.membership, member.user.userId == accountId else { return (.waiting, false, storedGen) }
             let invitationAt = member.memberCreatedAt?.bridgeDate
             // Match Bellboy's membership lookback for a Welcome persisted in the same timestamp bucket.
             if let invitationAt, eventDate < invitationAt.addingTimeInterval(-0.001) {
-                return (.obsolete, false)
+                return (.obsolete, false, storedGen)
             }
-            guard member.isJoined, !member.isBanned, !member.isBlocked else { return (.waiting, false) }
+            guard member.isJoined, !member.isBanned, !member.isBlocked else { return (.waiting, false, storedGen) }
             let olderBinding = invitationAt.map { invitationAt in
                 channel.mlsGroupJoinedAt.map { $0.bridgeDate < invitationAt } ?? false
             } ?? false
-            return (.admitted, olderBinding)
+            return (.admitted, olderBinding, storedGen)
+        }
+        if admission == .admitted {
+            let requiredGen: UInt64? = {
+                switch (inMemoryAuthoritativeGen, persistedAuthoritativeGen) {
+                case let (a?, b?): return max(a, b)
+                case let (a?, nil): return a
+                case let (nil, b?): return b
+                case (nil, nil): return nil
+                }
+            }()
+            if let requiredGen, generation < 0 || UInt64(generation) < requiredGen {
+                // Stale Welcome from an earlier MLS group generation: discard so accept/bootstrap
+                // falls through to External Join at the authoritative generation (`B04`).
+                return .obsolete
+            }
         }
         if olderBinding, generation == 0,
            let local = try? mlsClient.loadGroup(with: cid.rawValue),
@@ -4415,16 +4597,19 @@ class E2eRepository: EventsControllerDelegate {
                     self.finishBootstrap(cid: cid, state: .infrastructureRetryable)
                     return
                 }
+                if state.groupGeneration >= 0 {
+                    self.recordAuthoritativeGroupGeneration(UInt64(state.groupGeneration), for: cid.rawValue)
+                }
                 if state.requiresAuthoritativeJoin(
                     installedGeneration: localGeneration,
                     groupLoaded: self.mlsClient.isGroupLoaded(cid: cid.rawValue)
                 ) {
-                    // An offline reset recipient may already have a durable Welcome.
-                    // Reconcile an existing candidate first; otherwise drain that Welcome
-                    // before constructing a competing external commit.
-                    if self.mlsClient.loadPendingGenerationJoin(cid: cid.rawValue) != nil {
-                        self.externalJoinAuthoritativeGeneration(cid: cid, trace: trace)
-                    } else {
+                    // An offline reset or accepted-invite recipient may already have a valid
+                    // Welcome matching `state.groupGeneration`. Reconcile an existing pending
+                    // candidate first; otherwise fetch & drain Welcomes matching the authoritative
+                    // generation before falling back to External Join (`B04`).
+                    let finalizeAuthoritativeJoin: () -> Void = { [weak self] in
+                        guard let self, self.isRebootstrapPrincipalActive(principal) else { return }
                         self.afterBootstrapDurableTurns(cid) { [weak self] in
                             guard let self, self.isRebootstrapPrincipalActive(principal) else { return }
                             let marker = self.mlsClient.loadGenerationMarker(cid: cid.rawValue)
@@ -4437,6 +4622,21 @@ class E2eRepository: EventsControllerDelegate {
                                 self.externalJoinAuthoritativeGeneration(cid: cid, trace: trace)
                             }
                         }
+                    }
+                    if self.mlsClient.loadPendingGenerationJoin(cid: cid.rawValue) != nil {
+                        self.externalJoinAuthoritativeGeneration(cid: cid, trace: trace)
+                    } else if let ownerUser,
+                              !self.mlsClient.isGroupLoaded(cid: cid.rawValue),
+                              (self.bootstrapQueue.needsInvitationSync(cid)
+                                || self.membershipMayHaveBeenAcceptedOffline(cid, accountId: ownerUser)) {
+                        self.bootstrapQueue.requireInvitationSync(cid)
+                        self.fetchInvitationWelcomeBeforeAdmission(
+                            cid: cid,
+                            trace: trace,
+                            onSynced: finalizeAuthoritativeJoin
+                        )
+                    } else {
+                        finalizeAuthoritativeJoin()
                     }
                     return
                 }
@@ -4627,7 +4827,11 @@ class E2eRepository: EventsControllerDelegate {
         }
     }
 
-    private func fetchInvitationWelcomeBeforeAdmission(cid: ChannelId, trace: E2eeJoinTrace.Context) {
+    private func fetchInvitationWelcomeBeforeAdmission(
+        cid: ChannelId,
+        trace: E2eeJoinTrace.Context,
+        onSynced: (() -> Void)? = nil
+    ) {
         let owner = sessionProgress.owner
         let scope = cid.rawValue
         let scopes: Set<String> = [scope]
@@ -4649,7 +4853,11 @@ class E2eRepository: EventsControllerDelegate {
                 return
             }
             self.bootstrapQueue.completeInvitationSync(cid)
-            self.continueBootstrapAfterGenerationDiscovery(cid: cid, trace: trace, invitationSyncCompleted: true)
+            if let onSynced {
+                onSynced()
+            } else {
+                self.continueBootstrapAfterGenerationDiscovery(cid: cid, trace: trace, invitationSyncCompleted: true)
+            }
         }
     }
 
@@ -11401,7 +11609,8 @@ class E2eRepository: EventsControllerDelegate {
         ghosts: [String],
         keyPackages: [KeyPackage],
         kpScopeKey: String? = nil,
-        kpIdempotencyKey: String? = nil
+        kpIdempotencyKey: String? = nil,
+        noPending: Bool = false
     ) throws {
         try performMlsMutation(cidString: cid.rawValue) {
             let store = try self.mlsClient.membershipMutationStore()
@@ -11414,7 +11623,8 @@ class E2eRepository: EventsControllerDelegate {
                 targets: targets.sorted(), ghosts: ghosts.sorted(), groupId: group.groupId(), commit: bundle.0.commit,
                 welcome: bundle.0.welcome ?? Data(), ratchetTree: bundle.1.toBytes(),
                 groupInfo: try self.requireMembershipGroupInfo(bundle.0), epoch: bundle.2,
-                kpScopeKey: kpScopeKey, kpIdempotencyKey: kpIdempotencyKey)
+                kpScopeKey: kpScopeKey, kpIdempotencyKey: kpIdempotencyKey,
+                noPending: noPending ? true : nil)
             try store.save(record)
             try store.finishIntent(cid: cid.rawValue)
             self.traceMembershipMutation(record, stage: "created")
@@ -11595,8 +11805,8 @@ class E2eRepository: EventsControllerDelegate {
         if record.action == "add" {
             let body = AddMembersRequestBody(addMembers: record.targets, commit: record.commit, welcome: record.welcome,
                 ratchetTree: record.ratchetTree, epoch: record.epoch, groupInfo: record.groupInfo,
-                groupGeneration: generation, groupId: wireGroupId)
-            endpoint = .addMembers(cid: cid, userIds: Set(record.targets), mlsBody: body)
+                groupGeneration: generation, groupId: wireGroupId, noPending: record.noPending)
+            endpoint = .addMembers(cid: cid, userIds: Set(record.targets), mlsBody: body, noPending: record.noPending == true)
         } else if record.action == "ban" {
             let body = BanMembersRequestBody(banMembers: record.targets, commit: record.commit,
                 epoch: record.epoch, groupInfo: record.groupInfo,
@@ -13704,6 +13914,7 @@ class E2eRepository: EventsControllerDelegate {
         durableApplyLock.lock()
         blockedDurableScopes.removeAll()
         awaitingWelcomeSyncScopes.removeAll()
+        acceptedAuthoritativeGenerations.removeAll()
         enqueuedDurableEvents.removeAll()
         scheduledDurableDrains.removeAll()
         durableDrainWaiters.removeAll()

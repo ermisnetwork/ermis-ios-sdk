@@ -109,6 +109,29 @@ public struct ErmisClientConfig {
     public let apiKey: APIKey
     public var isErmis: Bool = false
 
+    /// Explicit host application semantic version (`X-Ermis-Client-Version`).
+    /// When `nil`, defaults safely from `Bundle.main`'s `CFBundleShortVersionString`.
+    /// Never substituted with `sdkVersion`.
+    public var clientVersion: String?
+
+    /// Explicit host application positive numeric build (`X-Ermis-Client-Build`, `UInt64 > 0`).
+    /// When `nil`, defaults safely from `Bundle.main`'s `CFBundleVersion` when it parses as a positive integer.
+    /// Never substituted with `sdkVersion`.
+    public var clientBuild: UInt64?
+
+    /// SDK library version sent via `X-Ermis-Sdk-Version`, kept strictly separate from host app version/build.
+    public var sdkVersion: String = ErmisClientVersionMetadata.defaultSdkVersion
+
+    /// Resolved client/SDK version metadata sent in Ermis HTTP request headers (`B05B`).
+    public var resolvedClientVersionMetadata: ErmisClientVersionMetadata {
+        ErmisClientVersionMetadata.resolve(
+            explicitClientVersion: clientVersion,
+            explicitClientBuild: clientBuild,
+            explicitSdkVersion: sdkVersion,
+            infoDictionary: Bundle.main.infoDictionary
+        )
+    }
+
     /// Independent, fail-closed controls for staged MLS replay, fallback, and repair rollout.
     public var e2eeMlsRolloutControls = E2eeMlsRolloutControls()
 

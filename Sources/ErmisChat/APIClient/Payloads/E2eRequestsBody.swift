@@ -317,6 +317,8 @@ public struct AddMembersRequestBody: Encodable {
     public let groupGeneration: Int?
     /// Authoritative MLS GroupId bytes when `groupGeneration > 0`.
     public let groupId: [UInt8]?
+    /// When `true`, admin directly adds members as active without pending invitation (`B04`).
+    public let noPending: Bool?
 
     public init(
         addMembers: [String],
@@ -326,7 +328,8 @@ public struct AddMembersRequestBody: Encodable {
         epoch: Int,
         groupInfo: Data,
         groupGeneration: Int? = nil,
-        groupId: Data? = nil
+        groupId: Data? = nil,
+        noPending: Bool? = nil
     ) {
         self.addMembers = addMembers
         self.commit = commit.uint8Array
@@ -336,6 +339,7 @@ public struct AddMembersRequestBody: Encodable {
         self.groupInfo = groupInfo.uint8Array
         self.groupGeneration = groupGeneration
         self.groupId = groupId?.uint8Array
+        self.noPending = noPending
     }
 
     enum CodingKeys: String, CodingKey {
@@ -347,6 +351,7 @@ public struct AddMembersRequestBody: Encodable {
         case groupInfo = "group_info"
         case groupGeneration = "group_generation"
         case groupId = "group_id"
+        case noPending = "no_pending"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -360,6 +365,9 @@ public struct AddMembersRequestBody: Encodable {
         try container.encodeIfPresent(groupGeneration, forKey: .groupGeneration)
         if let groupId {
             try container.encodeE2eeBytes(groupId, forKey: .groupId)
+        }
+        if noPending == true {
+            try container.encode(true, forKey: .noPending)
         }
     }
 }
@@ -474,7 +482,9 @@ public struct LeaveChannelRequestBody: Encodable {
 
 
 public struct EnableEncryptionRequestBody: Encodable {
-    public let commit: [UInt8]
+    /// Optional legacy TLS-serialized commit bytes. Omitted (`nil`) on B05+ bootstrap requests (`#6`)
+    /// because Bellboy never broadcasts bootstrap commits (creator merges locally in OpenMLS).
+    public let commit: [UInt8]?
     public let welcome: [UInt8]
     public let ratchetTree: [UInt8]
     public let epoch: Int
@@ -482,14 +492,14 @@ public struct EnableEncryptionRequestBody: Encodable {
     public let welcomeTargetUserIds: [String]?
 
     public init(
-        commit: Data,
+        commit: Data? = nil,
         welcome: Data,
         ratchetTree: Data,
         epoch: Int,
         groupInfo: Data,
         welcomeTargetUserIds: [String]? = nil
     ) {
-        self.commit = commit.uint8Array
+        self.commit = commit?.uint8Array
         self.welcome = welcome.uint8Array
         self.ratchetTree = ratchetTree.uint8Array
         self.epoch = epoch
@@ -508,7 +518,7 @@ public struct EnableEncryptionRequestBody: Encodable {
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encodeE2eeBytes(self.commit, forKey: .commit)
+        try container.encodeE2eeBytesIfPresent(self.commit, forKey: .commit)
         if !self.welcome.isEmpty {
             try container.encodeE2eeBytes(self.welcome, forKey: .welcome)
             if let targets = self.welcomeTargetUserIds {

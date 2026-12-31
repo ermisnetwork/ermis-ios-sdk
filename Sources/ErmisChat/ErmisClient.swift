@@ -3,6 +3,7 @@
 //
 
 import AVFoundation
+import Combine
 import CoreData
 import CryptoKit
 import Foundation
@@ -1849,34 +1850,75 @@ public class ErmisClient {
         }
         return result
     }
+    // MARK: - Server Capabilities & Client Version Update Policy
+
+    /// Returns the most recently cached server capabilities payload, if discovered in this session.
+    public var cachedServerCapabilities: ServerCapabilitiesPayload? {
+        apiClient.cachedServerCapabilities
+    }
+
+    /// Most recently evaluated client update policy from `GET /v1/capabilities` or `HTTP 426`.
+    public var currentClientUpdatePolicy: ClientUpdatePolicy? {
+        apiClient.currentClientUpdatePolicy
+    }
+
+    /// Combine publisher emitting typed client update policy transitions without presenting any SDK UI.
+    public var clientUpdatePolicyPublisher: AnyPublisher<ClientUpdatePolicy?, Never> {
+        apiClient.clientUpdatePolicyPublisher
+    }
+
+    /// Convenience callback for non-Combine host apps invoked whenever the evaluated `ClientUpdatePolicy` changes.
+    public var onClientUpdatePolicyChanged: ((ClientUpdatePolicy?) -> Void)? {
+        get { apiClient.onClientUpdatePolicyChanged }
+        set { apiClient.onClientUpdatePolicyChanged = newValue }
+    }
+
+    /// Registers an additional observer closure for `ClientUpdatePolicy` updates and returns a cancellable token.
+    ///
+    /// - Parameters:
+    ///   - deliverCurrent: When `true` and a non-nil policy is already known, invokes `handler` immediately.
+    ///   - handler: Closure called whenever the evaluated policy changes.
+    @discardableResult
+    public func addClientUpdatePolicyObserver(
+        deliverCurrent: Bool = true,
+        _ handler: @escaping (ClientUpdatePolicy?) -> Void
+    ) -> ClientUpdatePolicyObservationToken {
+        apiClient.addClientUpdatePolicyObserver(deliverCurrent: deliverCurrent, handler)
+    }
+
+    /// Fetches (or returns cached) public server capabilities from `GET /v1/capabilities`.
+    /// Defaults conservatively to `.fallback` (all feature flags `false`) on 404, missing fields, or errors.
+    public func fetchServerCapabilities(
+        forceRefresh: Bool = false,
+        completion: @escaping (ServerCapabilitiesPayload) -> Void
+    ) {
+        apiClient.fetchServerCapabilities(forceRefresh: forceRefresh) { capabilities in
+            DispatchQueue.main.async {
+                completion(capabilities)
+            }
+        }
+    }
+
     // MARK: - Invite
     public func acceptInvite(cid: ChannelId, completion: @escaping ((Error?) -> Void)) {
         let acceptToken = e2eRepository.beginLocalInviteAccept(in: cid)
-        apiClient.request(endpoint: .acceptInvite(cid: cid)) { [weak self] result in
+        apiClient.request(endpoint: .acceptInvite(cid: cid)) { [weak self] (result: Result<AcceptInviteResponseBody, Error>) in
             guard let self else {
                 completion(result.error)
                 return
             }
-            guard result.error == nil else {
+            switch result {
+            case .failure(let error):
                 self.e2eRepository.cancelLocalInviteAccept(in: cid, token: acceptToken)
-                completion(result.error)
-                return
+                completion(error)
+            case .success(let response):
+                self.e2eRepository.completeAcceptInvite(
+                    cid: cid,
+                    response: response,
+                    acceptToken: acceptToken,
+                    completion: completion
+                )
             }
-            // Reconcile server membership before the ordered MLS bootstrap; do not
-            // depend on this device receiving its own accept notification.
-            var isMlsEnabled = false
-            self.databaseContainer.viewContext.performAndWait {
-                if let dto = ChannelDTO.load(cid: cid, context: self.databaseContainer.viewContext) {
-                    isMlsEnabled = dto.mlsEnabled
-                }
-            }
-            guard isMlsEnabled else {
-                self.e2eRepository.cancelLocalInviteAccept(in: cid, token: acceptToken)
-                completion(nil)
-                return
-            }
-            self.e2eRepository.reconcileAcceptedMembership(in: cid, locallyAccepted: true, localAcceptToken: acceptToken)
-            completion(result.error)
         }
     }
 
