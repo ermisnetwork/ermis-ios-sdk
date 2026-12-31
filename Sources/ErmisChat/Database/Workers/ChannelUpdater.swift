@@ -459,7 +459,9 @@ class ChannelUpdater: Worker {
 
                         var updatedQuery = baseQuery
                         updatedQuery.channelPayload?.cid = cid
-                        updatedQuery.channelPayload?.commit = prepared.commitBundle.commit.uint8Array
+                        // #6: Omit redundant bootstrap `commit` on create channel & gated topic bootstrap;
+                        // creator retains & merges its local OpenMLS pending commit via `installAcceptedBootstrapCommit`.
+                        updatedQuery.channelPayload?.commit = nil
                         updatedQuery.channelPayload?.welcome = prepared.commitBundle.welcome.flatMap {
                             $0.isEmpty ? nil : $0.uint8Array
                         }
@@ -2324,8 +2326,10 @@ class ChannelUpdater: Worker {
                     expectedDeviceId: bootstrapScope.deviceId,
                     verifyOwnership: isStillOwned
                 )
+                // #6: Omit redundant bootstrap `commit` on enableEncryption;
+                // creator retains & merges its local OpenMLS pending commit via `installAcceptedBootstrapCommit`.
                 let body = EnableEncryptionRequestBody(
-                    commit: prepared.commitBundle.commit,
+                    commit: nil,
                     welcome: prepared.commitBundle.welcome ?? Data(),
                     ratchetTree: prepared.ratchetTreeBytes,
                     epoch: prepared.epoch,

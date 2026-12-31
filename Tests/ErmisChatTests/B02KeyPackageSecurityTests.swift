@@ -2240,7 +2240,8 @@ final class B02KeyPackageSecurityTests: XCTestCase {
         }
         wait(for: [expTimeout], timeout: 5)
         let originalSubmittedQuery = try XCTUnwrap(h1.api.createChannelQueries.first)
-        let originalCommit = try XCTUnwrap(originalSubmittedQuery.channelPayload?.commit)
+        XCTAssertNil(originalSubmittedQuery.channelPayload?.commit, "B05 #6: bootstrap commit must be omitted on createChannel")
+        let originalRatchetTree = try XCTUnwrap(originalSubmittedQuery.channelPayload?.ratchetTree)
         let originalGi = try XCTUnwrap(originalSubmittedQuery.channelPayload?.groupInfo)
 
         // Simulate app restart!
@@ -2283,7 +2284,8 @@ final class B02KeyPackageSecurityTests: XCTestCase {
         wait(for: [expIdentical], timeout: 5)
         XCTAssertEqual(h2.api.consumeBatchBodies.count, 0, "Identical retry MUST consume 0 additional KPs")
         XCTAssertEqual(h2.api.createChannelQueries.count, 1)
-        XCTAssertEqual(h2.api.createChannelQueries[0].channelPayload?.commit, originalCommit, "Identical retry MUST preserve exact commit bytes")
+        XCTAssertNil(h2.api.createChannelQueries[0].channelPayload?.commit, "B05 #6: identical retry must also omit bootstrap commit")
+        XCTAssertEqual(h2.api.createChannelQueries[0].channelPayload?.ratchetTree, originalRatchetTree, "Identical retry MUST preserve exact ratchetTree bytes")
         XCTAssertEqual(h2.api.createChannelQueries[0].channelPayload?.groupInfo, originalGi, "Identical retry MUST preserve exact GroupInfo bytes")
         XCTAssertEqual(try h2.client.loadGroup(with: teamCid.rawValue).epoch(), 1)
     }

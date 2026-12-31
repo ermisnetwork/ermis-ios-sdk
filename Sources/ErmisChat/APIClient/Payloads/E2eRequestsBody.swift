@@ -482,7 +482,9 @@ public struct LeaveChannelRequestBody: Encodable {
 
 
 public struct EnableEncryptionRequestBody: Encodable {
-    public let commit: [UInt8]
+    /// Optional legacy TLS-serialized commit bytes. Omitted (`nil`) on B05+ bootstrap requests (`#6`)
+    /// because Bellboy never broadcasts bootstrap commits (creator merges locally in OpenMLS).
+    public let commit: [UInt8]?
     public let welcome: [UInt8]
     public let ratchetTree: [UInt8]
     public let epoch: Int
@@ -490,14 +492,14 @@ public struct EnableEncryptionRequestBody: Encodable {
     public let welcomeTargetUserIds: [String]?
 
     public init(
-        commit: Data,
+        commit: Data? = nil,
         welcome: Data,
         ratchetTree: Data,
         epoch: Int,
         groupInfo: Data,
         welcomeTargetUserIds: [String]? = nil
     ) {
-        self.commit = commit.uint8Array
+        self.commit = commit?.uint8Array
         self.welcome = welcome.uint8Array
         self.ratchetTree = ratchetTree.uint8Array
         self.epoch = epoch
@@ -516,7 +518,7 @@ public struct EnableEncryptionRequestBody: Encodable {
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encodeE2eeBytes(self.commit, forKey: .commit)
+        try container.encodeE2eeBytesIfPresent(self.commit, forKey: .commit)
         if !self.welcome.isEmpty {
             try container.encodeE2eeBytes(self.welcome, forKey: .welcome)
             if let targets = self.welcomeTargetUserIds {

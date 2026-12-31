@@ -56,23 +56,102 @@ public class UploadKeyPackagesPayload: Decodable {
     }
 }
 
-/// Response payload for remaining KeyPackages count.
+/// Response payload for remaining KeyPackages count (`GET /v1/e2ee/key_packages/count`).
+///
+/// Legacy fields (`remaining`, `target`, `low_watermark`, `requested_delta`, `refill_generation`,
+/// `signer_recovery_required`) are always preserved. Additive v2 owner health inventory fields
+/// (`usable_count`, `expiring_count`, `expiry_unknown_count`, `earliest_expiry_at`, `pool_status`,
+/// `recommended_action`, `next_check_after_seconds`) decode tolerantly so old Bellboy servers
+/// continue working without error (`B05 #16`).
 public class KeyPackagesCountPayload: Decodable {
     /// Number of remaining KeyPackages available for the current device.
     public let remaining: Int
+    /// Additive v2: usable KeyPackage count for the current device (equals `remaining` on v2 Bellboy).
+    public let usableCount: Int?
+    /// Additive v2: non-consumed valid KeyPackages nearing expiry (`now < not_after < usable_after`).
+    public let expiringCount: Int?
+    /// Additive v2: non-consumed KeyPackages with `metadata_status = 'expiry_unknown'`.
+    public let expiryUnknownCount: Int?
+    /// Additive v2: earliest RFC3339 UTC expiry timestamp across the usable pool (`nil` when empty or legacy).
+    public let earliestExpiryAt: String?
     public let target: Int
     public let lowWatermark: Int
     public let signerRecoveryRequired: Bool?
     public let requestedDelta: Int
     public let refillGeneration: Int?
+    /// Additive v2: `"healthy" | "low" | "critical" | "recovery_required"`.
+    public let poolStatus: String?
+    /// Additive v2: `"none" | "refill" | "rotate_and_refill"`.
+    public let recommendedAction: String?
+    /// Additive v2: server-advised continuation interval in seconds until the next health check.
+    public let nextCheckAfterSeconds: Int?
+
+    /// Authoritative usable KeyPackage count, preferring v2 `usable_count` when present.
+    public var effectiveUsableCount: Int {
+        usableCount ?? remaining
+    }
+
+    public init(
+        remaining: Int,
+        usableCount: Int? = nil,
+        expiringCount: Int? = nil,
+        expiryUnknownCount: Int? = nil,
+        earliestExpiryAt: String? = nil,
+        target: Int,
+        lowWatermark: Int,
+        signerRecoveryRequired: Bool? = nil,
+        requestedDelta: Int,
+        refillGeneration: Int? = nil,
+        poolStatus: String? = nil,
+        recommendedAction: String? = nil,
+        nextCheckAfterSeconds: Int? = nil
+    ) {
+        self.remaining = remaining
+        self.usableCount = usableCount
+        self.expiringCount = expiringCount
+        self.expiryUnknownCount = expiryUnknownCount
+        self.earliestExpiryAt = earliestExpiryAt
+        self.target = target
+        self.lowWatermark = lowWatermark
+        self.signerRecoveryRequired = signerRecoveryRequired
+        self.requestedDelta = requestedDelta
+        self.refillGeneration = refillGeneration
+        self.poolStatus = poolStatus
+        self.recommendedAction = recommendedAction
+        self.nextCheckAfterSeconds = nextCheckAfterSeconds
+    }
 
     enum CodingKeys: String, CodingKey {
         case remaining
+        case usableCount = "usable_count"
+        case expiringCount = "expiring_count"
+        case expiryUnknownCount = "expiry_unknown_count"
+        case earliestExpiryAt = "earliest_expiry_at"
         case target
         case lowWatermark = "low_watermark"
         case signerRecoveryRequired = "signer_recovery_required"
         case requestedDelta = "requested_delta"
         case refillGeneration = "refill_generation"
+        case poolStatus = "pool_status"
+        case recommendedAction = "recommended_action"
+        case nextCheckAfterSeconds = "next_check_after_seconds"
+    }
+
+    public required init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        remaining = try container.decode(Int.self, forKey: .remaining)
+        usableCount = try container.decodeIfPresent(Int.self, forKey: .usableCount)
+        expiringCount = try container.decodeIfPresent(Int.self, forKey: .expiringCount)
+        expiryUnknownCount = try container.decodeIfPresent(Int.self, forKey: .expiryUnknownCount)
+        earliestExpiryAt = try container.decodeIfPresent(String.self, forKey: .earliestExpiryAt)
+        target = try container.decode(Int.self, forKey: .target)
+        lowWatermark = try container.decode(Int.self, forKey: .lowWatermark)
+        signerRecoveryRequired = try container.decodeIfPresent(Bool.self, forKey: .signerRecoveryRequired)
+        requestedDelta = try container.decode(Int.self, forKey: .requestedDelta)
+        refillGeneration = try container.decodeIfPresent(Int.self, forKey: .refillGeneration)
+        poolStatus = try container.decodeIfPresent(String.self, forKey: .poolStatus)
+        recommendedAction = try container.decodeIfPresent(String.self, forKey: .recommendedAction)
+        nextCheckAfterSeconds = try container.decodeIfPresent(Int.self, forKey: .nextCheckAfterSeconds)
     }
 }
 

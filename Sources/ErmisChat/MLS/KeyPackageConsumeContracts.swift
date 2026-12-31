@@ -565,7 +565,8 @@ public final class MlsBootstrapOperationCoordinator {
                     gate: gate
                 )
             }
-            detail.commit = commit
+            // #6: Omit redundant bootstrap `commit` even when replaying pre-B05 persisted records.
+            detail.commit = nil
             detail.welcome = welcome
             detail.epoch = epoch
             detail.ratchetTree = ratchetTree
@@ -584,7 +585,7 @@ public final class MlsBootstrapOperationCoordinator {
     }
 
     public struct PersistedEnablePayload: Codable, Equatable {
-        public let commit: [UInt8]
+        public let commit: [UInt8]?
         public let welcome: [UInt8]
         public let ratchetTree: [UInt8]
         public let epoch: Int
@@ -601,8 +602,9 @@ public final class MlsBootstrapOperationCoordinator {
         }
 
         func toRequestBody() -> EnableEncryptionRequestBody {
+            // #6: Omit redundant bootstrap `commit` even when replaying pre-B05 persisted records.
             EnableEncryptionRequestBody(
-                commit: Data(commit),
+                commit: nil,
                 welcome: Data(welcome),
                 ratchetTree: Data(ratchetTree),
                 epoch: epoch,

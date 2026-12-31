@@ -268,7 +268,7 @@ final class E2eeOptionB2DeferredJoinTests: XCTestCase {
         XCTAssertEqual(dataObj["mls_enabled"] as? Bool, true)
         XCTAssertEqual(dataObj["epoch"] as? Int, 0)
         XCTAssertNil(dataObj["welcome"], "welcome must be omitted on solo 0-KP createChannel")
-        XCTAssertNotNil(dataObj["commit"], "solo self-update commit must be present")
+        XCTAssertNil(dataObj["commit"], "B05 #6: bootstrap commit must be omitted on createChannel")
         XCTAssertNotNil(dataObj["ratchet_tree"], "ratchet_tree must be present for External Join")
         XCTAssertNotNil(dataObj["group_info"], "group_info must be present for External Join")
         let members = Set((dataObj["members"] as? [String]) ?? [])
