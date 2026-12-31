@@ -58,6 +58,15 @@ struct DefaultRequestDecoder: RequestDecoder {
             throw MlsKeyPackageUploadRejection(batchId: batchId)
         }
 
+        if httpResponse.statusCode == 426,
+           let upgradePayload = ClientUpgradeRequiredPayload.decodeIfMatching(from: data) {
+            log.warning(
+                "[API_REQUEST] state=client_upgrade_required http_status=426 action=\(upgradePayload.updateAction.logToken)",
+                subsystems: .httpRequests
+            )
+            throw ClientError.ClientUpgradeRequired(payload: upgradePayload)
+        }
+
         // Handler ermis api error.
         // B02-IOS-01: On HTTP 2xx responses, ONLY treat a decoded `ErmisErrorPayload` as an error
         // when it carries an explicit `ermis_code` discriminator so valid 200 MLS generation,

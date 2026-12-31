@@ -3,6 +3,7 @@
 //
 
 import AVFoundation
+import Combine
 import CoreData
 import CryptoKit
 import Foundation
@@ -1864,11 +1865,40 @@ public class ErmisClient {
         }
         return result
     }
-    // MARK: - Server Capabilities
+    // MARK: - Server Capabilities & Client Version Update Policy
 
     /// Returns the most recently cached server capabilities payload, if discovered in this session.
     public var cachedServerCapabilities: ServerCapabilitiesPayload? {
         apiClient.cachedServerCapabilities
+    }
+
+    /// Most recently evaluated client update policy from `GET /v1/capabilities` or `HTTP 426`.
+    public var currentClientUpdatePolicy: ClientUpdatePolicy? {
+        apiClient.currentClientUpdatePolicy
+    }
+
+    /// Combine publisher emitting typed client update policy transitions without presenting any SDK UI.
+    public var clientUpdatePolicyPublisher: AnyPublisher<ClientUpdatePolicy?, Never> {
+        apiClient.clientUpdatePolicyPublisher
+    }
+
+    /// Convenience callback for non-Combine host apps invoked whenever the evaluated `ClientUpdatePolicy` changes.
+    public var onClientUpdatePolicyChanged: ((ClientUpdatePolicy?) -> Void)? {
+        get { apiClient.onClientUpdatePolicyChanged }
+        set { apiClient.onClientUpdatePolicyChanged = newValue }
+    }
+
+    /// Registers an additional observer closure for `ClientUpdatePolicy` updates and returns a cancellable token.
+    ///
+    /// - Parameters:
+    ///   - deliverCurrent: When `true` and a non-nil policy is already known, invokes `handler` immediately.
+    ///   - handler: Closure called whenever the evaluated policy changes.
+    @discardableResult
+    public func addClientUpdatePolicyObserver(
+        deliverCurrent: Bool = true,
+        _ handler: @escaping (ClientUpdatePolicy?) -> Void
+    ) -> ClientUpdatePolicyObservationToken {
+        apiClient.addClientUpdatePolicyObserver(deliverCurrent: deliverCurrent, handler)
     }
 
     /// Fetches (or returns cached) public server capabilities from `GET /v1/capabilities`.
