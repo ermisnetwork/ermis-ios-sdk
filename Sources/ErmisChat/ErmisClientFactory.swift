@@ -27,17 +27,25 @@ class ErmisClientFactory {
     }
 
     func makeApiClientRequestEncoder() -> RequestEncoder {
-        environment.requestEncoderBuilder(config.endpointEnviroment.baseURL,
-                                          config.endpointEnviroment.authURL,
-                                          config.endpointEnviroment.stickerURL,
-                                          config.apiKey)
+        let encoder = environment.requestEncoderBuilder(config.endpointEnviroment.baseURL,
+                                                        config.endpointEnviroment.authURL,
+                                                        config.endpointEnviroment.stickerURL,
+                                                        config.apiKey)
+        if let defaultEncoder = encoder as? DefaultRequestEncoder {
+            defaultEncoder.clientVersionMetadata = config.resolvedClientVersionMetadata
+        }
+        return encoder
     }
 
     func makeWebSocketRequestEncoder() -> RequestEncoder {
-        environment.requestEncoderBuilder(config.endpointEnviroment.webSocketURL,
-                                          config.endpointEnviroment.authURL,
-                                          config.endpointEnviroment.stickerURL,
-                                          config.apiKey)
+        let encoder = environment.requestEncoderBuilder(config.endpointEnviroment.webSocketURL,
+                                                        config.endpointEnviroment.authURL,
+                                                        config.endpointEnviroment.stickerURL,
+                                                        config.apiKey)
+        if let defaultEncoder = encoder as? DefaultRequestEncoder {
+            defaultEncoder.clientVersionMetadata = config.resolvedClientVersionMetadata
+        }
+        return encoder
     }
 
     func makeApiClient(

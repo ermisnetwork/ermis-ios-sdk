@@ -89,6 +89,7 @@ class DefaultRequestEncoder: RequestEncoder {
     weak var connectionProviderDelegate: ConnectionProviderDelegate?
     var deviceIdStore: MlsDeviceIdStore?
     var mlsProofAuthorizer: MlsRequestProofAuthorizer?
+    var clientVersionMetadata: ErmisClientVersionMetadata = ErmisClientVersionMetadata.resolve()
 
     func encodeRequest<ResponsePayload: Decodable>(
         for endpoint: Endpoint<ResponsePayload>,
@@ -111,6 +112,9 @@ class DefaultRequestEncoder: RequestEncoder {
                     forHTTPHeaderField: E2eeByteWireFormat.headerName
                 )
             }
+            if endpoint.urlType == .normal || endpoint.urlType == .auth {
+                clientVersionMetadata.applyHeaders(to: &request)
+            }
             for (field, value) in endpoint.headers {
                 request.setValue(value, forHTTPHeaderField: field)
             }
@@ -127,8 +131,11 @@ class DefaultRequestEncoder: RequestEncoder {
                 request.addValue("gzip", forHTTPHeaderField: "Accept-Encoding")
             }
             request.addValue("keep-alive", forHTTPHeaderField: "Connection")
-            if case .stickerPacks = endpoint.path {
+            switch endpoint.path {
+            case .stickerPacks, .capabilities:
                 request.cachePolicy = .reloadIgnoringLocalCacheData
+            default:
+                break
             }
             // Encode endpoint-specific query items
             if let queryItems = endpoint.query {

@@ -49,6 +49,7 @@ class APIClient {
     private let sessionNetworkBudget = SessionNetworkBudget()
     private let channelMetadataRequests = SessionRequestCoalescer<ChannelListPayload>()
     private let serverCapabilitiesCache = ServerCapabilitiesCache()
+    private let clientUpdatePolicyStore = ClientUpdatePolicyStore()
     
     /// The object which encode `Endpoint` objects into `URLRequest`s.
     let encoder: RequestEncoder
@@ -641,6 +642,12 @@ class APIClient {
                     let result = error == nil ? "response" : "transport_error"
                     log.warning("mls_join_http stage=\(stage) result=\(result) status=\(status)", subsystems: .mls)
                 }
+                if let httpResponse = response as? HTTPURLResponse,
+                   httpResponse.statusCode == 426,
+                   let data,
+                   let upgradePayload = ClientUpgradeRequiredPayload.decodeIfMatching(from: data) {
+                    self.publishClientUpdatePolicy(ClientUpdatePolicy(upgradeRequired: upgradePayload))
+                }
                 do {
                     try endpoint.localMlsGuard?()
                     let decodedResponse: Response = try decoder.decodeRequestResponse(
@@ -648,6 +655,9 @@ class APIClient {
                         response: response,
                         error: error
                     )
+                    if let capabilities = decodedResponse as? ServerCapabilitiesPayload {
+                        self.applyCapabilitiesClientVersionPolicy(capabilities)
+                    }
                     log.debug(
                         urlRequest.privacySafeDiagnosticSummary(state: .succeeded),
                         subsystems: .httpRequests
@@ -655,6 +665,9 @@ class APIClient {
                     traceListHttp("decode_succeeded", status: (response as? HTTPURLResponse)?.statusCode ?? 0, bytes: data?.count ?? 0)
                     complete(.success(decodedResponse))
                 } catch {
+                    if let upgradeError = error as? ClientError.ClientUpgradeRequired {
+                        self.publishClientUpdatePolicy(upgradeError.policy)
+                    }
                     traceListHttp("decode_failed", status: (response as? HTTPURLResponse)?.statusCode ?? 0, bytes: data?.count ?? 0)
                     log.debug(
                         urlRequest.privacySafeDiagnosticSummary(state: .failed),
@@ -750,6 +763,9 @@ class APIClient {
                         done(.continue)
                     }
                 case .success, .failure:
+                    if case .failure(let error as ClientError.ClientUpgradeRequired) = result {
+                        self?.publishClientUpdatePolicy(error.policy)
+                    }
                     completion(result)
                     done(.continue)
                 }
@@ -775,6 +791,9 @@ class APIClient {
                         done(.continue)
                     }
                 case .success, .failure:
+                    if case .failure(let error as ClientError.ClientUpgradeRequired) = result {
+                        self?.publishClientUpdatePolicy(error.policy)
+                    }
                     completion(result)
                     done(.continue)
                 }
@@ -784,7 +803,12 @@ class APIClient {
     }
     
     func uploadUserAvatar(_ avatarData: Data, completion: @escaping (Result<AvatarUploadPayload, Error>) -> Void) {
-        self.uploader.uploadUserAvatar(avatarData, progress: nil, completion: completion)
+        self.uploader.uploadUserAvatar(avatarData, progress: nil) { [weak self] result in
+            if case .failure(let error as ClientError.ClientUpgradeRequired) = result {
+                self?.publishClientUpdatePolicy(error.policy)
+            }
+            completion(result)
+        }
     }
 
     func downloadChannelAttachment(_ attachment: ChannelAttachmentPayload,
@@ -856,6 +880,38 @@ class APIClient {
         serverCapabilitiesCache.cachedValue
     }
 
+    var currentClientUpdatePolicy: ClientUpdatePolicy? {
+        clientUpdatePolicyStore.current
+    }
+
+    var clientUpdatePolicyPublisher: AnyPublisher<ClientUpdatePolicy?, Never> {
+        clientUpdatePolicyStore.publisher
+    }
+
+    var onClientUpdatePolicyChanged: ((ClientUpdatePolicy?) -> Void)? {
+        get { clientUpdatePolicyStore.onPolicyChanged }
+        set { clientUpdatePolicyStore.onPolicyChanged = newValue }
+    }
+
+    func addClientUpdatePolicyObserver(
+        deliverCurrent: Bool = true,
+        _ handler: @escaping (ClientUpdatePolicy?) -> Void
+    ) -> ClientUpdatePolicyObservationToken {
+        clientUpdatePolicyStore.addObserver(deliverCurrent: deliverCurrent, handler)
+    }
+
+    func publishClientUpdatePolicy(_ policy: ClientUpdatePolicy?) {
+        clientUpdatePolicyStore.update(policy)
+    }
+
+    func applyCapabilitiesClientVersionPolicy(_ capabilities: ServerCapabilitiesPayload) {
+        if capabilities.clientVersionPolicyEnabled, let clientVersion = capabilities.clientVersion {
+            publishClientUpdatePolicy(ClientUpdatePolicy(capabilities: clientVersion))
+        } else {
+            publishClientUpdatePolicy(nil)
+        }
+    }
+
     func fetchServerCapabilities(
         forceRefresh: Bool = false,
         completion: @escaping (ServerCapabilitiesPayload) -> Void
@@ -867,7 +923,12 @@ class APIClient {
                     done(.success(.fallback))
                     return
                 }
-                self.request(endpoint: .serverCapabilities(), completion: done)
+                self.request(endpoint: .serverCapabilities()) { result in
+                    if case .success(let payload) = result {
+                        self.applyCapabilitiesClientVersionPolicy(payload)
+                    }
+                    done(result)
+                }
             },
             completion: completion
         )
