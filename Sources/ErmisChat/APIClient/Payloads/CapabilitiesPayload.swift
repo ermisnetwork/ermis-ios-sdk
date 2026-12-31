@@ -10,18 +10,27 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
         /// When `true`, `POST /channels/{type}/{id}` supports implicit self-leave
         /// (`{"self_remove": true}` plus optional `"reason"`, omitting `"remove_members"`).
         public let selfRemoveImplicit: Bool
+        /// When `true`, Bellboy supports `e2ee_invite_join_mode` (`"welcome" | "external_join"`)
+        /// on create/update channel & topic, membership-only `add_members`, and `accept_invite` responses (`B04`).
+        public let e2eeInviteJoinMode: Bool
 
-        public init(selfRemoveImplicit: Bool = false) {
+        public init(
+            selfRemoveImplicit: Bool = false,
+            e2eeInviteJoinMode: Bool = false
+        ) {
             self.selfRemoveImplicit = selfRemoveImplicit
+            self.e2eeInviteJoinMode = e2eeInviteJoinMode
         }
 
         enum CodingKeys: String, CodingKey {
             case selfRemoveImplicit = "self_remove_implicit"
+            case e2eeInviteJoinMode = "e2ee_invite_join_mode"
         }
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             selfRemoveImplicit = try container.decodeIfPresent(Bool.self, forKey: .selfRemoveImplicit) ?? false
+            e2eeInviteJoinMode = try container.decodeIfPresent(Bool.self, forKey: .e2eeInviteJoinMode) ?? false
         }
     }
 
@@ -31,7 +40,7 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
     /// Conservative fallback used on 404, missing fields, decode failure, or network errors.
     public static let fallback = ServerCapabilitiesPayload(
         apiVersion: 1,
-        features: Features(selfRemoveImplicit: false)
+        features: Features(selfRemoveImplicit: false, e2eeInviteJoinMode: false)
     )
 
     public init(apiVersion: Int = 1, features: Features = Features()) {
@@ -63,6 +72,12 @@ final class ServerCapabilitiesCache {
     private var inFlight = false
     private var waiters: [(ServerCapabilitiesPayload) -> Void] = []
     private var generation: UInt64 = 0
+
+    var cachedValue: ServerCapabilitiesPayload? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cached
+    }
 
     func get(
         forceRefresh: Bool = false,

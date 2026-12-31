@@ -496,6 +496,7 @@ public final class MlsBootstrapOperationCoordinator {
         public let filterWords: [String]?
         public let gate: Bool?
         public let mlsEnabled: Bool?
+        public let e2eeInviteJoinMode: E2eeInviteJoinMode?
         public let commit: [UInt8]?
         public let welcome: [UInt8]?
         public let epoch: Int?
@@ -520,6 +521,7 @@ public final class MlsBootstrapOperationCoordinator {
             self.filterWords = query.channelPayload?.filterWords
             self.gate = query.channelPayload?.gate
             self.mlsEnabled = query.channelPayload?.mlsEnabled ?? query.mlsEnabled
+            self.e2eeInviteJoinMode = query.channelPayload?.e2eeInviteJoinMode
             self.commit = query.channelPayload?.commit
             self.welcome = query.channelPayload?.welcome
             self.epoch = query.channelPayload?.epoch
@@ -570,6 +572,7 @@ public final class MlsBootstrapOperationCoordinator {
             detail.groupInfo = groupInfo
             detail.welcomeTargetUserIds = welcomeTargetUserIds
             detail.mlsEnabled = mlsEnabled
+            detail.e2eeInviteJoinMode = e2eeInviteJoinMode
             return ChannelQuery(
                 channelPayload: detail,
                 projectId: projectId,
@@ -661,7 +664,8 @@ public final class MlsBootstrapOperationCoordinator {
         let mlsRaw = (query.channelPayload?.mlsEnabled ?? query.mlsEnabled).map { $0 ? "true" : "false" } ?? "nil"
         let members = Array(Set(query.channelPayload?.members ?? [])).sorted().joined(separator: ",")
         let invites = Array(Set(query.channelPayload?.invites ?? [])).sorted().joined(separator: ",")
-        let canonical = "v1|cid=\(cid.rawValue)|type=\(typeRaw)|project=\(canonicalProjectId)|parent=\(parentRaw)|gate=\(gateRaw)|mls=\(mlsRaw)|members=\(members)|invites=\(invites)"
+        let modeSuffix = query.channelPayload?.e2eeInviteJoinMode.map { "|inviteJoinMode=\($0.rawValue)" } ?? ""
+        let canonical = "v1|cid=\(cid.rawValue)|type=\(typeRaw)|project=\(canonicalProjectId)|parent=\(parentRaw)|gate=\(gateRaw)|mls=\(mlsRaw)|members=\(members)|invites=\(invites)\(modeSuffix)"
         return SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -671,7 +675,8 @@ public final class MlsBootstrapOperationCoordinator {
         let mlsRaw = payload.mlsEnabled.map { $0 ? "true" : "false" } ?? "nil"
         let members = Array(Set(payload.members)).sorted().joined(separator: ",")
         let invites = Array(Set(payload.invites)).sorted().joined(separator: ",")
-        let canonical = "v1|cid=\(payload.cidRaw)|type=\(payload.channelTypeRaw)|project=\(payload.projectId)|parent=\(parentRaw)|gate=\(gateRaw)|mls=\(mlsRaw)|members=\(members)|invites=\(invites)"
+        let modeSuffix = payload.e2eeInviteJoinMode.map { "|inviteJoinMode=\($0.rawValue)" } ?? ""
+        let canonical = "v1|cid=\(payload.cidRaw)|type=\(payload.channelTypeRaw)|project=\(payload.projectId)|parent=\(parentRaw)|gate=\(gateRaw)|mls=\(mlsRaw)|members=\(members)|invites=\(invites)\(modeSuffix)"
         return SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 

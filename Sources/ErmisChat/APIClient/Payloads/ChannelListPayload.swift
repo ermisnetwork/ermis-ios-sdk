@@ -210,6 +210,8 @@ struct ChannelDetailPayload {
     let mlsEnabledAt: Date?
     let mlsEpoch: Int?
     var e2eeGroupId: ChannelId? = nil
+    var e2eeInviteJoinMode: E2eeInviteJoinMode? = nil
+    var e2ee: ChannelE2eeMetadataPayload? = nil
     var gate: Bool? = nil
 
     public var isDirectMessageChannel: Bool {
@@ -256,6 +258,8 @@ extension ChannelDetailPayload: Decodable {
             mlsEnabledAt: try container.decodeIfPresent(Date.self, forKey: .mlsEnabledAt),
             mlsEpoch: try container.decodeIfPresent(Int.self, forKey: .mlsEpoch),
             e2eeGroupId: try container.decodeIfPresent(ChannelId.self, forKey: .e2eeGroupId),
+            e2eeInviteJoinMode: try container.decodeIfPresent(String.self, forKey: .e2eeInviteJoinMode).flatMap(E2eeInviteJoinMode.init(rawValue:)),
+            e2ee: try? container.decodeIfPresent(ChannelE2eeMetadataPayload.self, forKey: .e2ee),
             gate: try container.decodeIfPresent(Bool.self, forKey: .gate)
         )
         if let e2eeGroupId, e2eeGroupId != cid, e2eeGroupId != parentcid {
@@ -266,6 +270,98 @@ extension ChannelDetailPayload: Decodable {
             throw DecodingError.dataCorruptedError(forKey: .e2eeGroupId, in: container,
                 debugDescription: "Isolated channel scope must be the channel")
         }
+    }
+}
+
+/// Public GroupInfo status metadata embedded inside `Channel.e2ee.group_info`.
+public struct ChannelE2eeGroupInfoStatusPayload: Decodable, Equatable, Sendable {
+    public let status: String?
+    public let ready: Bool?
+    public let epoch: Int?
+
+    public init(status: String? = nil, ready: Bool? = nil, epoch: Int? = nil) {
+        self.status = status
+        self.ready = ready
+        self.epoch = epoch
+    }
+}
+
+/// Public E2EE relay metadata embedded inside `Channel.e2ee` (`B04`).
+public struct ChannelE2eeMetadataPayload: Decodable, Equatable, Sendable {
+    public let cid: String?
+    public let groupGeneration: UInt64?
+    public let epoch: Int?
+    public let groupInfo: ChannelE2eeGroupInfoStatusPayload?
+
+    enum CodingKeys: String, CodingKey {
+        case cid
+        case groupGeneration = "group_generation"
+        case epoch
+        case groupInfo = "group_info"
+    }
+
+    public init(
+        cid: String? = nil,
+        groupGeneration: UInt64? = nil,
+        epoch: Int? = nil,
+        groupInfo: ChannelE2eeGroupInfoStatusPayload? = nil
+    ) {
+        self.cid = cid
+        self.groupGeneration = groupGeneration
+        self.epoch = epoch
+        self.groupInfo = groupInfo
+    }
+}
+
+/// Tolerant response body for `POST /invites/{type}/{id}/accept` (`B04`).
+///
+/// Decodes Bellboy's `{ "channel": Channel, "group_generation": 0 }` payload while
+/// still succeeding cleanly when an older server returns `{}`, `null`, or an empty HTTP body.
+struct AcceptInviteResponseBody: Decodable {
+    let channel: ChannelDetailPayload?
+    let groupGeneration: UInt64?
+
+    /// Authoritative MLS group generation, preferring top-level `group_generation`
+    /// and falling back to `channel.e2ee.groupGeneration`.
+    var effectiveGroupGeneration: UInt64? {
+        groupGeneration ?? channel?.e2ee?.groupGeneration
+    }
+
+    init(channel: ChannelDetailPayload? = nil, groupGeneration: UInt64? = nil) {
+        self.channel = channel
+        self.groupGeneration = groupGeneration
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case channel
+        case groupGeneration = "group_generation"
+    }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer() {
+            if single.decodeNil() {
+                self.init()
+                return
+            }
+            if (try? single.decode(String.self)) != nil {
+                self.init()
+                return
+            }
+        }
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
+            self.init()
+            return
+        }
+        let decodedChannel: ChannelDetailPayload?
+        if let direct = try? container.decodeIfPresent(ChannelDetailPayload.self, forKey: .channel) {
+            decodedChannel = direct
+        } else if let wrapped = try? container.decodeIfPresent(ChannelPayload.self, forKey: .channel) {
+            decodedChannel = wrapped.channel
+        } else {
+            decodedChannel = nil
+        }
+        let decodedGeneration = try? container.decodeIfPresent(UInt64.self, forKey: .groupGeneration)
+        self.init(channel: decodedChannel, groupGeneration: decodedGeneration)
     }
 }
 

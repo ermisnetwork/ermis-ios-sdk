@@ -26,6 +26,14 @@ struct ChannelTopicEventMiddleware: EventMiddleware {
                     "Failed to write the `truncatedAt` field update in the database, error: \(error)"
                 )
             }
+        case let event as ChannelTopicUpdatedEventDTO:
+            do {
+                _ = try session.saveChannel(payload: event.channel, query: nil, cache: nil)
+            } catch {
+                log.error(
+                    "Failed to write `channel.topic.updated` channel update in the database, error: \(error)"
+                )
+            }
         case let event as ChannelTopicClosedEventDTO:
             do {
                 guard let channelDTO = session.channel(cid: event.cid) else {

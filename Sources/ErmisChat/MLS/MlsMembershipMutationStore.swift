@@ -21,6 +21,7 @@ struct MlsMembershipMutation: Codable {
     var supersededCommitHash: Data?
     var kpScopeKey: String?
     var kpIdempotencyKey: String?
+    var noPending: Bool?
 }
 
 private struct MlsMembershipIntent: Codable {
