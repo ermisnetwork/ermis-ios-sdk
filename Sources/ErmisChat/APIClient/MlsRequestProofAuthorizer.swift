@@ -26,18 +26,35 @@ final class MlsRequestProofAuthorizer {
     init(session: URLSession, capture: @escaping () throws -> MlsRequestProofOwner) {
         self.session = session; self.capture = capture
     }
+    static let standardMaxSignedBodyBytes = 3 * 1024 * 1024
+    static let batchExternalJoinMaxSignedBodyBytes = 8 * 1024 * 1024
+
     func authorize(_ request: URLRequest, guardScope: (() throws -> Void)? = nil, deadline: Date? = nil, completion: @escaping (Result<URLRequest, Error>) -> Void) {
         guard let url = request.url, let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             completion(.failure(ClientError.Unexpected("Invalid MLS request target"))); return
         }
         let path = components.percentEncodedPath
         let operation: Int
-        if request.httpMethod == "GET", path == "/v1/e2ee/key_packages/ownership/inventory" { operation = 1 }
-        else if request.httpMethod == "POST", path == "/v1/e2ee/key_packages/ownership/reconcile" { operation = 2 }
-        else if request.httpMethod == "POST", path == "/v1/e2ee/key_packages" { operation = 6 }
-        else if request.httpMethod == "POST", path.hasSuffix("/external_join") { operation = 4 }
-        else if request.httpMethod == "GET", path.contains("/external_join/operations/") { operation = 5 }
-        else { completion(.success(request)); return }
+        let isBatchExternalJoinRoute: Bool
+        if request.httpMethod == "GET", path == "/v1/e2ee/key_packages/ownership/inventory" {
+            operation = 1; isBatchExternalJoinRoute = false
+        } else if request.httpMethod == "POST", path == "/v1/e2ee/key_packages/ownership/reconcile" {
+            operation = 2; isBatchExternalJoinRoute = false
+        } else if request.httpMethod == "POST", path == "/v1/e2ee/key_packages" {
+            operation = 6; isBatchExternalJoinRoute = false
+        } else if request.httpMethod == "POST",
+                  path == "/v1/e2ee/channels/batch_external_join"
+                    || path == "/v1/e2ee/channels/external_join/receipts/batch" {
+            // DEC084 B08 batch routes reuse Operation::ExternalJoin (4, POST) with exact
+            // route path in SigningContext.target, JWT-resolved project_id, and 8 MiB body cap.
+            operation = 4; isBatchExternalJoinRoute = true
+        } else if request.httpMethod == "POST", path.hasSuffix("/external_join") {
+            operation = 4; isBatchExternalJoinRoute = false
+        } else if request.httpMethod == "GET", path.contains("/external_join/operations/") {
+            operation = 5; isBatchExternalJoinRoute = false
+        } else {
+            completion(.success(request)); return
+        }
         func current() throws {
             try guardScope?()
             if let deadline, deadline <= Date() { throw ClientError.Unexpected("key_package_operation_expired") }
@@ -55,7 +72,7 @@ final class MlsRequestProofAuthorizer {
             }
             let segments = url.path.split(separator: "/")
             let projectId: String
-            if [1, 2, 6].contains(operation) {
+            if [1, 2, 6].contains(operation) || isBatchExternalJoinRoute {
                 projectId = token.projectId.lowercased()
             } else {
                 guard segments.count > 4, let project = segments[4].split(separator: ":").first else { throw ClientError.Unexpected("Invalid MLS project") }
@@ -67,10 +84,13 @@ final class MlsRequestProofAuthorizer {
             }
             let key = [url.scheme ?? "", url.host ?? "", String(url.port ?? 443), owner.userId, owner.deviceId, owner.publicKey.base64EncodedString(), projectId].joined(separator: "|")
             lock.lock(); let cached = registrations[key]; lock.unlock()
+            let maxBodyBytes = isBatchExternalJoinRoute
+                ? Self.batchExternalJoinMaxSignedBodyBytes
+                : Self.standardMaxSignedBodyBytes
             let finish: (String, Int64) throws -> Void = { registrationId, generation in
                 try current(); try owner.assertCurrent()
                 let body = request.httpBody ?? Data()
-                guard body.count <= 3 * 1024 * 1024 else { throw ClientError.Unexpected("MLS request too large") }
+                guard body.count <= maxBodyBytes else { throw ClientError.Unexpected("MLS request too large") }
                 let target = path + (components.percentEncodedQuery.map { "?" + $0 } ?? "")
                 let uploadId = request.value(forHTTPHeaderField: "X-Ermis-MLS-Upload-Operation")
                 if let uploadId, operation != 6 || UUID(uuidString: uploadId) == nil { throw ClientError.Unexpected("mls_upload_operation_invalid") }

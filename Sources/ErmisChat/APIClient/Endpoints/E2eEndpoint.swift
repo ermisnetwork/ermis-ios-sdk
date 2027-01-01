@@ -220,6 +220,43 @@ extension Endpoint {
         )
     }
 
+    /// DEC084 B08 Endpoint 1: `POST /v1/e2ee/channels/group_info/batch`.
+    /// Does NOT require `X-Ermis-MLS-Proof` (same as single `GET /group_info`), requires JWT + `X-Device-ID`.
+    static func batchGetGroupInfo(body: BatchGetGroupInfoRequestBody) -> Endpoint<BatchGetGroupInfoResponseBody> {
+        .init(
+            path: .batchGroupInfo,
+            method: .post,
+            body: body,
+            needDeviceId: true
+        )
+    }
+
+    /// DEC084 B08 Endpoint 2: `POST /v1/e2ee/channels/batch_external_join`.
+    /// Signed by `MlsRequestProofAuthorizer` with `Operation::ExternalJoin` (`4`), exact path target,
+    /// JWT `project_id`, and `8 MiB` signed body limit.
+    static func batchExternalJoin(body: BatchExternalJoinRequestBody) -> Endpoint<BatchExternalJoinResponseBody> {
+        .init(
+            path: .batchExternalJoin,
+            method: .post,
+            body: body,
+            needDeviceId: true
+        )
+    }
+
+    /// DEC084 B08 Endpoint 3: `POST /v1/e2ee/channels/external_join/receipts/batch`.
+    /// Signed by `MlsRequestProofAuthorizer` with `Operation::ExternalJoin` (`4`), exact path target,
+    /// JWT `project_id`, and `8 MiB` signed body limit. Used only on unknown batch outcome / timeout recovery.
+    static func batchExternalJoinReceipts(
+        body: BatchExternalJoinReceiptsRequestBody
+    ) -> Endpoint<BatchExternalJoinReceiptsResponseBody> {
+        .init(
+            path: .batchExternalJoinReceipts,
+            method: .post,
+            body: body,
+            needDeviceId: true
+        )
+    }
+
     /// Create the endpoint to fetch missed E2EE events for every sync scope in one call
     /// via POST /v1/e2ee/scope_sync.
     ///

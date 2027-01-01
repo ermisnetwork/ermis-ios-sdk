@@ -145,6 +145,14 @@ public struct ErmisClientConfig {
     /// anti-starvation fairness, and 429 retry/circuit-breaker settings) for `UnifiedSyncScheduler`.
     public var unifiedSyncSchedulerConfig = UnifiedSyncSchedulerConfig()
 
+    /// Multi-dimensional bounding configuration for DEC084 Batch External Join (`B08`).
+    ///
+    /// Automatically selects `.constrained` (`12` items, `<= 2 MiB`) for app extensions (NSE) and
+    /// low-RAM devices, and `.standard` (`25` items, `<= 8 MiB`) otherwise. Batch mode runs ONLY
+    /// when both `batchExternalJoinConfig.clientFeatureEnabled` and server
+    /// `capabilities.features.batchExternalJoin` are `true`.
+    public var batchExternalJoinConfig = BatchExternalJoinConfig.automatic()
+
     /// Compatibility for expired leaves already in a Welcome/External Join tree (enabled by default).
     /// Keeps signatures, not-before, lifetime bounds and fresh Add validation strict.
     /// The setting is immutable for the MLS owner created from this configuration.

@@ -774,6 +774,8 @@ class E2eRepository: EventsControllerDelegate {
     /// Set to `false` to roll back cleanly to the pre-B07 legacy coordinator path.
     var unifiedSyncSchedulerEnabled: Bool = true
     var unifiedSyncScheduler: UnifiedSyncScheduler
+    /// Multi-dimensional Batch External Join configuration (`B08`, DEC084).
+    var batchExternalJoinConfig: BatchExternalJoinConfig = .automatic()
     private var syncProgressTicket: SessionSyncProgress.Ticket?
     private var syncIncludesStandard = false
     private var standardSyncFinishing = false
@@ -4342,9 +4344,58 @@ class E2eRepository: EventsControllerDelegate {
             readinessByCid[cid.rawValue] = .restoring
             return true
         }
-        // Reserve the whole continuation before starting its first scope. Every scope uses
-        // runNextBootstrap's existing local/Welcome/retained-candidate/admission decisions.
-        if bootstrapQueue.enqueue(candidates) || candidates.isEmpty { runNextBootstrap() }
+        let enqueueLegacy: ([ChannelId]) -> Void = { [weak self] remaining in
+            guard let self else { return }
+            // Reserve the whole continuation before starting its first scope. Every scope uses
+            // runNextBootstrap's existing local/Welcome/retained-candidate/admission decisions.
+            if self.bootstrapQueue.enqueue(remaining) || remaining.isEmpty { self.runNextBootstrap() }
+        }
+        guard batchExternalJoinConfig.clientFeatureEnabled,
+              mlsRolloutControls.partialWelcomeFallbackEnabled,
+              candidates.count > 1 else {
+            enqueueLegacy(candidates)
+            return
+        }
+
+        let owner = sessionProgress.owner
+        let dispatchWithCapabilities: (ServerCapabilitiesPayload) -> Void = { [weak self] capabilities in
+            guard let self, self.sessionProgress.owns(owner) else { return }
+            guard capabilities.features.batchExternalJoin else {
+                enqueueLegacy(candidates)
+                return
+            }
+            let (batchEligible, singleLegacy) = self.partitionBatchExternalJoinCandidates(candidates)
+            guard batchEligible.count >= 2 else {
+                enqueueLegacy(candidates)
+                return
+            }
+            if !singleLegacy.isEmpty {
+                enqueueLegacy(singleLegacy)
+            }
+            self.readinessLock.lock()
+            let activeFg = self.activeBootstrapCid
+            self.readinessLock.unlock()
+            let explicitFg: Set<String> = activeFg.map { [$0] } ?? []
+            Task { [weak self] in
+                guard let self, self.sessionProgress.owns(owner) else { return }
+                let report = await self.batchExternalJoinChannels(
+                    cids: batchEligible,
+                    explicitForegroundCids: explicitFg,
+                    requiresActiveMemberRecovery: false,
+                    autoSelectTopForeground: true
+                )
+                guard self.sessionProgress.owns(owner) else { return }
+                self.settleBatchExternalJoinBootstrapOutcomes(batchEligible, report: report, owner: owner)
+            }
+        }
+
+        if let cached = apiClient.cachedServerCapabilities {
+            dispatchWithCapabilities(cached)
+        } else {
+            apiClient.fetchServerCapabilities { capabilities in
+                dispatchWithCapabilities(capabilities)
+            }
+        }
     }
 
     func localGroupEpoch(for cid: ChannelId, completion: @escaping (UInt64?) -> Void) {
@@ -15954,6 +16005,585 @@ extension E2eRepository {
         ) { _ in
             try await readinessChain()
             return SyncExecutionResult(returnedEvents: 0, httpStatus: 200)
+        }
+    }
+
+    // MARK: - DEC084 Batch External Join Integration (B08)
+
+    /// Strict 14-field canonical `rejected_receipt` validator (`B08`), verifying every identity
+    /// field and explicit `event_id == nil` & `acceptance_context == nil` before candidate retirement.
+    static func validateBatchExternalJoinRejectedReceipt(
+        _ receipt: BatchExternalJoinRejectedReceiptPayload?,
+        expectedOperationId: String,
+        expectedCid: String,
+        expectedGeneration: UInt64,
+        expectedEpoch: UInt64,
+        expectedGroupId: Data?,
+        expectedCommitSha256: String,
+        expectedGroupInfoSha256: String
+    ) -> Bool {
+        BatchExternalJoinReceiptValidator.validateRejected(
+            receipt: receipt,
+            expectedOperationId: expectedOperationId,
+            expectedCid: expectedCid,
+            expectedGeneration: expectedGeneration,
+            expectedEpoch: expectedEpoch,
+            expectedGroupId: expectedGroupId,
+            expectedCommitSha256: expectedCommitSha256,
+            expectedGroupInfoSha256: expectedGroupInfoSha256
+        )
+    }
+
+    /// Runs the B08 `BatchExternalJoinCoordinator` over `cids` using live `APIClient`,
+    /// `MlsClient`, `E2eeDurableInboxStore`, `UnifiedSyncScheduler`, `#12-audit` post-join safety,
+    /// and `CP05_5` telemetry.
+    func batchExternalJoinChannels(
+        cids: [ChannelId],
+        explicitForegroundCids: Set<String> = [],
+        requiresActiveMemberRecovery: Bool = false,
+        autoSelectTopForeground: Bool = true
+    ) async -> BatchExternalJoinRunReport {
+        let descriptors = buildBatchExternalJoinDescriptors(
+            for: cids,
+            explicitForegroundCids: explicitForegroundCids,
+            requiresActiveMemberRecovery: requiresActiveMemberRecovery
+        )
+        let transport = LiveBatchExternalJoinTransport(repository: self)
+        let storage = LiveBatchExternalJoinStorageAdapter(repository: self)
+        let coordinator = BatchExternalJoinCoordinator(
+            config: batchExternalJoinConfig,
+            transport: transport,
+            storage: storage,
+            scheduler: unifiedSyncScheduler,
+            telemetry: syncStartupTelemetry
+        )
+        return await coordinator.execute(
+            channels: descriptors,
+            explicitForegroundCids: explicitForegroundCids,
+            autoSelectTopForeground: autoSelectTopForeground
+        )
+    }
+
+    private func partitionBatchExternalJoinCandidates(
+        _ candidates: [ChannelId]
+    ) -> (batchEligible: [ChannelId], singleLegacy: [ChannelId]) {
+        guard let accountId = mlsClient.userId else { return ([], candidates) }
+        var batchEligible: [ChannelId] = []
+        var singleLegacy: [ChannelId] = []
+        for cid in candidates {
+            let raw = cid.rawValue
+            let alreadyLoaded = mlsClient.isGroupLoaded(cid: raw)
+            let hasPendingJoin = mlsClient.loadPendingGenerationJoin(cid: raw) != nil
+            let hasRebootstrap = loadMlsRebootstrapCheckpoint(cid: raw) != nil
+            let hasReceipt = hasLocalJoinReceipt(for: raw)
+            let hasPendingDurableEvents = ((try? durableInboxStore.loadPendingPrefix(
+                accountId: accountId,
+                scopeCid: raw,
+                limit: 1
+            ).isEmpty) == false)
+            let needsWelcomeFirst = bootstrapQueue.needsInvitationSync(cid)
+                || membershipMayHaveBeenAcceptedOffline(cid, accountId: accountId)
+            let isDeviceUnauthorized = isTerminalDeviceUnauthorized(cid: raw)
+            let controlBlocked = (try? installedRecoveryControl(cid: raw))?.control.action == .manualInterventionRequired
+
+            if alreadyLoaded || hasPendingJoin || hasRebootstrap || hasReceipt
+                || hasPendingDurableEvents || needsWelcomeFirst
+                || isDeviceUnauthorized || controlBlocked {
+                singleLegacy.append(cid)
+            } else {
+                batchEligible.append(cid)
+            }
+        }
+        return (batchEligible, singleLegacy)
+    }
+
+    private func buildBatchExternalJoinDescriptors(
+        for cids: [ChannelId],
+        explicitForegroundCids: Set<String>,
+        requiresActiveMemberRecovery: Bool
+    ) -> [BatchExternalJoinChannelDescriptor] {
+        var metadataByCid: [String: (parentCid: String?, isGatedTopic: Bool, memberCount: Int64)] = [:]
+        e2eReadContext.performAndWait {
+            let request = NSFetchRequest<ChannelDTO>(entityName: ChannelDTO.entityName)
+            request.predicate = NSPredicate(format: "cid IN %@", cids.map(\.rawValue))
+            for row in (try? e2eReadContext.fetch(request)) ?? [] {
+                let isTopic = row.typeRawValue == ChannelType.topic.rawValue || row.parentcid != nil
+                metadataByCid[row.cid] = (
+                    parentCid: row.parentcid,
+                    isGatedTopic: isTopic && (row.gate?.boolValue ?? isTopic),
+                    memberCount: row.memberCount
+                )
+            }
+        }
+
+        return cids.enumerated().map { index, cid in
+            let meta = metadataByCid[cid.rawValue]
+            let estimatedGiBytes: Int? = meta.flatMap { info -> Int? in
+                guard info.memberCount > 0 else { return nil }
+                // Conservative MLS ratchet tree estimate (~220 bytes/member + 2 KiB header).
+                return Int(min(Int64(512 * 1024), 2_048 + info.memberCount * 220))
+            }
+            return BatchExternalJoinChannelDescriptor(
+                cid: cid,
+                projectId: cid.projectId,
+                parentCid: meta?.parentCid,
+                isGatedTopic: meta?.isGatedTopic ?? (cid.type == .topic),
+                isForeground: explicitForegroundCids.contains(cid.rawValue),
+                sortRank: index,
+                estimatedGroupInfoBytes: estimatedGiBytes,
+                requiresActiveMemberRecovery: requiresActiveMemberRecovery,
+                replaceRetainedGroup: false
+            )
+        }
+    }
+
+    private func settleBatchExternalJoinBootstrapOutcomes(
+        _ cids: [ChannelId],
+        report: BatchExternalJoinRunReport,
+        owner: UUID
+    ) {
+        guard sessionProgress.owns(owner) else { return }
+        for cid in cids {
+            let raw = cid.rawValue
+            let outcome = report.outcomesByCid[raw]
+            switch outcome {
+            case .accepted, .alreadyLoaded, .fellBackToSingle:
+                let state = bootstrapCompletionState(for: cid)
+                setReadiness(state, for: raw)
+                if [.ready, .recovered, .historyIncomplete].contains(state) {
+                    syncStartupTelemetry?.markStartupMilestone(.firstChannelReady)
+                }
+            case .failedNonRetryable:
+                finishBootstrap(cid: cid, state: .failed, advanceQueue: false)
+            case .failedRetryExhausted, .failedTamperedReceipt, .failedTransportOrStorage:
+                finishBootstrap(cid: cid, state: .infrastructureRetryable, advanceQueue: false)
+            case .cancelled, .none:
+                break
+            }
+        }
+    }
+
+    // MARK: - Live Batch External Join Storage & Transport Bridges
+
+    private struct LivePreparedCandidateBox {
+        let externalJoinResult: ExternalJoinResult
+        let frozenMarker: MlsClient.GroupGenerationMarker
+        let accountId: String
+        let requestDeviceId: String
+        let identityOwner: Identity?
+        let commitHash: Data
+    }
+
+    private final class LiveBatchExternalJoinTransport: BatchExternalJoinTransport, @unchecked Sendable {
+        private weak var repository: E2eRepository?
+
+        init(repository: E2eRepository) {
+            self.repository = repository
+        }
+
+        func fetchServerCapabilities() async -> ServerCapabilitiesPayload {
+            guard let repository else { return .fallback }
+            return await withCheckedContinuation { continuation in
+                repository.apiClient.fetchServerCapabilities { payload in
+                    continuation.resume(returning: payload)
+                }
+            }
+        }
+
+        func fetchGroupInfoBatch(_ body: BatchGetGroupInfoRequestBody) async throws -> BatchGetGroupInfoResponseBody {
+            guard let repository else {
+                throw UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)
+            }
+            return try await withCheckedThrowingContinuation { continuation in
+                repository.apiClient.request(endpoint: .batchGetGroupInfo(body: body)) { result in
+                    continuation.resume(with: result)
+                }
+            }
+        }
+
+        func submitBatchExternalJoin(_ body: BatchExternalJoinRequestBody) async throws -> BatchExternalJoinResponseBody {
+            guard let repository else {
+                throw UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)
+            }
+            return try await withCheckedThrowingContinuation { continuation in
+                repository.apiClient.request(endpoint: .batchExternalJoin(body: body)) { result in
+                    continuation.resume(with: result)
+                }
+            }
+        }
+
+        func fetchExternalJoinReceiptsBatch(
+            _ body: BatchExternalJoinReceiptsRequestBody
+        ) async throws -> BatchExternalJoinReceiptsResponseBody {
+            guard let repository else {
+                throw UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)
+            }
+            return try await withCheckedThrowingContinuation { continuation in
+                repository.apiClient.request(endpoint: .batchExternalJoinReceipts(body: body)) { result in
+                    continuation.resume(with: result)
+                }
+            }
+        }
+
+        func reconcileSingleExternalJoinReceipt(
+            candidate: BatchExternalJoinPreparedCandidate
+        ) async throws -> BatchExternalJoinSingleReceiptOutcome {
+            guard let repository else {
+                throw UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)
+            }
+            let cid = candidate.descriptor.cid
+            let endpoint = Endpoint<AtomicJoinReceipt>(
+                path: .mlsControl("v1/e2ee/channels/\(cid.apiPath)/external_join/operations/\(candidate.operationId)"),
+                method: .get,
+                needDeviceId: true
+            )
+            let receipt: AtomicJoinReceipt = try await withCheckedThrowingContinuation { continuation in
+                repository.apiClient.request(endpoint: endpoint) { result in
+                    continuation.resume(with: result)
+                }
+            }
+            if receipt.state == "outcome_unknown" {
+                return .outcomeUnknown
+            }
+            guard receipt.version == 1,
+                  receipt.operation_id.lowercased() == candidate.operationId,
+                  receipt.cid == cid.rawValue,
+                  receipt.group_generation == candidate.groupGeneration,
+                  receipt.epoch == candidate.epoch,
+                  receipt.commit_sha256 == candidate.commitSha256,
+                  receipt.group_info_sha256 == candidate.groupInfoSha256,
+                  E2eRepository.matchesExpectedExternalJoinGroupId(
+                    receipt.group_id,
+                    expectedGroupId: candidate.expectedGroupIdForReceipt
+                  ) else {
+                return .failed("single_receipt_mismatch")
+            }
+            if receipt.state == "rejected",
+               receipt.rejection_reason == BatchExternalJoinReceiptValidator.canonicalHeadConflictReason,
+               receipt.rejected_at != nil {
+                return .rejectedHeadConflict
+            }
+            guard receipt.state == "accepted",
+                  (receipt.delivery_pending ?? false) == false,
+                  let eventId = receipt.event_id,
+                  !eventId.isEmpty,
+                  UUID(uuidString: eventId) != nil,
+                  eventId.lowercased() != E2eRepository.zeroEventId else {
+                return .failed("single_receipt_unknown_state")
+            }
+            return .accepted(
+                validation: ValidatedInlineExternalJoinAcceptance(
+                    eventId: eventId,
+                    initialCursor: receipt.initialCursor
+                ),
+                acceptanceCursor: nil
+            )
+        }
+
+        func fallbackSingleExternalJoin(
+            descriptor: BatchExternalJoinChannelDescriptor,
+            isForeground: Bool
+        ) async throws {
+            guard let repository else {
+                throw UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)
+            }
+            let tracking = isForeground
+                ? (wsConnectedAtStart: repository.isWebSocketCurrentlyConnected(),
+                   wsDisconnectGenAtStart: repository.currentWsDisconnectGeneration())
+                : repository.beginBulkBackgroundJoinTracking(for: descriptor.cid)
+            defer {
+                if !isForeground {
+                    repository.endBulkBackgroundJoinTracking(for: descriptor.cid)
+                }
+            }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                repository.externalJoinChannel(
+                    cid: descriptor.cid,
+                    requiresActiveMemberRecovery: descriptor.requiresActiveMemberRecovery,
+                    replaceRetainedGroup: descriptor.replaceRetainedGroup
+                ) { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            }
+            // Route post-join sync cleanly through #12-audit + UnifiedSyncScheduler.
+            _ = repository.schedulePostExternalJoinSync(
+                cid: descriptor.cid,
+                isForeground: isForeground,
+                isBulkBackgroundJoin: !isForeground,
+                wsConnectedAtStart: tracking.wsConnectedAtStart,
+                wsDisconnectGenAtStart: tracking.wsDisconnectGenAtStart
+            )
+        }
+    }
+
+    private final class LiveBatchExternalJoinStorageAdapter: BatchExternalJoinStorageAdapter, @unchecked Sendable {
+        private weak var repository: E2eRepository?
+
+        init(repository: E2eRepository) {
+            self.repository = repository
+        }
+
+        func installedGeneration(for cid: ChannelId) async -> Int {
+            repository?.groupGeneration(for: cid) ?? 0
+        }
+
+        func isGroupAlreadyLoaded(cid: ChannelId) async -> Bool {
+            guard let repository else { return false }
+            return repository.mlsClient.isGroupLoaded(cid: cid.rawValue)
+                && !repository.mlsClient.hasNonOperationalGroup(cid: cid.rawValue)
+        }
+
+        func prepareCandidate(
+            descriptor: BatchExternalJoinChannelDescriptor,
+            groupInfo: BatchGroupInfoItemResult
+        ) async throws -> BatchExternalJoinPreparedCandidate? {
+            guard let repository else {
+                throw UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)
+            }
+            guard let accountId = repository.mlsClient.userId,
+                  let requestDeviceId = repository.mlsClient.currentDeviceId else {
+                throw ClientError.Unexpected("External join requires an authenticated MLS device.")
+            }
+            guard let rawGi = groupInfo.groupInfo, !rawGi.isEmpty,
+                  let groupGen = groupInfo.groupGeneration else {
+                throw ClientError.Unexpected("Invalid batch GroupInfo payload.")
+            }
+
+            let cid = descriptor.cid
+            let identityOwner = repository.mlsClient.identity
+            let expectedGroupId = groupInfo.groupId.map { Data($0) }
+            let operationId = UUID().uuidString.lowercased()
+
+            return try repository.performMlsMutation(cidString: cid.rawValue) { () -> BatchExternalJoinPreparedCandidate? in
+                guard repository.mlsClient.userId == accountId,
+                      repository.mlsClient.currentDeviceId == requestDeviceId,
+                      repository.mlsClient.identity === identityOwner else {
+                    throw ClientError.Unexpected("External join owner changed")
+                }
+                if !descriptor.replaceRetainedGroup && repository.mlsClient.isGroupLoaded(cid: cid.rawValue) {
+                    return nil
+                }
+                let joinResult = try repository.mlsClient.externalJoinIsolated(
+                    cid: cid.rawValue,
+                    generation: groupGen,
+                    groupInfo: Data(rawGi),
+                    expectedGroupId: expectedGroupId
+                )
+                let targetEpoch = joinResult.group.epoch()
+                let inlineGi = try repository.mlsClient.exportGroupInfo(of: joinResult.group)
+                let commitHash = Data(SHA256.hash(data: joinResult.commit))
+
+                guard var marker = repository.mlsClient.loadPendingGenerationJoin(cid: cid.rawValue) else {
+                    throw ClientError.Unexpected("Isolated external join checkpoint required")
+                }
+                let requestBody = ExternalJoinRequestBody(
+                    commit: joinResult.commit,
+                    epoch: Int(targetEpoch),
+                    groupInfo: inlineGi,
+                    operationId: operationId,
+                    groupGeneration: Int(groupGen),
+                    groupId: expectedGroupId,
+                    projectId: descriptor.projectId
+                )
+                marker.externalJoinBody = try JSONEncoder.ermis.encode(requestBody)
+                try repository.mlsClient.savePendingGenerationJoin(marker)
+
+                try repository.durableInboxStore.prepareLocalJoinReceipt(
+                    accountId: accountId,
+                    scopeCid: cid.rawValue,
+                    epoch: targetEpoch,
+                    commitHash: commitHash,
+                    requestDeviceId: requestDeviceId
+                )
+
+                let box = LivePreparedCandidateBox(
+                    externalJoinResult: joinResult,
+                    frozenMarker: marker,
+                    accountId: accountId,
+                    requestDeviceId: requestDeviceId,
+                    identityOwner: identityOwner,
+                    commitHash: commitHash
+                )
+                return BatchExternalJoinPreparedCandidate(
+                    descriptor: descriptor,
+                    operationId: operationId,
+                    epoch: targetEpoch,
+                    groupGeneration: groupGen,
+                    groupId: expectedGroupId,
+                    commit: joinResult.commit,
+                    groupInfo: inlineGi,
+                    storageContext: AnySendableBox(box)
+                )
+            }
+        }
+
+        func commitAcceptedCandidate(
+            candidate: BatchExternalJoinPreparedCandidate,
+            validation: E2eRepository.ValidatedInlineExternalJoinAcceptance,
+            acceptanceCursor: ExternalJoinAcceptanceCursorPayload?,
+            isForeground: Bool,
+            wsConnectedAtStart: Bool,
+            wsDisconnectGenAtStart: UInt64
+        ) async throws {
+            guard let repository else {
+                throw UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)
+            }
+            guard let box = candidate.storageContext?.typed(as: LivePreparedCandidateBox.self) else {
+                throw ClientError.Unexpected("Missing batch external join candidate context")
+            }
+            let cid = candidate.descriptor.cid
+
+            if try repository.durableInboxStore.localJoinReceiptProof(
+                accountId: box.accountId,
+                scopeCid: cid.rawValue
+            )?.status != .merged {
+                try repository.durableInboxStore.markLocalJoinServerAccepted(
+                    accountId: box.accountId,
+                    scopeCid: cid.rawValue
+                )
+            }
+
+            let epoch: UInt64 = try repository.performMlsMutation(cidString: cid.rawValue) {
+                guard repository.mlsClient.userId == box.accountId,
+                      repository.mlsClient.currentDeviceId == box.requestDeviceId,
+                      repository.mlsClient.identity === box.identityOwner else {
+                    throw ClientError("External join owner changed")
+                }
+                try repository.mlsClient.assertExternalJoinCandidateCurrent(cid: cid.rawValue)
+                if box.externalJoinResult.group.hasPendingCommit() {
+                    try repository.mlsClient.mergePendingCommit(in: cid)
+                }
+                let group = box.externalJoinResult.group
+                try repository.mlsClient.activateExternalJoinCandidate(
+                    cid: cid.rawValue,
+                    expected: box.frozenMarker,
+                    group: group
+                )
+                return group.epoch()
+            }
+
+            try repository.durableInboxStore.markLocalJoinMerged(
+                accountId: box.accountId,
+                scopeCid: cid.rawValue,
+                firstDecryptableEpoch: epoch
+            )
+            try repository.performMlsMutation(cidString: cid.rawValue) {
+                try repository.mlsClient.finishExternalJoinCandidate(
+                    cid: cid.rawValue,
+                    expected: box.frozenMarker
+                )
+            }
+            let retainedWelcome = try repository.durableInboxStore.hasNoMatchingKeyPackageJoinPrerequisite(
+                accountId: box.accountId,
+                scopeCid: cid.rawValue
+            )
+            try repository.durableInboxStore.clearNoMatchingKeyPackageJoinPrerequisite(
+                accountId: box.accountId,
+                scopeCid: cid.rawValue
+            )
+
+            if !retainedWelcome, repository.isPristineJoinBase(box.frozenMarker),
+               let cursor = validation.initialCursor,
+               let owner = repository.bootstrapOwnerStamp(),
+               repository.mlsClient.userId == box.accountId,
+               repository.mlsClient.currentDeviceId == box.requestDeviceId,
+               repository.mlsClient.identity === box.identityOwner,
+               let marker = repository.mlsClient.loadGenerationMarker(cid: cid.rawValue) {
+                let hint = InitialJoinSyncAnchor(
+                    owner: owner,
+                    cid: cid.rawValue,
+                    deviceId: box.requestDeviceId,
+                    commitHash: box.commitHash,
+                    epoch: epoch,
+                    marker: marker,
+                    cursor: cursor
+                )
+                if let bytes = try? JSONEncoder().encode(hint) {
+                    try? repository.mlsClient.writeRecoveryCheckpoint(
+                        bytes,
+                        key: repository.initialJoinSyncKey(cid.rawValue, owner: owner)
+                    )
+                }
+            }
+
+            repository.normalizeHistoricalApplications(cid: cid)
+            repository.syncLock.lock()
+            repository.recentlyExternalJoinedScopes.insert(cid.rawValue)
+            if let acceptanceCursor, acceptanceCursor.overlapAnchorCursor() != nil {
+                repository.externalJoinAcceptanceCursors[cid.rawValue] = acceptanceCursor
+            }
+            repository.syncLock.unlock()
+
+            // #12-audit: Always run canonical post-join eligibility & safe server cursor anchor!
+            _ = repository.schedulePostExternalJoinSync(
+                cid: cid,
+                isForeground: isForeground,
+                isBulkBackgroundJoin: !isForeground,
+                wsConnectedAtStart: wsConnectedAtStart,
+                wsDisconnectGenAtStart: wsDisconnectGenAtStart,
+                acceptanceCursor: acceptanceCursor
+            )
+        }
+
+        func retireRejectedCandidate(candidate: BatchExternalJoinPreparedCandidate) async throws {
+            guard let repository else {
+                throw UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)
+            }
+            guard let box = candidate.storageContext?.typed(as: LivePreparedCandidateBox.self) else {
+                throw ClientError.Unexpected("Missing batch external join candidate context")
+            }
+            let cid = candidate.descriptor.cid
+            try repository.performMlsMutation(cidString: cid.rawValue) {
+                guard repository.mlsClient.userId == box.accountId,
+                      repository.mlsClient.currentDeviceId == box.requestDeviceId,
+                      repository.mlsClient.identity === box.identityOwner,
+                      repository.mlsClient.loadPendingGenerationJoin(cid: cid.rawValue) == box.frozenMarker else {
+                    throw ClientError.Unexpected("External join rejection owner changed")
+                }
+                try repository.durableInboxStore.discardLocalJoinReceipt(
+                    accountId: box.accountId,
+                    scopeCid: cid.rawValue,
+                    expected: .init(
+                        commitHash: box.commitHash,
+                        epoch: box.frozenMarker.epoch,
+                        requestDeviceId: box.requestDeviceId,
+                        status: .prepared
+                    )
+                )
+                guard repository.mlsClient.removePendingGenerationJoin(
+                    cid: cid.rawValue,
+                    expected: box.frozenMarker
+                ) else {
+                    throw ClientError("External join rejection retirement failed")
+                }
+            }
+        }
+
+        func discardUncommittedCandidate(candidate: BatchExternalJoinPreparedCandidate) async {
+            try? await retireRejectedCandidate(candidate: candidate)
+        }
+
+        func beginBulkBackgroundJoinTracking(
+            cids: [ChannelId]
+        ) async -> (wsConnectedAtStart: Bool, wsDisconnectGenAtStart: UInt64) {
+            guard let repository else { return (false, 0) }
+            var first: (wsConnectedAtStart: Bool, wsDisconnectGenAtStart: UInt64)?
+            for cid in cids {
+                let tracking = repository.beginBulkBackgroundJoinTracking(for: cid)
+                if first == nil { first = tracking }
+            }
+            return first ?? (repository.isWebSocketCurrentlyConnected(), repository.currentWsDisconnectGeneration())
+        }
+
+        func endBulkBackgroundJoinTracking(cids: [ChannelId]) async {
+            guard let repository else { return }
+            for cid in cids {
+                repository.endBulkBackgroundJoinTracking(for: cid)
+            }
         }
     }
 }
