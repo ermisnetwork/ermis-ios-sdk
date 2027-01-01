@@ -340,8 +340,12 @@ public class ConsumeKeyPackagesPayload: Decodable {
 
 /// Response payload for GET /group_info.
 /// Extends the standard ChannelPayload with GroupInfo-specific fields.
-public struct ExternalJoinPrerequisitePayload: Decodable {
+public struct ExternalJoinPrerequisitePayload: Decodable, Equatable, Sendable {
     public let reason: String
+
+    public init(reason: String) {
+        self.reason = reason
+    }
 }
 
 public class GroupInfoPayload: Decodable {
@@ -983,8 +987,8 @@ public struct ScopeSyncCursorPayload: Codable, Equatable, Sendable {
 }
 
 /// Inline canonical External Join receipt attached to `POST /v1/e2ee/channels/{type}/{id}/external_join`
-/// `200 OK` responses (`B06`).
-struct InlineExternalJoinReceiptPayload: Decodable {
+/// `200 OK` responses (`B06`) and DEC084 batch external join / batch receipt responses (`B08`).
+struct InlineExternalJoinReceiptPayload: Decodable, Sendable {
     let version: Int
     let operationId: String
     let cid: String
@@ -1130,6 +1134,531 @@ public struct ExternalJoinAcceptanceCursorPayload: Decodable, Equatable, Sendabl
             return nil
         }
         return ScopeSyncCursorPayload(createdAt: formatted, eventId: Self.zeroEventId)
+    }
+}
+
+// MARK: - DEC084 Batch External Join Response Payloads (B08)
+
+/// Per-channel result entry in `POST /v1/e2ee/channels/group_info/batch` (`B08`).
+public struct BatchGroupInfoItemResult: Decodable, Equatable, Sendable {
+    public let cid: String
+    /// `"ok"` | `"error"`
+    public let status: String
+    public let epoch: UInt64?
+    public let groupGeneration: UInt64?
+    public let groupId: [UInt8]?
+    public let groupInfo: [UInt8]?
+    public let groupInfoSha256: String?
+    public let isStale: Bool?
+    public let externalJoinPrerequisite: ExternalJoinPrerequisitePayload?
+    public let errorCode: String?
+    public let expectedEpoch: UInt64?
+    public let message: String?
+    public let retryable: Bool?
+
+    public init(
+        cid: String,
+        status: String,
+        epoch: UInt64? = nil,
+        groupGeneration: UInt64? = nil,
+        groupId: [UInt8]? = nil,
+        groupInfo: [UInt8]? = nil,
+        groupInfoSha256: String? = nil,
+        isStale: Bool? = nil,
+        externalJoinPrerequisite: ExternalJoinPrerequisitePayload? = nil,
+        errorCode: String? = nil,
+        expectedEpoch: UInt64? = nil,
+        message: String? = nil,
+        retryable: Bool? = nil
+    ) {
+        self.cid = cid
+        self.status = status
+        self.epoch = epoch
+        self.groupGeneration = groupGeneration
+        self.groupId = groupId
+        self.groupInfo = groupInfo
+        self.groupInfoSha256 = groupInfoSha256
+        self.isStale = isStale
+        self.externalJoinPrerequisite = externalJoinPrerequisite
+        self.errorCode = errorCode
+        self.expectedEpoch = expectedEpoch
+        self.message = message
+        self.retryable = retryable
+    }
+
+    public func isValidExternalJoinIdentity(installedGeneration: Int) -> Bool {
+        guard status == "ok",
+              let epoch,
+              let groupGeneration,
+              let groupInfo, !groupInfo.isEmpty,
+              let installedU64 = UInt64(exactly: max(0, installedGeneration)) else {
+            return false
+        }
+        let maxSafe: UInt64 = 9_007_199_254_740_991
+        return groupGeneration >= installedU64
+            && groupGeneration <= maxSafe
+            && epoch < maxSafe
+            && (groupId.map { (1...255).contains($0.count) } ?? (groupGeneration == 0))
+    }
+
+    public var authorizesActiveMemberRecovery: Bool {
+        isStale != true && externalJoinPrerequisite?.reason == "active_member_recovery"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case cid
+        case status
+        case epoch
+        case groupGeneration = "group_generation"
+        case groupId = "group_id"
+        case groupInfo = "group_info"
+        case groupInfoSha256 = "group_info_sha256"
+        case isStale = "is_stale"
+        case externalJoinPrerequisite = "external_join_prerequisite"
+        case errorCode = "error_code"
+        case expectedEpoch = "expected_epoch"
+        case message
+        case retryable
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        cid = try container.decode(String.self, forKey: .cid)
+        status = try container.decode(String.self, forKey: .status)
+        epoch = try container.decodeIfPresent(UInt64.self, forKey: .epoch)
+        groupGeneration = try container.decodeIfPresent(UInt64.self, forKey: .groupGeneration)
+        groupId = try container.decodeE2eeBytesIfPresent(forKey: .groupId)
+        groupInfo = try container.decodeE2eeBytesIfPresent(forKey: .groupInfo)
+        groupInfoSha256 = try container.decodeIfPresent(String.self, forKey: .groupInfoSha256)
+        isStale = try container.decodeIfPresent(Bool.self, forKey: .isStale)
+        externalJoinPrerequisite = try container.decodeIfPresent(
+            ExternalJoinPrerequisitePayload.self,
+            forKey: .externalJoinPrerequisite
+        )
+        errorCode = try container.decodeIfPresent(String.self, forKey: .errorCode)
+        expectedEpoch = try container.decodeIfPresent(UInt64.self, forKey: .expectedEpoch)
+        message = try container.decodeIfPresent(String.self, forKey: .message)
+        retryable = try container.decodeIfPresent(Bool.self, forKey: .retryable)
+    }
+}
+
+/// Paginated response body for `POST /v1/e2ee/channels/group_info/batch` (`B08`).
+public struct BatchGetGroupInfoResponseBody: Decodable, Equatable, Sendable {
+    public let results: [BatchGroupInfoItemResult]
+    public let truncatedByByteBudget: Bool
+    public let nextOffset: Int?
+
+    public init(
+        results: [BatchGroupInfoItemResult],
+        truncatedByByteBudget: Bool = false,
+        nextOffset: Int? = nil
+    ) {
+        self.results = results
+        self.truncatedByByteBudget = truncatedByByteBudget
+        self.nextOffset = nextOffset
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case results
+        case truncatedByByteBudget = "truncated_by_byte_budget"
+        case nextOffset = "next_offset"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        results = try container.decodeIfPresent([BatchGroupInfoItemResult].self, forKey: .results) ?? []
+        truncatedByByteBudget = try container.decodeIfPresent(Bool.self, forKey: .truncatedByByteBudget) ?? false
+        nextOffset = try container.decodeIfPresent(Int.self, forKey: .nextOffset)
+    }
+}
+
+/// 14-field canonical rejection receipt returned by Bellboy on `POST /v1/e2ee/channels/batch_external_join`
+/// and `POST /v1/e2ee/channels/external_join/receipts/batch` (`B08`).
+///
+/// Preserves strict key-presence and `event_id == nil` / `acceptance_context == nil` checks so a
+/// tampered or partial rejection payload NEVER retires a durable isolated candidate.
+struct BatchExternalJoinRejectedReceiptPayload: Decodable, Sendable {
+    let version: Int
+    let operationId: String
+    let cid: String
+    let state: String
+    let deliveryPending: Bool
+    let groupGeneration: UInt64
+    let epoch: UInt64
+    let groupId: String?
+    let commitSha256: String
+    let groupInfoSha256: String?
+    let eventId: String?
+    let acceptanceContext: E2eeArchiveWire?
+    let rejectionReason: String
+    let rejectedAt: String
+
+    // Explicit wire integrity flags so missing keys or non-null wrong-typed values fail closed
+    // without breaking decoding of valid sibling items in the same batch response.
+    let hasAllRequiredWireKeys: Bool
+    let isEventIdExplicitlyNull: Bool
+    let isAcceptanceContextExplicitlyNull: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case operationId = "operation_id"
+        case cid
+        case state
+        case deliveryPending = "delivery_pending"
+        case groupGeneration = "group_generation"
+        case epoch
+        case groupId = "group_id"
+        case commitSha256 = "commit_sha256"
+        case groupInfoSha256 = "group_info_sha256"
+        case eventId = "event_id"
+        case acceptanceContext = "acceptance_context"
+        case rejectionReason = "rejection_reason"
+        case rejectedAt = "rejected_at"
+    }
+
+    init(
+        version: Int,
+        operationId: String,
+        cid: String,
+        state: String,
+        deliveryPending: Bool = false,
+        groupGeneration: UInt64,
+        epoch: UInt64,
+        groupId: String?,
+        commitSha256: String,
+        groupInfoSha256: String?,
+        eventId: String? = nil,
+        acceptanceContext: E2eeArchiveWire? = nil,
+        rejectionReason: String,
+        rejectedAt: String,
+        hasAllRequiredWireKeys: Bool = true
+    ) {
+        self.version = version
+        self.operationId = operationId
+        self.cid = cid
+        self.state = state
+        self.deliveryPending = deliveryPending
+        self.groupGeneration = groupGeneration
+        self.epoch = epoch
+        self.groupId = groupId
+        self.commitSha256 = commitSha256
+        self.groupInfoSha256 = groupInfoSha256
+        self.eventId = eventId
+        self.acceptanceContext = acceptanceContext
+        self.rejectionReason = rejectionReason
+        self.rejectedAt = rejectedAt
+        self.hasAllRequiredWireKeys = hasAllRequiredWireKeys
+        self.isEventIdExplicitlyNull = (eventId == nil)
+        if let acceptanceContext {
+            if case .null = acceptanceContext {
+                self.isAcceptanceContextExplicitlyNull = true
+            } else {
+                self.isAcceptanceContextExplicitlyNull = false
+            }
+        } else {
+            self.isAcceptanceContextExplicitlyNull = true
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let requiredKeys: [CodingKeys] = [
+            .version, .operationId, .cid, .state, .deliveryPending,
+            .groupGeneration, .epoch, .groupId, .commitSha256, .groupInfoSha256,
+            .eventId, .acceptanceContext, .rejectionReason, .rejectedAt
+        ]
+        var wireValid = requiredKeys.allSatisfy { container.contains($0) }
+
+        if let v = try? container.decode(Int.self, forKey: .version) {
+            version = v
+        } else {
+            version = -1
+            wireValid = false
+        }
+        if let op = try? container.decode(String.self, forKey: .operationId) {
+            operationId = op
+        } else {
+            operationId = ""
+            wireValid = false
+        }
+        if let c = try? container.decode(String.self, forKey: .cid) {
+            cid = c
+        } else {
+            cid = ""
+            wireValid = false
+        }
+        if let s = try? container.decode(String.self, forKey: .state) {
+            state = s
+        } else {
+            state = ""
+            wireValid = false
+        }
+        if let dp = try? container.decode(Bool.self, forKey: .deliveryPending) {
+            deliveryPending = dp
+        } else {
+            deliveryPending = true
+            wireValid = false
+        }
+        if let gen = try? container.decode(UInt64.self, forKey: .groupGeneration) {
+            groupGeneration = gen
+        } else {
+            groupGeneration = UInt64.max
+            wireValid = false
+        }
+        if let ep = try? container.decode(UInt64.self, forKey: .epoch) {
+            epoch = ep
+        } else {
+            epoch = UInt64.max
+            wireValid = false
+        }
+        if container.contains(.groupId) {
+            if (try? container.decodeNil(forKey: .groupId)) == true {
+                groupId = nil
+            } else if let s = try? container.decode(String.self, forKey: .groupId) {
+                groupId = s
+            } else {
+                groupId = nil
+                wireValid = false
+            }
+        } else {
+            groupId = nil
+            wireValid = false
+        }
+        if let cs = try? container.decode(String.self, forKey: .commitSha256) {
+            commitSha256 = cs
+        } else {
+            commitSha256 = ""
+            wireValid = false
+        }
+        if container.contains(.groupInfoSha256) {
+            if (try? container.decodeNil(forKey: .groupInfoSha256)) == true {
+                groupInfoSha256 = nil
+            } else if let s = try? container.decode(String.self, forKey: .groupInfoSha256) {
+                groupInfoSha256 = s
+            } else {
+                groupInfoSha256 = nil
+                wireValid = false
+            }
+        } else {
+            groupInfoSha256 = nil
+            wireValid = false
+        }
+
+        if container.contains(.eventId) {
+            if (try? container.decodeNil(forKey: .eventId)) == true {
+                eventId = nil
+                isEventIdExplicitlyNull = true
+            } else if let raw = try? container.decode(E2eeArchiveWire.self, forKey: .eventId) {
+                if case .null = raw {
+                    eventId = nil
+                    isEventIdExplicitlyNull = true
+                } else {
+                    eventId = raw.string ?? "<non-null>"
+                    isEventIdExplicitlyNull = false
+                }
+            } else {
+                eventId = "<invalid>"
+                isEventIdExplicitlyNull = false
+            }
+        } else {
+            eventId = nil
+            isEventIdExplicitlyNull = false
+        }
+
+        if container.contains(.acceptanceContext) {
+            if (try? container.decodeNil(forKey: .acceptanceContext)) == true {
+                acceptanceContext = nil
+                isAcceptanceContextExplicitlyNull = true
+            } else if let raw = try? container.decode(E2eeArchiveWire.self, forKey: .acceptanceContext) {
+                if case .null = raw {
+                    acceptanceContext = nil
+                    isAcceptanceContextExplicitlyNull = true
+                } else {
+                    acceptanceContext = raw
+                    isAcceptanceContextExplicitlyNull = false
+                }
+            } else {
+                acceptanceContext = .string("<invalid>")
+                isAcceptanceContextExplicitlyNull = false
+            }
+        } else {
+            acceptanceContext = nil
+            isAcceptanceContextExplicitlyNull = false
+        }
+
+        if let rr = try? container.decode(String.self, forKey: .rejectionReason) {
+            rejectionReason = rr
+        } else {
+            rejectionReason = ""
+            wireValid = false
+        }
+        if let ra = try? container.decode(String.self, forKey: .rejectedAt) {
+            rejectedAt = ra
+        } else {
+            rejectedAt = ""
+            wireValid = false
+        }
+        hasAllRequiredWireKeys = wireValid
+    }
+}
+
+/// Per-item outcome returned by `POST /v1/e2ee/channels/batch_external_join` (`B08`).
+struct BatchExternalJoinItemResult: Decodable, Sendable {
+    let cid: String
+    let operationId: String?
+    /// `"accepted"` | `"error"`
+    let status: String
+    let externalJoinReceipt: InlineExternalJoinReceiptPayload?
+    let acceptanceCursor: ExternalJoinAcceptanceCursorPayload?
+    let rejectedReceipt: BatchExternalJoinRejectedReceiptPayload?
+    let errorCode: String?
+    let expectedEpoch: UInt64?
+    let message: String?
+    let retryable: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case cid
+        case operationId = "operation_id"
+        case status
+        case externalJoinReceipt = "external_join_receipt"
+        case acceptanceCursor = "acceptance_cursor"
+        case rejectedReceipt = "rejected_receipt"
+        case errorCode = "error_code"
+        case expectedEpoch = "expected_epoch"
+        case message
+        case retryable
+    }
+
+    init(
+        cid: String,
+        operationId: String? = nil,
+        status: String,
+        externalJoinReceipt: InlineExternalJoinReceiptPayload? = nil,
+        acceptanceCursor: ExternalJoinAcceptanceCursorPayload? = nil,
+        rejectedReceipt: BatchExternalJoinRejectedReceiptPayload? = nil,
+        errorCode: String? = nil,
+        expectedEpoch: UInt64? = nil,
+        message: String? = nil,
+        retryable: Bool? = nil
+    ) {
+        self.cid = cid
+        self.operationId = operationId
+        self.status = status
+        self.externalJoinReceipt = externalJoinReceipt
+        self.acceptanceCursor = acceptanceCursor
+        self.rejectedReceipt = rejectedReceipt
+        self.errorCode = errorCode
+        self.expectedEpoch = expectedEpoch
+        self.message = message
+        self.retryable = retryable
+    }
+}
+
+/// Response body for `POST /v1/e2ee/channels/batch_external_join` (`B08`).
+struct BatchExternalJoinResponseBody: Decodable, Sendable {
+    let results: [BatchExternalJoinItemResult]
+
+    init(results: [BatchExternalJoinItemResult]) {
+        self.results = results
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case results
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        results = try container.decodeIfPresent([BatchExternalJoinItemResult].self, forKey: .results) ?? []
+    }
+}
+
+/// Per-item receipt reconciliation outcome returned by `POST /v1/e2ee/channels/external_join/receipts/batch` (`B08`).
+struct BatchExternalJoinReceiptItemResult: Decodable, Sendable {
+    let cid: String
+    let operationId: String
+    /// `"accepted"` | `"rejected"` | `"not_found"` | `"error"`
+    let status: String
+    let deliveryPending: Bool?
+    let externalJoinReceipt: InlineExternalJoinReceiptPayload?
+    let acceptanceCursor: ExternalJoinAcceptanceCursorPayload?
+    let rejectedReceipt: BatchExternalJoinRejectedReceiptPayload?
+    let rejectionReason: String?
+    let rejectedAt: String?
+    let errorCode: String?
+    let message: String?
+    let retryable: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case cid
+        case operationId = "operation_id"
+        case status
+        case deliveryPending = "delivery_pending"
+        case externalJoinReceipt = "external_join_receipt"
+        case acceptanceCursor = "acceptance_cursor"
+        case rejectedReceipt = "rejected_receipt"
+        case rejectionReason = "rejection_reason"
+        case rejectedAt = "rejected_at"
+        case errorCode = "error_code"
+        case message
+        case retryable
+    }
+
+    init(
+        cid: String,
+        operationId: String,
+        status: String,
+        deliveryPending: Bool? = nil,
+        externalJoinReceipt: InlineExternalJoinReceiptPayload? = nil,
+        acceptanceCursor: ExternalJoinAcceptanceCursorPayload? = nil,
+        rejectedReceipt: BatchExternalJoinRejectedReceiptPayload? = nil,
+        rejectionReason: String? = nil,
+        rejectedAt: String? = nil,
+        errorCode: String? = nil,
+        message: String? = nil,
+        retryable: Bool? = nil
+    ) {
+        self.cid = cid
+        self.operationId = operationId
+        self.status = status
+        self.deliveryPending = deliveryPending
+        self.externalJoinReceipt = externalJoinReceipt
+        self.acceptanceCursor = acceptanceCursor
+        self.rejectedReceipt = rejectedReceipt
+        self.rejectionReason = rejectionReason
+        self.rejectedAt = rejectedAt
+        self.errorCode = errorCode
+        self.message = message
+        self.retryable = retryable
+    }
+}
+
+/// Paginated response body for `POST /v1/e2ee/channels/external_join/receipts/batch` (`B08`).
+struct BatchExternalJoinReceiptsResponseBody: Decodable, Sendable {
+    let results: [BatchExternalJoinReceiptItemResult]
+    let truncatedByByteBudget: Bool
+    let nextOffset: Int?
+
+    init(
+        results: [BatchExternalJoinReceiptItemResult],
+        truncatedByByteBudget: Bool = false,
+        nextOffset: Int? = nil
+    ) {
+        self.results = results
+        self.truncatedByByteBudget = truncatedByByteBudget
+        self.nextOffset = nextOffset
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case results
+        case truncatedByByteBudget = "truncated_by_byte_budget"
+        case nextOffset = "next_offset"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        results = try container.decodeIfPresent([BatchExternalJoinReceiptItemResult].self, forKey: .results) ?? []
+        truncatedByByteBudget = try container.decodeIfPresent(Bool.self, forKey: .truncatedByByteBudget) ?? false
+        nextOffset = try container.decodeIfPresent(Int.self, forKey: .nextOffset)
     }
 }
 

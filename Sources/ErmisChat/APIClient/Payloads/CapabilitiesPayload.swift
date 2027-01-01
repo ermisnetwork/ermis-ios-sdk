@@ -20,17 +20,23 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
         /// When `true`, `POST /v1/e2ee/channels/{type}/{id}/external_join` `200 OK` returns additive
         /// inline canonical `external_join_receipt` and `acceptance_cursor` fields (`B06`).
         public let inlineExternalJoinReceipt: Bool
+        /// When `true`, Bellboy supports the 3 DEC084 Batch External Join endpoints (`B08`):
+        /// `POST /v1/e2ee/channels/group_info/batch`, `POST /v1/e2ee/channels/batch_external_join`,
+        /// and `POST /v1/e2ee/channels/external_join/receipts/batch`.
+        public let batchExternalJoin: Bool
 
         public init(
             selfRemoveImplicit: Bool = false,
             e2eeInviteJoinMode: Bool = false,
             kpHealthV2: Bool = false,
-            inlineExternalJoinReceipt: Bool = false
+            inlineExternalJoinReceipt: Bool = false,
+            batchExternalJoin: Bool = false
         ) {
             self.selfRemoveImplicit = selfRemoveImplicit
             self.e2eeInviteJoinMode = e2eeInviteJoinMode
             self.kpHealthV2 = kpHealthV2
             self.inlineExternalJoinReceipt = inlineExternalJoinReceipt
+            self.batchExternalJoin = batchExternalJoin
         }
 
         enum CodingKeys: String, CodingKey {
@@ -38,6 +44,7 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
             case e2eeInviteJoinMode = "e2ee_invite_join_mode"
             case kpHealthV2 = "kp_health_v2"
             case inlineExternalJoinReceipt = "inline_external_join_receipt"
+            case batchExternalJoin = "batch_external_join"
         }
 
         public init(from decoder: Decoder) throws {
@@ -46,6 +53,7 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
             e2eeInviteJoinMode = try container.decodeIfPresent(Bool.self, forKey: .e2eeInviteJoinMode) ?? false
             kpHealthV2 = try container.decodeIfPresent(Bool.self, forKey: .kpHealthV2) ?? false
             inlineExternalJoinReceipt = try container.decodeIfPresent(Bool.self, forKey: .inlineExternalJoinReceipt) ?? false
+            batchExternalJoin = try container.decodeIfPresent(Bool.self, forKey: .batchExternalJoin) ?? false
         }
     }
 
@@ -64,7 +72,8 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
             selfRemoveImplicit: false,
             e2eeInviteJoinMode: false,
             kpHealthV2: false,
-            inlineExternalJoinReceipt: false
+            inlineExternalJoinReceipt: false,
+            batchExternalJoin: false
         ),
         clientVersionPolicyEnabled: false,
         clientVersion: nil

@@ -431,6 +431,7 @@ public class ErmisClient {
         )
         e2eRepository.unifiedSyncScheduler = unifiedSyncScheduler
         e2eRepository.unifiedSyncSchedulerEnabled = config.unifiedSyncSchedulerEnabled
+        e2eRepository.batchExternalJoinConfig = config.batchExternalJoinConfig
         e2eRepository.mlsRolloutControls = config.e2eeMlsRolloutControls
         
         let messageRepository = environment.messageRepositoryBuilder(
@@ -740,6 +741,38 @@ public class ErmisClient {
             namespace: config.effectiveStorageNamespace,
             userId: token.userId,
             recomputePreviews: false
+        )
+    }
+
+    /// Overlaps native OpenMLS provider initialization concurrently with `channel_query`
+    /// (`POST /channels`) using structured concurrency (`async let`) to trim non-join cold-login
+    /// latency while recording overlapping `CP05_5` `.wasmOrNativeInit` and `.channelQuery` spans (`B08`).
+    func prepareStartupOverlappingMlsInitAndChannelQuery(
+        userId: String,
+        query: ChannelListQuery
+    ) async throws -> ChannelListPayload {
+        let shouldInitMls = config.shouldInitializeMls
+        let mls = self.mlsClient
+        let authRepo = self.authenticationRepository
+        let api = self.apiClient
+        let telemetry = self.syncStartupTelemetry
+
+        return try await BatchExternalJoinCoordinator.overlapProviderInitAndChannelQuery(
+            telemetry: telemetry,
+            initializeProvider: {
+                guard shouldInitMls else { return }
+                try await Task.detached(priority: .userInitiated) {
+                    try mls.setup(with: userId)
+                    authRepo.configureDeviceIdStore(mls.deviceIdStore)
+                }.value
+            },
+            fetchChannelQuery: {
+                try await withCheckedThrowingContinuation { continuation in
+                    api.requestChannelMetadata(query: query) { result in
+                        continuation.resume(with: result)
+                    }
+                }
+            }
         )
     }
 
