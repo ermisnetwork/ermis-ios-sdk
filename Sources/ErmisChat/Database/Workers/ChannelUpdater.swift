@@ -372,7 +372,13 @@ class ChannelUpdater: Worker {
                         }
                     }
                     if needsCatchupSync {
-                        repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin) {
+                        // #12-audit (ChannelUpdater site 1/6): Create landed at advanced epoch;
+                        // must not skip catch-up sync before releasing bootstrap readiness gate.
+                        _ = repo.schedulePostExternalJoinSync(
+                            cid: cid,
+                            isForeground: true,
+                            isBulkBackgroundJoin: false
+                        ) {
                             repo.finishBootstrapCatchup(cid: cid, targetEpoch: UInt64(max(1, acceptedEpoch)))
                             finishDelivery()
                         }
@@ -427,7 +433,13 @@ class ChannelUpdater: Worker {
                                         expectedKey: staged.idempotencyKey
                                     )
                                 }
-                                repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin)
+                                // #12-audit (ChannelUpdater site 2/6): Competing creator won;
+                                // local staged group removed so catch-up sync is mandatory.
+                                _ = repo.schedulePostExternalJoinSync(
+                                    cid: cid,
+                                    isForeground: repo.isForegroundScope(cid.rawValue),
+                                    isBulkBackgroundJoin: false
+                                )
                                 completion(.success(channelPayload ?? info.channel))
                             case .pending:
                                 _ = repo.mlsBootstrapCoordinator.handleTransmissionFailure(
@@ -636,7 +648,13 @@ class ChannelUpdater: Worker {
                                             expectedKey: staged.idempotencyKey
                                         )
                                     }
-                                    repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin)
+                                    // #12-audit (ChannelUpdater site 3/6): Staged create conflict superseded
+                                    // by competing winner; catch-up sync via UnifiedSyncScheduler is mandatory.
+                                    _ = repo.schedulePostExternalJoinSync(
+                                        cid: cid,
+                                        isForeground: repo.isForegroundScope(cid.rawValue),
+                                        isBulkBackgroundJoin: false
+                                    )
                                     completion(.failure(ClientError.Unexpected("mls_create_intent_conflict_superseded")))
                                 case .pending:
                                     repo.mlsBootstrapCoordinator.releaseInFlight(opToken)
@@ -2244,12 +2262,24 @@ class ChannelUpdater: Worker {
                         )
                     }
                     if needsCatchupSync {
-                        repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin) {
+                        // #12-audit (ChannelUpdater site 4/6): Enable encryption landed at advanced
+                        // epoch; mandatory catch-up sync before releasing bootstrap readiness gate.
+                        _ = repo.schedulePostExternalJoinSync(
+                            cid: cid,
+                            isForeground: true,
+                            isBulkBackgroundJoin: false
+                        ) {
                             repo.finishBootstrapCatchup(cid: cid, targetEpoch: UInt64(max(1, acceptedEpoch)))
                             completion?(nil)
                         }
                     } else {
-                        repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin)
+                        // #12-audit (ChannelUpdater site 5/6): Enable encryption landed at epoch 1;
+                        // route through post-join audit policy + UnifiedSyncScheduler to coalesce cleanly.
+                        _ = repo.schedulePostExternalJoinSync(
+                            cid: cid,
+                            isForeground: repo.isForegroundScope(cid.rawValue),
+                            isBulkBackgroundJoin: false
+                        )
                         completion?(nil)
                     }
                 }
@@ -2297,7 +2327,13 @@ class ChannelUpdater: Worker {
                                 expectedKey: staged.idempotencyKey
                             )
                         }
-                        repo.performE2eChannelSync(cid: cid, telemetryTrigger: .postExternalJoin)
+                        // #12-audit (ChannelUpdater site 6/6): Competing enabler won;
+                        // local candidate removed so catch-up sync via UnifiedSyncScheduler is mandatory.
+                        _ = repo.schedulePostExternalJoinSync(
+                            cid: cid,
+                            isForeground: repo.isForegroundScope(cid.rawValue),
+                            isBulkBackgroundJoin: false
+                        )
                         completion?(nil)
                     case .pending:
                         _ = repo.mlsBootstrapCoordinator.handleTransmissionFailure(

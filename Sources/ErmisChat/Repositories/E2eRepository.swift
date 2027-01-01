@@ -770,6 +770,10 @@ class E2eRepository: EventsControllerDelegate {
     private var historyPagesInFlight: [String: Bool] = [:]
     let sessionProgress = SessionSyncProgress()
     var syncStartupTelemetry: SyncStartupTelemetry?
+    /// Feature flag controlling whether sync traffic routes through `UnifiedSyncScheduler` (`B07`).
+    /// Set to `false` to roll back cleanly to the pre-B07 legacy coordinator path.
+    var unifiedSyncSchedulerEnabled: Bool = true
+    var unifiedSyncScheduler: UnifiedSyncScheduler
     private var syncProgressTicket: SessionSyncProgress.Ticket?
     private var syncIncludesStandard = false
     private var standardSyncFinishing = false
@@ -1071,6 +1075,24 @@ class E2eRepository: EventsControllerDelegate {
     private var throttleCoalescedCount = 0
     private var throttleQueuedAtMs: Double?
     private var recentlyExternalJoinedScopes: Set<String> = []
+    /// `#12-audit`: Scopes whose background post-External-Join sync was deferred (or failed /
+    /// interrupted by WS disconnect / detected metadata drift) and MUST run catch-up sync before
+    /// being considered fully caught up. Cleared ONLY upon durable `e2ee_scope_sync` success.
+    /// Guarded by `syncLock`.
+    private var needsCatchupScopes: Set<String> = []
+    /// `#12-audit` Scenario 2: Tracks live WebSocket connectivity and a monotonic disconnect counter
+    /// so any disconnect during a bulk background join forbids skipping post-join sync.
+    /// Guarded by `syncLock`.
+    private var wsConnectedDuringCurrentSession: Bool = false
+    private var wsDisconnectGeneration: UInt64 = 0
+    private var inFlightBulkJoinScopes: Set<String> = []
+    /// `#12-audit` Scenario 4: Bounded safe rewind cursor overrides for scopes with detected
+    /// `mls_epoch` / `last_message_at` outbox lag (`> 2s`). Cleared on durable sync success.
+    /// Guarded by `syncLock`.
+    private var postJoinRewindCursors: [String: ScopeSyncCursorPayload] = [:]
+    /// `#12-audit`: Latest validated server `acceptance_cursor` observed per scope during B06
+    /// External Join acceptance. Guarded by `syncLock`.
+    private var externalJoinAcceptanceCursors: [String: ExternalJoinAcceptanceCursorPayload] = [:]
     /// Monotonic connection lifecycle epoch incremented on every `ConnectionStatusUpdated`
     /// transition. While `> 0`, live WS decryption for a scope is gated until a `scope_sync`
     /// started in the current connection epoch completes for that scope. Guarded by `syncLock`.
@@ -1574,11 +1596,15 @@ class E2eRepository: EventsControllerDelegate {
     init(database: DatabaseContainer,
          eventNotificationCenter: EventNotificationCenter,
          mlsClient: MlsClient,
-         apiClient: APIClient) {
+         apiClient: APIClient,
+         unifiedSyncScheduler: UnifiedSyncScheduler = UnifiedSyncScheduler(),
+         unifiedSyncSchedulerEnabled: Bool = true) {
         self.database = database
         self.apiClient = apiClient
         self.mlsClient = mlsClient
         self.eventNotificationCenter = eventNotificationCenter
+        self.unifiedSyncScheduler = unifiedSyncScheduler
+        self.unifiedSyncSchedulerEnabled = unifiedSyncSchedulerEnabled
         self.eventController = EventsController(notificationCenter: eventNotificationCenter)
         if let encoder = apiClient.encoder as? DefaultRequestEncoder {
             encoder.mlsProofAuthorizer = MlsRequestProofAuthorizer(session: apiClient.session) { [weak self] in
@@ -1796,7 +1822,7 @@ class E2eRepository: EventsControllerDelegate {
             return enabled
         }) == true { return }
         if let connection = event as? ConnectionStatusUpdated {
-            markConnectionLifecycleTransition()
+            markConnectionLifecycleTransition(state: connection.webSocketConnectionState)
         }
         if E2eeFullSyncTriggerPolicy.shouldRunFullSync(for: event) {
             performE2eSync(trigger: "connection_established")
@@ -2271,7 +2297,11 @@ class E2eRepository: EventsControllerDelegate {
                 self.blockDurableScope(groupCid.rawValue, eventId: mlsEvent.protocolEnvelope?.eventId, error: error)
                 if mlsProtocol.type == .commit || mlsProtocol.type == .externalCommit {
                     self.markRealtimeScopeDeferred(groupCid.rawValue, gap: true)
-                    self.performE2eChannelSync(cid: groupCid, telemetryTrigger: .channelGap)
+                    self.markScopeNeedsCatchup(groupCid.rawValue)
+                    self.scheduleEpochGapSync(
+                        cid: groupCid,
+                        isForeground: self.isForegroundScope(groupCid.rawValue)
+                    )
                 }
 
             }
@@ -2730,15 +2760,39 @@ class E2eRepository: EventsControllerDelegate {
         enqueueGroupOperation(op, cidString: scopeRaw)
     }
 
-    private func markConnectionLifecycleTransition() {
+    private func markConnectionLifecycleTransition(state: WebSocketConnectionState? = nil) {
+        var shouldCancelFor4003 = false
         syncLock.lock()
         connectionSyncEpoch &+= 1
         postConnectSyncedEpochByScope.removeAll()
         realtimeContiguousMsgSeqByCid.removeAll()
         realtimeObservedCidsByScope.removeAll()
+        if let state {
+            if state.isConnected {
+                wsConnectedDuringCurrentSession = true
+            } else {
+                if wsConnectedDuringCurrentSession || state != .initialized {
+                    wsDisconnectGeneration &+= 1
+                }
+                wsConnectedDuringCurrentSession = false
+                // #12-audit Scenario 2: Any bulk background join in flight when WS disconnects
+                // is forbidden from skipping post-join sync and must be marked `needs_catchup = true`.
+                if !inFlightBulkJoinScopes.isEmpty {
+                    needsCatchupScopes.formUnion(inFlightBulkJoinScopes)
+                }
+                if case .disconnected(let source) = state,
+                   let wsErr = source.serverError?.underlyingError as? WebSocketEngineError,
+                   wsErr.code == 4003 {
+                    shouldCancelFor4003 = true
+                }
+            }
+        }
         syncLock.unlock()
         realtimeGapGate.reset()
         resetAutoHealState()
+        if shouldCancelFor4003 {
+            cancelSyncForSessionBoundary(reason: "ws_4003_unauthorized")
+        }
     }
 
     private func resetAutoHealState() {
@@ -3192,6 +3246,23 @@ class E2eRepository: EventsControllerDelegate {
             rememberDeferredRealtimeMsgSeq(canonicalMessageSequence, messageId: messageId)
             markRealtimeScopeDeferred(scope.rawValue)
             deferred(.groupEpochUnavailable)
+            // #12-audit Scenario 3: Live WS ciphertext arrived at `epoch N+2` while local group
+            // is still at `N+1`. Defer decryption and immediately schedule `e2ee_scope_sync` via
+            // `UnifiedSyncScheduler` at `P1` (foreground) / `P2` (background) so commit `N+2` is
+            // fetched & applied before decrypting.
+            if epoch >= 0,
+               let group = try? mlsClient.loadGroup(with: scope.rawValue) {
+                let isForeground = isForegroundScope(scope.rawValue)
+                let jumpAction = PostJoinSyncAuditPolicy.evaluateConcurrentEpochJump(
+                    localEpoch: group.epoch(),
+                    incomingEpoch: UInt64(epoch),
+                    isForeground: isForeground
+                )
+                if jumpAction.shouldScheduleSync {
+                    markScopeNeedsCatchup(scope.rawValue)
+                    scheduleEpochGapSync(cid: scope, isForeground: isForeground)
+                }
+            }
             return
         }
         if let firstEpoch = firstDecryptableEpoch(for: scope), epoch < firstEpoch {
@@ -3534,12 +3605,26 @@ class E2eRepository: EventsControllerDelegate {
     private func resolveSyncCursor(cidString: String, mlsJoinedAt: NSDate?, memberCreatedAt: NSDate?, deviceLoginTime: Date?) -> ScopeSyncCursorPayload? {
         var pendingJoinReceipt = false
         var joinProof: E2eeDurableInboxStore.LocalJoinReceiptProof?
+        syncLock.lock()
+        let activeRewindCursor: ScopeSyncCursorPayload? = needsCatchupScopes.contains(cidString)
+            ? postJoinRewindCursors[cidString]
+            : nil
+        syncLock.unlock()
+        let membershipBoundCursor: ScopeSyncCursorPayload? = memberCreatedAt.map {
+            Self.cursor(fromMilliseconds: Int64($0.timeIntervalSince1970 * 1000))
+        }
         if let accountId = mlsClient.userId {
             do {
                 if let durableCursor = try durableInboxStore.fetchCursor(
                     accountId: accountId,
                     scopeCid: cidString
                 ) {
+                    if let rewind = activeRewindCursor, durableCursor.isStrictlyAfter(rewind) {
+                        if let bound = membershipBoundCursor, bound.isStrictlyAfter(rewind) {
+                            return bound
+                        }
+                        return rewind
+                    }
                     return durableCursor
                 }
                 joinProof = try durableInboxStore.localJoinReceiptProof(
@@ -3553,6 +3638,12 @@ class E2eRepository: EventsControllerDelegate {
                 )
                 return nil
             }
+        }
+        if let rewind = activeRewindCursor {
+            if let bound = membershipBoundCursor, bound.isStrictlyAfter(rewind) {
+                return bound
+            }
+            return rewind
         }
 
         // Legacy migration fallback. Once a durable cursor exists it is authoritative.
@@ -3639,6 +3730,63 @@ class E2eRepository: EventsControllerDelegate {
         }
         reconcilePendingGroupInfoRepairs()
         let owner = sessionProgress.owner
+
+        if unifiedSyncSchedulerEnabled {
+            syncLock.lock()
+            let hasPriorDisconnect = wsDisconnectGeneration > 0
+            syncLock.unlock()
+            let isReconnectStormTrigger = (telemetryTrigger == .websocketReconnect)
+                || (trigger == "connection_established" && hasPriorDisconnect)
+            if isReconnectStormTrigger {
+                let scheduler = unifiedSyncScheduler
+                Task { [weak self] in
+                    guard let self, self.sessionProgress.owns(owner) else { return }
+                    do {
+                        let outcome = try await scheduler.scheduleReconnectSync(
+                            syncKind: syncKind,
+                            scopes: [],
+                            cursorKey: "reconnect_wave"
+                        ) { _ in
+                            SyncExecutionResult(returnedEvents: 0, httpStatus: nil)
+                        }
+                        guard self.sessionProgress.owns(owner) else { return }
+                        if outcome.wasCoalesced {
+                            self.syncStartupTelemetry?.recordCoalescedSyncCall(
+                                syncKind: syncKind,
+                                trigger: .websocketReconnect,
+                                scopeCount: 0,
+                                scopeKey: "empty",
+                                coalescedCount: 1,
+                                matchAnyInFlightOfSameKind: true
+                            )
+                            return
+                        }
+                        self.performE2eSyncNow(
+                            trigger: trigger,
+                            telemetryTrigger: .websocketReconnect,
+                            clearThrottleQueueFlag: true
+                        )
+                    } catch {
+                        // Cancelled on session epoch advance (logout / disconnect / account switch / WS 4003).
+                    }
+                }
+                return
+            }
+            let queuedAtMs = syncStartupTelemetry?.nowMs()
+            syncLock.lock()
+            fullSyncQueuedOnThrottle = true
+            if throttleQueuedAtMs == nil {
+                throttleQueuedAtMs = queuedAtMs
+            }
+            syncLock.unlock()
+            self.performE2eSyncNow(
+                trigger: trigger,
+                telemetryTrigger: canonicalTrigger,
+                clearThrottleQueueFlag: true
+            )
+            return
+        }
+
         let queuedAtMs = syncStartupTelemetry?.nowMs()
         syncLock.lock()
         fullSyncQueuedOnThrottle = true
@@ -4318,6 +4466,11 @@ class E2eRepository: EventsControllerDelegate {
         if isSyncing && activeSyncCids.contains(scopeCid) && !publishedCompletedSyncScopes.contains(scopeCid) {
             return .prioritizeActiveRun
         }
+        // #12-audit Scenario 1: Background post-join skip marked `needs_catchup = true`; opening
+        // the channel in foreground MUST force immediate P1 catch-up from the safe cursor!
+        if needsCatchupScopes.contains(scopeCid) {
+            return .triggerScopedSync
+        }
         if connectionSyncEpoch > 0 {
             return (postConnectSyncedEpochByScope[scopeCid] ?? 0) < connectionSyncEpoch
                 ? .triggerScopedSync : .alreadySynced
@@ -4333,10 +4486,18 @@ class E2eRepository: EventsControllerDelegate {
             readinessLock.lock()
             prioritySyncRequestedCids.insert(scopeCid)
             readinessLock.unlock()
+            if unifiedSyncSchedulerEnabled {
+                let scheduler = unifiedSyncScheduler
+                Task { await scheduler.promotePendingScope(cid: scopeCid, to: .p1High) }
+            }
         case .triggerScopedSync:
             readinessLock.lock()
             prioritySyncRequestedCids.insert(scopeCid)
             readinessLock.unlock()
+            if unifiedSyncSchedulerEnabled {
+                let scheduler = unifiedSyncScheduler
+                Task { await scheduler.promotePendingScope(cid: scopeCid, to: .p1High) }
+            }
             runSync(forCidStrings: [scopeCid], telemetryTrigger: .channelOpen, completion: nil)
         }
     }
@@ -4354,6 +4515,11 @@ class E2eRepository: EventsControllerDelegate {
             triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
             completion(current)
             return
+        }
+        // Rule 8: Unready foreground E2EE channel promotes readiness work onto P0 Reserved Foreground Slot.
+        if unifiedSyncSchedulerEnabled {
+            let scheduler = unifiedSyncScheduler
+            Task { await scheduler.promotePendingScope(cid: groupCid.rawValue, to: .p0Critical) }
         }
         let controlBlocked = (try? installedRecoveryControl(cid: groupCid.rawValue))?.control.action == .manualInterventionRequired
         if E2eeSelfHealingPolicy.shouldEscalateManualRetry(current, manualInterventionRequired: controlBlocked) {
@@ -4644,7 +4810,7 @@ class E2eRepository: EventsControllerDelegate {
             limit: 100,
             trigger: .channelGap
         )
-        apiClient.request(endpoint: replayEndpoint) { [weak self] result in
+        let handleReplayResult: (Result<E2eSyncPayload, Error>) -> Void = { [weak self] result in
             guard let self else {
                 replayTelemetryCtx?.handle.finish(result: .cancelled, returnedEvents: 0)
                 replaySpan?.end()
@@ -4673,6 +4839,82 @@ class E2eRepository: EventsControllerDelegate {
                     completion(.historyGap)
                     return
                 }
+                self.finishReplayRetainedCommitsPage(
+                    page,
+                    cid: cid,
+                    accountId: accountId,
+                    generation: generation,
+                    targetEpoch: targetEpoch,
+                    cursor: cursor,
+                    pagesRemaining: pagesRemaining,
+                    returnedEvents: returnedEvents,
+                    replayTelemetryCtx: replayTelemetryCtx,
+                    replaySpan: replaySpan,
+                    completion: completion
+                )
+            }
+        }
+        if unifiedSyncSchedulerEnabled {
+            let isForeground = isForegroundScope(cid.rawValue)
+            let request = SyncJobRequest(
+                syncKind: .e2eeScopeSync,
+                trigger: .channelGap,
+                priority: UnifiedSyncScheduler.priority(for: .channelGap, isForeground: isForeground),
+                scopes: [cid.rawValue],
+                cursorKey: "\(cursor.createdAt)|\(cursor.eventId)",
+                scopeCursors: [cid.rawValue: cursor],
+                batchable: false,
+                isForeground: isForeground
+            )
+            let scheduler = unifiedSyncScheduler
+            Task { [weak self] in
+                guard let self else {
+                    handleReplayResult(.failure(UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)))
+                    return
+                }
+                do {
+                    let outcome = try await scheduler.schedule(request) { ctx in
+                        replayTelemetryCtx?.handle.setQueueWaitMs(Double(ctx.queueWaitMs))
+                        if ctx.attempt > 0 { replayTelemetryCtx?.handle.setRetryCount(ctx.attempt) }
+                        let payload: E2eSyncPayload = try await withCheckedThrowingContinuation { cont in
+                            self.apiClient.request(endpoint: replayEndpoint) { res in
+                                cont.resume(with: res)
+                            }
+                        }
+                        return SyncExecutionResult(
+                            returnedEvents: SyncStartupTelemetry.returnedEventsCount(from: payload),
+                            httpStatus: replayTelemetryCtx?.observedHttpStatus ?? 200,
+                            hasMore: false,
+                            payload: AnySendableBox(payload)
+                        )
+                    }
+                    if let payload = outcome.payload?.typed(as: E2eSyncPayload.self) {
+                        handleReplayResult(.success(payload))
+                    } else {
+                        handleReplayResult(.failure(ClientError.Unexpected("missing_replay_payload")))
+                    }
+                } catch {
+                    handleReplayResult(.failure(error))
+                }
+            }
+        } else {
+            apiClient.request(endpoint: replayEndpoint, completion: handleReplayResult)
+        }
+    }
+
+    private func finishReplayRetainedCommitsPage(
+        _ page: E2eSyncChannelPayload,
+        cid: ChannelId,
+        accountId: String,
+        generation: Int,
+        targetEpoch: Int,
+        cursor: ScopeSyncCursorPayload,
+        pagesRemaining: Int,
+        returnedEvents: Int,
+        replayTelemetryCtx: SyncTelemetryRequestContext?,
+        replaySpan: StartupPhaseToken?,
+        completion: @escaping (RetainedReplayOutcome) -> Void
+    ) {
                 let operation = BlockOperation { [weak self] in
                     guard let self else {
                         replayTelemetryCtx?.handle.finish(result: .cancelled, returnedEvents: 0)
@@ -4747,8 +4989,6 @@ class E2eRepository: EventsControllerDelegate {
                     }
                 }
                 self.enqueueGroupOperation(operation, cidString: cid.rawValue)
-            }
-        }
     }
 
     private func enqueueBootstrap(for cid: ChannelId) {
@@ -6373,6 +6613,10 @@ class E2eRepository: EventsControllerDelegate {
             return
         }
         let groupCid = mlsGroupCid(for: cid)
+        if unifiedSyncSchedulerEnabled {
+            let scheduler = unifiedSyncScheduler
+            Task { await scheduler.promotePendingScope(cid: groupCid.rawValue, to: .p0Critical) }
+        }
         runSync(forCidStrings: [groupCid.rawValue], telemetryTrigger: .sendBlocked) { [weak self] in
             guard let self else {
                 completion(.failure(E2eeMessageEpochRecoveryError.ownerReleased))
@@ -6564,7 +6808,7 @@ class E2eRepository: EventsControllerDelegate {
         for (cid, cursor) in nextCursors {
             log.info("mls_scope_trace stage=prefetched cid=\(cid) event_id=\(cursor.eventId) created_at=\(cursor.createdAt)", subsystems: .mls)
         }
-        apiClient.request(endpoint: prefetchEndpoint) { [weak self] result in
+        let deliverPrefetch: (Result<E2eSyncPayload, Error>) -> Void = { [weak self] result in
             guard let self, self.sessionProgress.owns(owner) else {
                 prefetchTelemetryCtx?.handle.finish(result: .cancelled, returnedEvents: 0)
                 prefetchSpan?.end()
@@ -6585,6 +6829,52 @@ class E2eRepository: EventsControllerDelegate {
             }
             self.syncLock.unlock()
             consumer?(result)
+        }
+        guard unifiedSyncSchedulerEnabled else {
+            apiClient.request(endpoint: prefetchEndpoint, completion: deliverPrefetch)
+            return
+        }
+        let prefetchKind = SyncStartupTelemetry.classifySyncKind(for: .e2eSync) ?? .globalSync
+        let prefetchRequest = SyncJobRequest(
+            syncKind: prefetchKind,
+            trigger: prefetchTrigger,
+            priority: .p3Low,
+            scopes: nextCursors.keys.sorted(),
+            cursorKey: Self.canonicalCursorKey(for: nextCursors),
+            scopeCursors: nextCursors,
+            batchable: false,
+            isForeground: false
+        )
+        let scheduler = unifiedSyncScheduler
+        Task { [weak self] in
+            guard let self, self.sessionProgress.owns(owner) else {
+                deliverPrefetch(.failure(UnifiedSyncSchedulerError.sessionCancelled(reason: "owner_changed", epoch: 0)))
+                return
+            }
+            do {
+                let outcome = try await scheduler.schedule(prefetchRequest) { ctx in
+                    prefetchTelemetryCtx?.handle.setQueueWaitMs(Double(ctx.queueWaitMs))
+                    if ctx.attempt > 0 { prefetchTelemetryCtx?.handle.setRetryCount(ctx.attempt) }
+                    let payload: E2eSyncPayload = try await withCheckedThrowingContinuation { cont in
+                        self.apiClient.request(endpoint: prefetchEndpoint) { res in
+                            cont.resume(with: res)
+                        }
+                    }
+                    return SyncExecutionResult(
+                        returnedEvents: SyncStartupTelemetry.returnedEventsCount(from: payload),
+                        httpStatus: prefetchTelemetryCtx?.observedHttpStatus ?? 200,
+                        hasMore: false,
+                        payload: AnySendableBox(payload)
+                    )
+                }
+                if let payload = outcome.payload?.typed(as: E2eSyncPayload.self) {
+                    deliverPrefetch(.success(payload))
+                } else {
+                    deliverPrefetch(.failure(ClientError.Unexpected("missing_prefetch_payload")))
+                }
+            } catch {
+                deliverPrefetch(.failure(error))
+            }
         }
     }
 
@@ -6774,7 +7064,7 @@ class E2eRepository: EventsControllerDelegate {
             coalescedCount: pageCoalescedCount,
             enqueuedAtMs: pageEnqueuedAtMs
         )
-        apiClient.request(endpoint: syncEndpoint) { [weak self] result in
+        let deliverResult: (Result<E2eSyncPayload, Error>) -> Void = { [weak self] result in
             guard let self, self.sessionProgress.owns(owner) else {
                 telemetryContext?.handle.finish(result: .cancelled, returnedEvents: 0)
                 scopeSyncSpan?.end()
@@ -6791,6 +7081,58 @@ class E2eRepository: EventsControllerDelegate {
                 telemetryContext: telemetryContext,
                 scopeSyncSpan: scopeSyncSpan
             )
+        }
+        guard unifiedSyncSchedulerEnabled else {
+            apiClient.request(endpoint: syncEndpoint, completion: deliverResult)
+            return
+        }
+        let syncKind = SyncStartupTelemetry.classifySyncKind(for: .e2eSync) ?? .globalSync
+        let sortedScopes = cursors.keys.sorted()
+        let isForeground = activePrioritySyncCid(in: Set(sortedScopes)) != nil
+            || pageTrigger == .sendBlocked
+            || pageTrigger == .channelOpen
+        let priority = UnifiedSyncScheduler.priority(for: pageTrigger, isForeground: isForeground)
+        let request = SyncJobRequest(
+            syncKind: syncKind,
+            trigger: pageTrigger,
+            priority: priority,
+            scopes: sortedScopes,
+            cursorKey: Self.canonicalCursorKey(for: cursors),
+            scopeCursors: cursors,
+            batchable: false,
+            isForeground: isForeground
+        )
+        let scheduler = unifiedSyncScheduler
+        Task { [weak self] in
+            guard let self, self.sessionProgress.owns(owner) else {
+                deliverResult(.failure(UnifiedSyncSchedulerError.sessionCancelled(reason: "owner_changed", epoch: 0)))
+                return
+            }
+            do {
+                let outcome = try await scheduler.schedule(request) { ctx in
+                    telemetryContext?.handle.setQueueWaitMs(Double(ctx.queueWaitMs))
+                    if ctx.attempt > 0 { telemetryContext?.handle.setRetryCount(ctx.attempt) }
+                    if ctx.coalescedCount > 0 { telemetryContext?.handle.addCoalescedCount(ctx.coalescedCount) }
+                    let payload: E2eSyncPayload = try await withCheckedThrowingContinuation { cont in
+                        self.apiClient.request(endpoint: syncEndpoint) { res in
+                            cont.resume(with: res)
+                        }
+                    }
+                    return SyncExecutionResult(
+                        returnedEvents: SyncStartupTelemetry.returnedEventsCount(from: payload),
+                        httpStatus: telemetryContext?.observedHttpStatus ?? 200,
+                        hasMore: false,
+                        payload: AnySendableBox(payload)
+                    )
+                }
+                if let payload = outcome.payload?.typed(as: E2eSyncPayload.self) {
+                    deliverResult(.success(payload))
+                } else {
+                    deliverResult(.failure(ClientError.Unexpected("missing_sync_payload")))
+                }
+            } catch {
+                deliverResult(.failure(error))
+            }
         }
     }
 
@@ -7730,6 +8072,9 @@ class E2eRepository: EventsControllerDelegate {
             }
             realtimeGapScopes.remove(scopeCid)
             realtimeGapRetryAttempts.removeValue(forKey: scopeCid)
+            // #12-audit: Clear `needs_catchup` and rewind override ONLY after durable sync succeeds.
+            needsCatchupScopes.remove(scopeCid)
+            postJoinRewindCursors.removeValue(forKey: scopeCid)
         }
         if !runPendingFullSync && !fullSyncQueuedOnThrottle {
             for scopeCid in completedCids where deferredRealtimeScopes.contains(scopeCid)
@@ -13801,6 +14146,12 @@ class E2eRepository: EventsControllerDelegate {
                                    expectedGroupInfoSha256: giSha256
                                ) {
                                 log.info("session_join operation_id=\(operation.lowercased()) stage=accepted", subsystems: .mls)
+                                if let acceptanceCursor = response.acceptanceCursor,
+                                   acceptanceCursor.overlapAnchorCursor() != nil {
+                                    self?.syncLock.lock()
+                                    self?.externalJoinAcceptanceCursors[cid.rawValue] = acceptanceCursor
+                                    self?.syncLock.unlock()
+                                }
                                 completion(.success((candidate: frozen, initialCursor: validated.initialCursor)))
                                 return
                             }
@@ -14664,8 +15015,12 @@ class E2eRepository: EventsControllerDelegate {
         do { try archiveRecovery?.stop() } catch { log.error("archive_recovery stage=logout_clear_failed", subsystems: .mls) }
         archiveRecovery = nil
         abortSync()
+        let schedulerToCancel = unifiedSyncScheduler
+        Task { await schedulerToCancel.advanceSessionEpoch(reason: "e2e_runtime_stop") }
         syncLock.lock(); unverifiedLiveSyncScopes.removeAll(); successfulSyncScopes.removeAll(); publishedCompletedSyncScopes.removeAll(); deferredSyncCursors.removeAll(); pendingSyncReadinessScopes.removeAll()
         liveSyncCoverage.removeAll(); scopeSyncDemand.removeAll(); successfulSyncDemand.removeAll(); successfulSyncConnectionEpochs.removeAll(); activeSyncMembershipDates.removeAll()
+        needsCatchupScopes.removeAll(); postJoinRewindCursors.removeAll(); externalJoinAcceptanceCursors.removeAll(); inFlightBulkJoinScopes.removeAll()
+        wsConnectedDuringCurrentSession = false; wsDisconnectGeneration = 0
         connectionSyncEpoch = 0; postConnectSyncedEpochByScope.removeAll()
         realtimeContiguousMsgSeqByCid.removeAll(); realtimeObservedCidsByScope.removeAll()
         deferredRealtimeScopes.removeAll(); realtimeGapScopes.removeAll(); realtimeGapRetryAttempts.removeAll(); deferredRealtimeMsgSeqByMessageId.removeAll()
@@ -15153,5 +15508,452 @@ enum E2eeReconcile503Policy {
         if intent.reconcileUnknownCount >= terminalUnknownCap { return true }
         guard let firstAt = intent.reconcileUnknownFirstAtMs else { return false }
         return (nowMs - firstAt) >= terminalPostFallbackElapsedMs
+    }
+}
+
+// MARK: - B07 Unified Sync Scheduler & #12-audit Integration
+
+extension E2eRepository {
+    static func canonicalCursorKey(for cursors: [String: ScopeSyncCursorPayload]) -> String {
+        guard !cursors.isEmpty else { return "" }
+        return cursors.keys.sorted().map { key in
+            let c = cursors[key]!
+            return "\(key)=\(c.createdAt)#\(c.eventId)"
+        }.joined(separator: ";")
+    }
+
+    func isForegroundScope(_ scopeCid: String) -> Bool {
+        readinessLock.lock()
+        defer { readinessLock.unlock() }
+        return activeBootstrapCid == scopeCid || prioritySyncRequestedCids.contains(scopeCid)
+    }
+
+    func isScopeMarkedNeedsCatchup(_ scopeCid: String) -> Bool {
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        return needsCatchupScopes.contains(scopeCid)
+    }
+
+    func markScopeNeedsCatchup(_ scopeCid: String, rewindCursor: ScopeSyncCursorPayload? = nil) {
+        syncLock.lock()
+        needsCatchupScopes.insert(scopeCid)
+        if let rewindCursor {
+            if let existing = postJoinRewindCursors[scopeCid] {
+                if existing.isStrictlyAfter(rewindCursor) {
+                    postJoinRewindCursors[scopeCid] = rewindCursor
+                }
+            } else {
+                postJoinRewindCursors[scopeCid] = rewindCursor
+            }
+        }
+        syncLock.unlock()
+    }
+
+    func isWebSocketCurrentlyConnected() -> Bool {
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        return wsConnectedDuringCurrentSession
+    }
+
+    func currentWsDisconnectGeneration() -> UInt64 {
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        return wsDisconnectGeneration
+    }
+
+    func setWebSocketConnectedForAudit(_ connected: Bool) {
+        syncLock.lock()
+        if connected {
+            wsConnectedDuringCurrentSession = true
+        } else {
+            if wsConnectedDuringCurrentSession {
+                wsDisconnectGeneration &+= 1
+            }
+            wsConnectedDuringCurrentSession = false
+            if !inFlightBulkJoinScopes.isEmpty {
+                needsCatchupScopes.formUnion(inFlightBulkJoinScopes)
+            }
+        }
+        syncLock.unlock()
+    }
+
+    func beginBulkBackgroundJoinTracking(for cid: ChannelId) -> (wsConnectedAtStart: Bool, wsDisconnectGenAtStart: UInt64) {
+        let scope = mlsGroupCid(for: cid).rawValue
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        inFlightBulkJoinScopes.insert(scope)
+        return (wsConnectedDuringCurrentSession, wsDisconnectGeneration)
+    }
+
+    func endBulkBackgroundJoinTracking(for cid: ChannelId) {
+        let scope = mlsGroupCid(for: cid).rawValue
+        syncLock.lock()
+        inFlightBulkJoinScopes.remove(scope)
+        syncLock.unlock()
+    }
+
+    /// Cancels all pending/in-flight sync state on session boundary transitions
+    /// (logout, disconnect, account switch, or WS `4003` unauthorized close).
+    func cancelSyncForSessionBoundary(reason: String) {
+        abortSync()
+        let scheduler = unifiedSyncScheduler
+        Task { await scheduler.advanceSessionEpoch(reason: reason) }
+    }
+
+    /// `#12-audit` Scenario 3: Schedules an immediate epoch-gap sync via `UnifiedSyncScheduler`
+    /// at `P1` (foreground) or `P2` (background) before decrypting an `epoch N+2` WS event.
+    func scheduleEpochGapSync(cid: ChannelId, isForeground: Bool) {
+        let scope = mlsGroupCid(for: cid)
+        if unifiedSyncSchedulerEnabled {
+            let scheduler = unifiedSyncScheduler
+            let targetPriority: SyncPriority = isForeground ? .p1High : .p2Normal
+            Task { await scheduler.promotePendingScope(cid: scope.rawValue, to: targetPriority) }
+        }
+        if isForeground {
+            readinessLock.lock()
+            prioritySyncRequestedCids.insert(scope.rawValue)
+            readinessLock.unlock()
+        }
+        let trigger: SyncTelemetryTrigger = isForeground ? .channelOpen : .channelGap
+        performE2eChannelSync(cid: scope, telemetryTrigger: trigger)
+    }
+
+    /// `#12-audit`: Evaluates `PostJoinSyncAuditPolicy` for all `post_external_join` call sites
+    /// (including all 6 `ChannelUpdater` bootstrap/enable sites and background bulk External Joins).
+    ///
+    /// - When skipping is permitted (bulk background join + non-foreground + non-historical +
+    ///   not retired-admitted rejoin + WS connected throughout + valid server `acceptance_cursor`):
+    ///   persists the server-anchored safe cursor, sets `needs_catchup = true`, and skips the
+    ///   immediate HTTP sync until foreground open (`P1`) or drift/epoch-gap escalation.
+    /// - Otherwise marks `needs_catchup = true` and schedules catch-up sync via `UnifiedSyncScheduler`.
+    @discardableResult
+    func schedulePostExternalJoinSync(
+        cid: ChannelId,
+        isForeground: Bool? = nil,
+        isBulkBackgroundJoin: Bool = false,
+        isHistorical: Bool = false,
+        isRetiredAdmittedRejoin: Bool = false,
+        wsConnectedAtStart: Bool? = nil,
+        wsDisconnectGenAtStart: UInt64? = nil,
+        acceptanceCursor: ExternalJoinAcceptanceCursorPayload? = nil,
+        completion: (() -> Void)? = nil
+    ) -> PostJoinSyncDecision {
+        let scope = mlsGroupCid(for: cid)
+        let scopeRaw = scope.rawValue
+        let resolvedForeground = isForeground ?? isForegroundScope(scopeRaw)
+
+        syncLock.lock()
+        let wsConnectedNow = wsConnectedDuringCurrentSession
+        let currentDisconnectGen = wsDisconnectGeneration
+        let storedAcceptanceCursor = acceptanceCursor ?? externalJoinAcceptanceCursors[scopeRaw]
+        let alreadyFlaggedMidBulk = needsCatchupScopes.contains(scopeRaw)
+        syncLock.unlock()
+
+        let connectedStart = wsConnectedAtStart ?? wsConnectedNow
+        let disconnectedDuring = (wsDisconnectGenAtStart.map { $0 != currentDisconnectGen } ?? false)
+            || (isBulkBackgroundJoin && !wsConnectedNow)
+            || (isBulkBackgroundJoin && alreadyFlaggedMidBulk && !connectedStart)
+
+        let decision = PostJoinSyncAuditPolicy.evaluateSkipBackgroundPostJoinSync(
+            PostJoinSyncEligibilityInput(
+                cid: scopeRaw,
+                isBulkBackgroundJoin: isBulkBackgroundJoin,
+                isForeground: resolvedForeground,
+                isHistorical: isHistorical,
+                isRetiredAdmittedRejoin: isRetiredAdmittedRejoin,
+                isWebSocketConnectedAtJoinStart: connectedStart,
+                isWebSocketConnectedAtJoinComplete: wsConnectedNow,
+                webSocketDisconnectedDuringJoin: disconnectedDuring,
+                acceptanceCursor: storedAcceptanceCursor
+            )
+        )
+
+        var membershipCursor: ScopeSyncCursorPayload?
+        var existingSavedCursor: ScopeSyncCursorPayload?
+        e2eReadContext.performAndWait {
+            if let dto = ChannelDTO.load(cid: scope, context: e2eReadContext),
+               let memberCreatedAt = dto.membership?.memberCreatedAt {
+                membershipCursor = Self.cursor(
+                    fromMilliseconds: Int64(memberCreatedAt.timeIntervalSince1970 * 1000)
+                )
+            }
+        }
+        if let accountId = mlsClient.userId {
+            existingSavedCursor = try? durableInboxStore.fetchCursor(accountId: accountId, scopeCid: scopeRaw)
+        }
+        let safeCursor = PostJoinSyncAuditPolicy.computeSafePostJoinCursor(
+            acceptanceCursor: storedAcceptanceCursor,
+            membershipCursor: membershipCursor,
+            existingSavedCursor: existingSavedCursor
+        )
+
+        // Always mark `needs_catchup = true`; cleared ONLY after durable `e2ee_scope_sync` succeeds.
+        markScopeNeedsCatchup(scopeRaw, rewindCursor: safeCursor)
+
+        if decision.shouldSkipImmediateSync {
+            completion?()
+            return decision
+        }
+
+        if resolvedForeground {
+            readinessLock.lock()
+            prioritySyncRequestedCids.insert(scopeRaw)
+            readinessLock.unlock()
+            if unifiedSyncSchedulerEnabled {
+                let scheduler = unifiedSyncScheduler
+                Task { await scheduler.promotePendingScope(cid: scopeRaw, to: decision.recommendedPriority) }
+            }
+        }
+
+        if let completion {
+            performE2eChannelSync(cid: scope, telemetryTrigger: .postExternalJoin, completion: completion)
+        } else {
+            performE2eChannelSync(cid: scope, telemetryTrigger: .postExternalJoin)
+        }
+        return decision
+    }
+
+    /// `#12-audit` Scenario 4: Cross-checks local MLS epoch & saved cursor against `/sync` or
+    /// channel metadata (`channel.mls_epoch`, `last_message_at`) to detect outbox delivery delay
+    /// exceeding the `2s` overlap window, rewinds safely within membership bounds, marks
+    /// `needs_catchup = true`, and schedules catch-up sync via `UnifiedSyncScheduler`.
+    @discardableResult
+    func reconcileChannelMetadataDrift(
+        cid: ChannelId,
+        serverMlsEpoch: Int?,
+        serverLastMessageAt: Date?,
+        isForeground: Bool? = nil,
+        completion: (() -> Void)? = nil
+    ) -> MetadataDriftAction {
+        let scope = mlsGroupCid(for: cid)
+        let scopeRaw = scope.rawValue
+        guard let group = try? mlsClient.loadGroup(with: scopeRaw) else {
+            completion?()
+            return .inSync
+        }
+        let localEpoch = group.epoch()
+        let resolvedForeground = isForeground ?? isForegroundScope(scopeRaw)
+
+        var membershipCursor: ScopeSyncCursorPayload?
+        e2eReadContext.performAndWait {
+            if let dto = ChannelDTO.load(cid: scope, context: e2eReadContext),
+               let memberCreatedAt = dto.membership?.memberCreatedAt {
+                membershipCursor = Self.cursor(
+                    fromMilliseconds: Int64(memberCreatedAt.timeIntervalSince1970 * 1000)
+                )
+            }
+        }
+        let savedCursor: ScopeSyncCursorPayload? = mlsClient.userId.flatMap {
+            try? durableInboxStore.fetchCursor(accountId: $0, scopeCid: scopeRaw)
+        } ?? e2eSyncCursor(for: scopeRaw)
+
+        syncLock.lock()
+        let acceptanceCursor = externalJoinAcceptanceCursors[scopeRaw]
+        syncLock.unlock()
+
+        let serverEpochU64 = serverMlsEpoch.flatMap { $0 >= 0 ? UInt64($0) : nil }
+        let action = PostJoinSyncAuditPolicy.evaluateMetadataDrift(
+            localEpoch: localEpoch,
+            serverMlsEpoch: serverEpochU64,
+            savedCursor: savedCursor,
+            serverLastMessageAt: serverLastMessageAt,
+            membershipCursor: membershipCursor,
+            acceptanceCursor: acceptanceCursor,
+            isForeground: resolvedForeground
+        )
+
+        switch action {
+        case .inSync:
+            completion?()
+            return .inSync
+        case .needsCatchup(let priority, let rewindCursor):
+            markScopeNeedsCatchup(scopeRaw, rewindCursor: rewindCursor)
+            if unifiedSyncSchedulerEnabled {
+                let scheduler = unifiedSyncScheduler
+                Task { await scheduler.promotePendingScope(cid: scopeRaw, to: priority) }
+            }
+            let trigger: SyncTelemetryTrigger = resolvedForeground ? .channelOpen : .channelGap
+            if let completion {
+                performE2eChannelSync(cid: scope, telemetryTrigger: trigger, completion: completion)
+            } else {
+                performE2eChannelSync(cid: scope, telemetryTrigger: trigger)
+            }
+            return action
+        }
+    }
+
+    /// Lightweight metadata drift sweep after channel-list saves for already-synced or
+    /// `needs_catchup` E2EE channels (`#12-audit` Scenario 4).
+    func reconcileChannelMetadataDrift(channels: [ChannelPayload]) {
+        guard !channels.isEmpty else { return }
+        for payload in channels where payload.channel.mlsEnabled {
+            let scope = mlsGroupCid(for: payload.channel.cid)
+            let scopeRaw = scope.rawValue
+            syncLock.lock()
+            let eligible = needsCatchupScopes.contains(scopeRaw) || liveSyncCoverage[scopeRaw] != nil
+            syncLock.unlock()
+            guard eligible else { continue }
+            let serverEpoch = payload.channel.mlsEpoch
+            let lastMessageAt = payload.messages.map(\.createdAt).max() ?? payload.channel.lastMessageAt
+            _ = reconcileChannelMetadataDrift(
+                cid: scope,
+                serverMlsEpoch: serverEpoch,
+                serverLastMessageAt: lastMessageAt
+            )
+        }
+    }
+
+    /// Coordinated `.channelSync` (`GET /channels/{type}/{id}/sync`) routed through
+    /// `UnifiedSyncScheduler` with its own isolated channel cursor lane (never merged with
+    /// `global_sync` or `e2ee_scope_sync`).
+    func performChannelMlsSync(
+        cid: ChannelId,
+        cursorKey: String = "",
+        trigger: SyncTelemetryTrigger = .channelGap,
+        isForeground: Bool? = nil,
+        completion: @escaping (Result<MlsSyncPayload, Error>) -> Void
+    ) {
+        let endpoint = Endpoint<MlsSyncPayload>.syncMls(cid: cid)
+        guard unifiedSyncSchedulerEnabled else {
+            apiClient.request(endpoint: endpoint, completion: completion)
+            return
+        }
+        let resolvedForeground = isForeground ?? isForegroundScope(cid.rawValue)
+        let request = SyncJobRequest(
+            syncKind: .channelSync,
+            trigger: trigger,
+            priority: UnifiedSyncScheduler.priority(for: trigger, isForeground: resolvedForeground),
+            scopes: [cid.rawValue],
+            cursorKey: cursorKey,
+            batchable: false,
+            isForeground: resolvedForeground
+        )
+        let scheduler = unifiedSyncScheduler
+        Task { [weak self] in
+            guard let self else {
+                completion(.failure(UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)))
+                return
+            }
+            do {
+                let outcome = try await scheduler.schedule(request) { _ in
+                    let payload: MlsSyncPayload = try await withCheckedThrowingContinuation { cont in
+                        self.apiClient.request(endpoint: endpoint) { res in
+                            cont.resume(with: res)
+                        }
+                    }
+                    return SyncExecutionResult(
+                        returnedEvents: 0,
+                        httpStatus: 200,
+                        hasMore: false,
+                        payload: AnySendableBox(payload)
+                    )
+                }
+                if let payload = outcome.payload?.typed(as: MlsSyncPayload.self) {
+                    completion(.success(payload))
+                } else {
+                    completion(.failure(ClientError.Unexpected("missing_channel_sync_payload")))
+                }
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
+    /// Coordinated `.e2eeScopeSync` (`GET /v1/e2ee/channels/{type}/{id}/sync`) routed through
+    /// `UnifiedSyncScheduler` with its own isolated E2EE cursor lane and `has_more` pagination
+    /// re-submission back through the scheduler.
+    func performE2eeSingleChannelSync(
+        cid: ChannelId,
+        since: Int64,
+        limit: Int = 100,
+        trigger: SyncTelemetryTrigger = .channelGap,
+        isForeground: Bool? = nil,
+        completion: @escaping (Result<E2eChannelSyncPayload, Error>) -> Void
+    ) {
+        let endpoint = Endpoint<E2eChannelSyncPayload>.e2eChannelSync(cid: cid, since: since, limit: limit)
+        guard unifiedSyncSchedulerEnabled else {
+            apiClient.request(endpoint: endpoint, completion: completion)
+            return
+        }
+        let resolvedForeground = isForeground ?? isForegroundScope(cid.rawValue)
+        let request = SyncJobRequest(
+            syncKind: .e2eeScopeSync,
+            trigger: trigger,
+            priority: UnifiedSyncScheduler.priority(for: trigger, isForeground: resolvedForeground),
+            scopes: [cid.rawValue],
+            cursorKey: "since:\(since):limit:\(limit)",
+            batchable: false,
+            isForeground: resolvedForeground
+        )
+        let scheduler = unifiedSyncScheduler
+        Task { [weak self] in
+            guard let self else {
+                completion(.failure(UnifiedSyncSchedulerError.sessionCancelled(reason: "deallocated", epoch: 0)))
+                return
+            }
+            do {
+                let outcome = try await scheduler.schedule(request) { ctx in
+                    let pageSince: Int64 = {
+                        if ctx.cursorKey.hasPrefix("since:"),
+                           let raw = ctx.cursorKey.split(separator: ":").dropFirst().first,
+                           let parsed = Int64(raw) {
+                            return parsed
+                        }
+                        return since
+                    }()
+                    let pageEndpoint = Endpoint<E2eChannelSyncPayload>.e2eChannelSync(
+                        cid: cid,
+                        since: pageSince,
+                        limit: limit
+                    )
+                    let payload: E2eChannelSyncPayload = try await withCheckedThrowingContinuation { cont in
+                        self.apiClient.request(endpoint: pageEndpoint) { res in
+                            cont.resume(with: res)
+                        }
+                    }
+                    return SyncExecutionResult(
+                        returnedEvents: payload.events.count,
+                        httpStatus: 200,
+                        hasMore: false,
+                        payload: AnySendableBox(payload)
+                    )
+                }
+                if let payload = outcome.payload?.typed(as: E2eChannelSyncPayload.self) {
+                    completion(.success(payload))
+                } else {
+                    completion(.failure(ClientError.Unexpected("missing_e2ee_channel_sync_payload")))
+                }
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
+    /// Rule 8: Promotes an unready foreground E2EE channel's `GroupInfo -> ExternalJoin -> ScopeSync`
+    /// readiness chain onto a `P0` Reserved Foreground Slot.
+    func promoteChannelReadinessToP0(
+        cid: ChannelId,
+        trigger: SyncTelemetryTrigger = .sendBlocked,
+        readinessChain: @escaping @Sendable () async throws -> Void
+    ) async throws {
+        let scope = mlsGroupCid(for: cid).rawValue
+        readinessLock.lock()
+        activeBootstrapCid = scope
+        prioritySyncRequestedCids.insert(scope)
+        readinessLock.unlock()
+        parallelSyncScheduler.setActiveScope(scope)
+
+        guard unifiedSyncSchedulerEnabled else {
+            try await readinessChain()
+            return
+        }
+        _ = try await unifiedSyncScheduler.promoteChannelReadiness(
+            cid: scope,
+            trigger: trigger,
+            syncKind: .e2eeScopeSync
+        ) { _ in
+            try await readinessChain()
+            return SyncExecutionResult(returnedEvents: 0, httpStatus: 200)
+        }
     }
 }

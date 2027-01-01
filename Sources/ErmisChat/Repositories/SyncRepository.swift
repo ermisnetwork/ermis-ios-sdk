@@ -43,17 +43,26 @@ class SyncRepository {
     private var hasSyncSticker: Bool = false
 
     let offlineRequestsRepository: OfflineRequestsRepository
+    /// Shared client-wide unified sync scheduler (`B07`). Global, channel, and E2EE sync lanes
+    /// keep strictly separate cursors while sharing bounded concurrency and 429 backoff budget.
+    var unifiedSyncScheduler: UnifiedSyncScheduler?
+
+    var unifiedSyncSchedulerEnabled: Bool {
+        config.unifiedSyncSchedulerEnabled
+    }
 
     init(
         config: ErmisClientConfig,
         offlineRequestsRepository: OfflineRequestsRepository,
         database: DatabaseContainer,
-        apiClient: APIClient
+        apiClient: APIClient,
+        unifiedSyncScheduler: UnifiedSyncScheduler? = nil
     ) {
         self.config = config
         self.offlineRequestsRepository = offlineRequestsRepository
         self.database = database
         self.apiClient = apiClient
+        self.unifiedSyncScheduler = unifiedSyncScheduler
     }
 
     deinit {
@@ -80,11 +89,160 @@ class SyncRepository {
         }
     }
 
+    /// Coordinates a global sync task through `UnifiedSyncScheduler` (keeping the global cursor
+    /// lane strictly isolated from `channel_sync` and `e2ee_scope_sync`). Bypasses the scheduler
+    /// cleanly when `config.unifiedSyncSchedulerEnabled == false`.
+    func coordinateGlobalSync(
+        scopes: [String] = [],
+        cursorKey: String = "",
+        trigger: SyncTelemetryTrigger = .manualRefresh,
+        execute: @escaping UnifiedSyncScheduler.Executor
+    ) async throws -> SyncJobOutcome {
+        guard unifiedSyncSchedulerEnabled, let scheduler = unifiedSyncScheduler else {
+            let ctx = SyncExecutionContext(
+                syncKind: .globalSync,
+                trigger: trigger,
+                priority: UnifiedSyncScheduler.priority(for: trigger, isForeground: false),
+                scopes: scopes.sorted(),
+                cursorKey: cursorKey,
+                scopeCursors: [:],
+                sessionEpoch: 0,
+                attempt: 0,
+                pageIndex: 0,
+                queueWaitMs: 0,
+                coalescedCount: 0,
+                isFollowUp: false
+            )
+            let result = try await execute(ctx)
+            return SyncJobOutcome(
+                syncKind: .globalSync,
+                trigger: trigger,
+                scopesExecuted: ctx.scopes,
+                returnedEvents: result.returnedEvents,
+                httpStatus: result.httpStatus,
+                queueWaitMs: 0,
+                coalescedCount: 0,
+                retryCount: 0,
+                pagesExecuted: 1,
+                wasCoalesced: false,
+                sessionEpoch: 0,
+                payload: result.payload
+            )
+        }
+        let request = SyncJobRequest(
+            syncKind: .globalSync,
+            trigger: trigger,
+            scopes: scopes,
+            cursorKey: cursorKey,
+            batchable: false,
+            isForeground: false
+        )
+        return try await scheduler.schedule(request, execute: execute)
+    }
+
+    /// Coordinates a per-channel sync task (`channel_sync` lane, isolated channel `msg_seq` cursor)
+    /// through `UnifiedSyncScheduler`. Bypasses cleanly when `config.unifiedSyncSchedulerEnabled == false`.
+    func coordinateChannelSync(
+        cid: ChannelId,
+        cursorKey: String = "",
+        trigger: SyncTelemetryTrigger = .channelGap,
+        isForeground: Bool = false,
+        execute: @escaping UnifiedSyncScheduler.Executor
+    ) async throws -> SyncJobOutcome {
+        guard unifiedSyncSchedulerEnabled, let scheduler = unifiedSyncScheduler else {
+            let ctx = SyncExecutionContext(
+                syncKind: .channelSync,
+                trigger: trigger,
+                priority: UnifiedSyncScheduler.priority(for: trigger, isForeground: isForeground),
+                scopes: [cid.rawValue],
+                cursorKey: cursorKey,
+                scopeCursors: [:],
+                sessionEpoch: 0,
+                attempt: 0,
+                pageIndex: 0,
+                queueWaitMs: 0,
+                coalescedCount: 0,
+                isFollowUp: false
+            )
+            let result = try await execute(ctx)
+            return SyncJobOutcome(
+                syncKind: .channelSync,
+                trigger: trigger,
+                scopesExecuted: ctx.scopes,
+                returnedEvents: result.returnedEvents,
+                httpStatus: result.httpStatus,
+                queueWaitMs: 0,
+                coalescedCount: 0,
+                retryCount: 0,
+                pagesExecuted: 1,
+                wasCoalesced: false,
+                sessionEpoch: 0,
+                payload: result.payload
+            )
+        }
+        let request = SyncJobRequest(
+            syncKind: .channelSync,
+            trigger: trigger,
+            scopes: [cid.rawValue],
+            cursorKey: cursorKey,
+            batchable: false,
+            isForeground: isForeground
+        )
+        return try await scheduler.schedule(request, execute: execute)
+    }
+
     /// Sync with lastest version of all sticker packs.
     func syncStickers(completion: (() -> Void)? = nil) {
+        if unifiedSyncSchedulerEnabled, let scheduler = unifiedSyncScheduler {
+            let request = SyncJobRequest(
+                syncKind: .globalSync,
+                trigger: .periodicPoll,
+                priority: .p4Maintenance,
+                scopes: ["__stickers__"],
+                cursorKey: "stickers",
+                batchable: false,
+                isForeground: false
+            )
+            Task { [weak self] in
+                guard let self else {
+                    completion?()
+                    return
+                }
+                do {
+                    _ = try await scheduler.schedule(request) { _ in
+                        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<SyncExecutionResult, Error>) in
+                            self.performSyncStickersRequest {
+                                cont.resume(returning: SyncExecutionResult(returnedEvents: 0, httpStatus: 200))
+                            }
+                        }
+                    }
+                    completion?()
+                } catch {
+                    self.isSyncingSticker = false
+                    completion?()
+                }
+            }
+            return
+        }
+        performSyncStickersRequest(completion: completion)
+    }
+
+    private func performSyncStickersRequest(completion: (() -> Void)? = nil) {
+        let finishLock = NSLock()
+        var didFinish = false
+        let finishOnce: () -> Void = {
+            finishLock.lock()
+            guard !didFinish else {
+                finishLock.unlock()
+                return
+            }
+            didFinish = true
+            finishLock.unlock()
+            completion?()
+        }
         apiClient.request(endpoint: .stickerPacks()) { [weak self] result in
             guard let self else {
-                completion?()
+                finishOnce()
                 return
             }
             switch result {
@@ -92,7 +250,10 @@ class SyncRepository {
                 self.stickerPackList = stickerPackListPayload
 
                 self.database.write({ [weak self] session in
-                    guard let self else { return }
+                    guard let self else {
+                        finishOnce()
+                        return
+                    }
                     do {
                         var stickerPacks = try session.getStickerPacks()
                         // Add recents pack if needed
@@ -134,28 +295,37 @@ class SyncRepository {
                                 }
                             }
                         }                                                                                                                                             
+                        var dispatchedPackFetch = false
                         // Fetch pack that is missing, or not get full data of sticker.
                         if !packsNeedToAdd.isEmpty {
+                            dispatchedPackFetch = true
                             self.fetchStickerPacks(packsNeedToAdd, completion: { [weak self] in
                                 self?.isSyncingSticker = false
+                                finishOnce()
                             })
                         } else {
                             self.hasSyncSticker = true
                             self.isSyncingSticker = false
                         }
+                        if !dispatchedPackFetch {
+                            finishOnce()
+                        }
                     }
                     catch (let error) {
                         log.warning("[Database] Failed to get sticker packes with error: \(error)")
                         self.isSyncingSticker = false
+                        finishOnce()
                     }
                 }, completion: { error in
                     if let error {
                         log.error("[Sync] sync stickers finished with error:\(error)")
+                        finishOnce()
                     }
                 })
             case .failure(let error):
                 log.warning("[Sync] Failed to sync stickers with error: \(error)")
                 self.isSyncingSticker = false
+                finishOnce()
             }
         }
     }

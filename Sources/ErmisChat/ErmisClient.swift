@@ -174,6 +174,9 @@ public class ErmisClient {
 
     let e2eRepository: E2eRepository
 
+    /// Shared unified sync scheduler coordinating global sync, channel sync, and E2EE scope sync (`B07`).
+    public let unifiedSyncScheduler: UnifiedSyncScheduler
+
     let mlsClient: MlsClient
 
     /// One SDK-owned background transfer session for this app/environment. It is intentionally
@@ -419,12 +422,15 @@ public class ErmisClient {
             }
         )
 
+        let unifiedSyncScheduler = UnifiedSyncScheduler(config: config.unifiedSyncSchedulerConfig)
         let e2eRepository = environment.e2eRepositoryBuilder(
             databaseContainer,
             eventNotificationCenter,
             mlsClient,
             apiClient
         )
+        e2eRepository.unifiedSyncScheduler = unifiedSyncScheduler
+        e2eRepository.unifiedSyncSchedulerEnabled = config.unifiedSyncSchedulerEnabled
         e2eRepository.mlsRolloutControls = config.e2eeMlsRolloutControls
         
         let messageRepository = environment.messageRepositoryBuilder(
@@ -444,6 +450,7 @@ public class ErmisClient {
             databaseContainer,
             apiClient
         )
+        syncRepository.unifiedSyncScheduler = unifiedSyncScheduler
         let webSocketClient = factory.makeWebSocketClient(
             requestEncoder: webSocketEncoder,
             urlSessionConfiguration: urlSessionConfiguration,
@@ -487,6 +494,7 @@ public class ErmisClient {
         self.syncRepository = syncRepository
         self.walletRepository = walletRepository
         self.e2eRepository = e2eRepository
+        self.unifiedSyncScheduler = unifiedSyncScheduler
         self.notificationTokenProvider = notificationTokenProvider
         self.mlsClient = mlsClient
         self.e2eeAttachmentTransferCoordinator = e2eeAttachmentTransferCoordinator
@@ -937,6 +945,7 @@ public class ErmisClient {
     /// are received.
     public func disconnect(completion: @escaping () -> Void) {
         apiClient.clearServerCapabilitiesCache()
+        e2eRepository.cancelSyncForSessionBoundary(reason: "disconnect")
         connectionRepository.disconnect(source: .userInitiated) {
             log.info("The `ErmisClient` has been disconnected.", subsystems: .webSocket)
             completion()
@@ -968,6 +977,7 @@ public class ErmisClient {
             await self?.e2eeAttachmentOriginalDownloadCoordinator.shutdown()
         }
         do { try e2eRepository.archiveRecovery?.stop() } catch { log.error("archive_recovery stage=logout_clear_failed", subsystems: .mls) }
+        e2eRepository.cancelSyncForSessionBoundary(reason: "logout")
         authenticationRepository.logOutUser()
         // Stop tracking active components
         activeChannelControllers.removeAllObjects()
@@ -2105,6 +2115,9 @@ extension ErmisClient: AuthenticationRepositoryDelegate {
         _ = archiveRecovery
         switch state {
         case .firstConnection, .newUser:
+            if case .newUser = state {
+                e2eRepository.cancelSyncForSessionBoundary(reason: "account_switch")
+            }
             e2eRepository.loginTime = Date()
             createBackgroundWorkers()
         case .newToken:
@@ -2138,7 +2151,12 @@ extension ErmisClient: ConnectionStateDelegate {
             if wasPreviouslyConnected, syncStartupTelemetry.currentSessionMode != .reconnect {
                 syncStartupTelemetry.beginStartupSession(mode: .reconnect)
             }
-        case .initialized, .waitingForConnectionId, .disconnecting, .disconnected:
+        case .disconnected(let source):
+            if let wsError = source.serverError?.underlyingError as? WebSocketEngineError,
+               wsError.code == 4003 {
+                e2eRepository.cancelSyncForSessionBoundary(reason: "ws_4003_unauthorized")
+            }
+        case .initialized, .waitingForConnectionId, .disconnecting:
             break
         }
         connectionRepository.handleConnectionUpdate(

@@ -1183,6 +1183,9 @@ public final class SyncStartupTelemetry: @unchecked Sendable {
         if case MlsMutationExecutorError.operationCancelled = error {
             return true
         }
+        if case UnifiedSyncSchedulerError.sessionCancelled = error {
+            return true
+        }
         return false
     }
 
