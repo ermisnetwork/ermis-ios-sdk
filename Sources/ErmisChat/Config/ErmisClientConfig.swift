@@ -135,6 +135,16 @@ public struct ErmisClientConfig {
     /// Independent, fail-closed controls for staged MLS replay, fallback, and repair rollout.
     public var e2eeMlsRolloutControls = E2eeMlsRolloutControls()
 
+    /// Enables the B07 `UnifiedSyncScheduler` across global sync, channel sync, and E2EE scope sync.
+    ///
+    /// Defaults to `true`. Set to `false` to roll back cleanly to the pre-B07 legacy coordinator path
+    /// without any wire protocol or database schema changes.
+    public var unifiedSyncSchedulerEnabled: Bool = true
+
+    /// Tuning parameters (bounded concurrency, reserved foreground slots, reconnect debounce,
+    /// anti-starvation fairness, and 429 retry/circuit-breaker settings) for `UnifiedSyncScheduler`.
+    public var unifiedSyncSchedulerConfig = UnifiedSyncSchedulerConfig()
+
     /// Compatibility for expired leaves already in a Welcome/External Join tree (enabled by default).
     /// Keeps signatures, not-before, lifetime bounds and fresh Add validation strict.
     /// The setting is immutable for the MLS owner created from this configuration.

@@ -812,7 +812,7 @@ private enum E2ePayloadAttachmentWire: Decodable {
 /// `created_at` is an RFC3339 timestamp string; `event_id` breaks ties between events that
 /// share the same timestamp so pagination never skips or replays a same-timestamp event.
 /// Kept as strings end-to-end so the exact server cursor is echoed back verbatim.
-public struct ScopeSyncCursorPayload: Codable, Equatable {
+public struct ScopeSyncCursorPayload: Codable, Equatable, Sendable {
     public let createdAt: String
     public let eventId: String
 
@@ -1052,7 +1052,7 @@ struct InlineExternalJoinReceiptPayload: Decodable {
 /// NOTE: `acceptance_cursor` is NOT an atomic watermark of `e2ee_sync_index` (outbox delivery is
 /// eventual); clients MUST apply `recommended_overlap_ms` + local `event_id`/`epoch` deduplication
 /// and never disable required foreground/gap post-sync.
-public struct ExternalJoinAcceptanceCursorPayload: Decodable, Equatable {
+public struct ExternalJoinAcceptanceCursorPayload: Decodable, Equatable, Sendable {
     public static let defaultOverlapMs: Int64 = 2_000
     public static let maxOverlapMs: Int64 = 60_000
     public static let canonicalOrdering = "created_at_us_asc_event_id_asc"

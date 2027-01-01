@@ -341,6 +341,9 @@ private extension ChannelListUpdater {
         // Register exact latest-message demand before bootstrap can finish.
         e2eRepository?.requestChannelListPreviews(payload.channels)
         e2eRepository?.handlePersistedEncryptedChannels(payload)
+        // #12-audit Scenario 4: Cross-check server `mls_epoch` / `last_message_at` against
+        // already-synced or `needs_catchup` scopes to recover outbox delivery delays > 2s.
+        e2eRepository?.reconcileChannelMetadataDrift(channels: payload.channels)
     }
 
     func writeChannelListPayload(
