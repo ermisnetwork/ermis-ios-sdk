@@ -1376,6 +1376,23 @@ public class ErmisClient {
         e2eRepository.ensureE2eeReady(for: cid, completion: completion)
     }
 
+    /// Resets the local per-channel External Commit Resync retry budget and triggers an explicit
+    /// user-initiated recovery pass for a channel in `.degradedNeedsUserRetry` (`B09`).
+    public func retryE2eeChannelResync(
+        for cid: ChannelId,
+        completion: @escaping (E2eeChannelReadiness) -> Void
+    ) {
+        e2eRepository.retryExternalCommitResync(for: cid, completion: completion)
+    }
+
+    /// Resets the local per-channel External Commit Resync retry budget without immediately
+    /// triggering network sync (`B09`). Respects active server `Retry-After` cooldown unless
+    /// `clearCooldown` is explicitly `true`.
+    @discardableResult
+    public func resetE2eeChannelResyncBudget(for cid: ChannelId, clearCooldown: Bool = false) -> Bool {
+        e2eRepository.resetExternalCommitResyncBudget(for: cid, clearCooldown: clearCooldown)
+    }
+
     func createBackgroundWorkers() {
         guard config.isClientInActiveMode else { return }
 

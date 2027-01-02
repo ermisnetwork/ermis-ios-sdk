@@ -136,6 +136,7 @@ struct ErmisApiError: Error {
     public let message: String
     public let reason: String?
     public let retryAfterHeader: String?
+    public let retryAfterSeconds: UInt64?
     public let channelConditions: [ChannelConditionPayload]?
     let mlsRebootstrapState: MlsRebootstrapState?
     let mlsRebootstrapReason: MlsRebootstrapReason?
@@ -148,19 +149,28 @@ struct ErmisApiError: Error {
         self.message = payload.message
         self.reason = payload.reason
         self.retryAfterHeader = retryAfterHeader
+        self.retryAfterSeconds = payload.retryAfterSeconds
         self.channelConditions = payload.channelCondtions
         self.mlsRebootstrapState = payload.mlsRebootstrapState
         self.mlsRebootstrapReason = payload.mlsRebootstrapReason
         self.mlsRebootstrapRetryable = payload.mlsRebootstrapRetryable
     }
 
-    init(type: ErmisErrorType, statusCode: Int, message: String, reason: String? = nil, retryAfterHeader: String? = nil) {
+    init(
+        type: ErmisErrorType,
+        statusCode: Int,
+        message: String,
+        reason: String? = nil,
+        retryAfterHeader: String? = nil,
+        retryAfterSeconds: UInt64? = nil
+    ) {
         self.type = type
         self.code = type.code
         self.httpStatusCode = statusCode
         self.message = message
         self.reason = reason
         self.retryAfterHeader = retryAfterHeader
+        self.retryAfterSeconds = retryAfterSeconds
         self.channelConditions = nil
         self.mlsRebootstrapState = nil
         self.mlsRebootstrapReason = reason.flatMap(MlsRebootstrapReason.init(rawValue:))
@@ -168,7 +178,11 @@ struct ErmisApiError: Error {
     }
 
     var ermisErrorPayload: ErmisErrorPayload {
-        return .init(ermisCode: code, message: message, reason: reason)
+        return .init(ermisCode: code, message: message, reason: reason, retryAfterSeconds: retryAfterSeconds)
+    }
+
+    public var isResyncCooldownExceeded: Bool {
+        httpStatusCode == 429 && reason == MlsExternalCommitResyncCoordinator.resyncCooldownExceededReason
     }
 }
 

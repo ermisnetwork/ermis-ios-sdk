@@ -13,8 +13,11 @@ struct ErmisErrorPayload: Decodable {
     /// A error message.
     public let message: String
     /// Raw machine-readable Bellboy error `reason` (e.g. `mls_device_unauthorized`,
-    /// `key_package_idempotency_replay_unavailable`, `key_package_idempotency_conflict`).
+    /// `key_package_idempotency_replay_unavailable`, `key_package_idempotency_conflict`,
+    /// `resync_cooldown_exceeded`).
     public let reason: String?
+    /// Optional server-advised cooldown delay in seconds (e.g. HTTP `429 resync_cooldown_exceeded`).
+    public let retryAfterSeconds: UInt64?
     /// A channel conditions if have
     public let channelCondtions: [ChannelConditionPayload]?
     let mlsRebootstrapState: MlsRebootstrapState?
@@ -28,6 +31,7 @@ struct ErmisErrorPayload: Decodable {
     enum CodingKeys: String, CodingKey {
         case ermisCode = "ermis_code"
         case message
+        case retryAfterSeconds = "retry_after_seconds"
         case channelConditions = "channel_conditions"
         case mlsRebootstrapState = "state"
         case mlsRebootstrapReason = "reason"
@@ -60,6 +64,7 @@ struct ErmisErrorPayload: Decodable {
         self.hasExplicitErmisCode = decodedCode != nil
         self.message = decodedMessage ?? decodedReason ?? ""
         self.reason = decodedReason
+        self.retryAfterSeconds = try container.decodeIfPresent(UInt64.self, forKey: .retryAfterSeconds)
         self.channelCondtions = try container.decodeIfPresent([ChannelConditionPayload].self,
                                                               forKey: .channelConditions)
         self.mlsRebootstrapState = decodedState
@@ -74,11 +79,12 @@ struct ErmisErrorPayload: Decodable {
         self.operationKey = try container.decodeIfPresent(String.self, forKey: .operationKey)
     }
 
-    init(ermisCode: Int, message: String, reason: String? = nil) {
+    init(ermisCode: Int, message: String, reason: String? = nil, retryAfterSeconds: UInt64? = nil) {
         self.ermisCode = ermisCode
         self.hasExplicitErmisCode = true
         self.message = message
         self.reason = reason
+        self.retryAfterSeconds = retryAfterSeconds
         self.channelCondtions = nil
         self.mlsRebootstrapState = nil
         self.mlsRebootstrapReason = reason.flatMap(MlsRebootstrapReason.init(rawValue:))

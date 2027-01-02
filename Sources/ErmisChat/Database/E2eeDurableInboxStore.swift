@@ -1347,6 +1347,10 @@ final class E2eeDurableInboxStore {
             request.fetchBatchSize = 100
             let resolvedAt = Date().bridgeDate
             for event in try context.fetch(request) {
+                // Never downgrade an already-decrypted historical event during retained-group resync.
+                if event.applicationDisposition == E2eeApplicationDisposition.decrypted.rawValue {
+                    continue
+                }
                 guard let envelope = try? JSONDecoder.default.decode(
                     E2eSyncEventEnvelope.self,
                     from: event.rawEnvelope

@@ -67,8 +67,9 @@
     "session_http category=(metadata|profile|sync|generation|join_submit|join_receipt|group_info|control|keypackage|invite_accept|invite|message|auth|other) stage=(network_queued|network_admitted|response_received|network_failed|decode_succeeded|decode_failed) request_id=[a-f0-9-]{36} status=[0-9]{1,3} bytes=[0-9]{1,12} elapsed_ms=[0-9]{1,12}(?![0-9])",
     "session_native request_id=[a-f0-9-]{36} stage=(queued|started|finished) scopes=[0-9]{1,8} elapsed_ms=[0-9]{1,12}(?![0-9])",
     "session_bootstrap scope_sha256=[a-f0-9]{64} stage=(started|settled) result=(pending|ready|failed|blocked) elapsed_ms=[0-9]{1,12}(?![0-9])",
-    "session_readiness_guard scope_sha256=[a-f0-9]{64} reason=(membership|live_sync|protocol|membership_mutation|group_missing|group_nonoperational|join_receipt)(?![a-z_])",
-    "session_join operation_id=[a-f0-9-]{36} stage=(receipt|submit|accepted)(?![a-z_])"
+    "session_readiness_guard scope_sha256=[a-f0-9]{64} reason=(membership|live_sync|protocol|membership_mutation|group_missing|group_nonoperational|join_receipt|resync_budget_exhausted)(?![a-z_])",
+    "session_join operation_id=[a-f0-9-]{36} stage=(receipt|submit|accepted)(?![a-z_])",
+    "mls_external_commit_resync scope_sha256=[a-f0-9]{64} endpoint=(single|batch|recovery|user_retry) status=(started|accepted|lost_response_recovered|cooldown_deferred|retry_failed|degraded_needs_user_retry|budget_reset) is_resync=(true|false) removed_own_leaf_index=(?:[0-9]{1,10}|none) attempt_count=[0-9]{1,6} retry_after_seconds=(?:[0-9]{1,10}|none)(?![0-9a-z_])"
   ],
   "join_stages": [
     "application_epoch_classified",
@@ -179,7 +180,8 @@
         "no_matching_keypackage",
         "not_targeted",
         "not_targeted_device",
-        "payload_invalid"
+        "payload_invalid",
+        "resync_cooldown_exceeded"
       ]
     },
     {
@@ -236,7 +238,9 @@
         "history_incomplete",
         "waiting_for_repair",
         "client_upgrade_required",
-        "infrastructure_retryable"
+        "infrastructure_retryable",
+        "manual_intervention_required",
+        "degraded_needs_user_retry"
       ]
     }
   ]
