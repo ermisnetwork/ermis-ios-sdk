@@ -25,6 +25,7 @@ struct Endpoint<ResponseType: Decodable>: Codable {
     var localMlsGuard: (() throws -> Void)? = nil
     var localMlsDeadline: Date? = nil
     var localMlsTimeoutReason: String = "key_package_operation_expired"
+    var localSyncTelemetryContext: SyncTelemetryRequestContext? = nil
 
     init(
         path: EndpointPath,

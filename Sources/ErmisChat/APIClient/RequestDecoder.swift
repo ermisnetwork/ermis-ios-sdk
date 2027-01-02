@@ -77,8 +77,11 @@ struct DefaultRequestDecoder: RequestDecoder {
         if let ermisErrorPayload = try? JSONDecoder.default.decode(ErmisErrorPayload.self, from: data),
            (!isHttpSuccess || ermisErrorPayload.hasExplicitErmisCode) {
             let ermisApiError: ErmisApiError
-            ermisApiError = ErmisApiError(payload: ermisErrorPayload,
-                                          httpStatusCode: httpResponse.statusCode)
+            ermisApiError = ErmisApiError(
+                payload: ermisErrorPayload,
+                httpStatusCode: httpResponse.statusCode,
+                retryAfterHeader: httpResponse.value(forHTTPHeaderField: "Retry-After")
+            )
             if ermisApiError.isInvalidTokenError {
                 log.info("Request failed because of an experied token.", subsystems: .httpRequests)
                 throw ClientError.ExpiredToken()
@@ -112,7 +115,8 @@ struct DefaultRequestDecoder: RequestDecoder {
             }
             throw ErmisApiError(type: .unknown,
                                 statusCode: httpResponse.statusCode,
-                                message: resolvedMessage)
+                                message: resolvedMessage,
+                                retryAfterHeader: httpResponse.value(forHTTPHeaderField: "Retry-After"))
         }
 
         if let responseAsData = data as? ResponseType {

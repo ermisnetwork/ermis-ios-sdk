@@ -701,3 +701,140 @@ public struct GiPublicationTarget: Encodable {
     let groupId: String?
     enum CodingKeys: String, CodingKey { case groupGeneration = "group_generation", groupId = "group_id" }
 }
+
+// MARK: - DEC084 Batch External Join Request Bodies (B08)
+
+/// Single channel selector for `POST /v1/e2ee/channels/group_info/batch` (`B08`).
+public struct BatchGroupInfoChannelRequest: Encodable, Equatable, Sendable {
+    public let cid: String
+    public let projectId: String?
+
+    public init(cid: String, projectId: String? = nil) {
+        self.cid = cid
+        self.projectId = KeyPackageIdempotency.validUuidOrNil(projectId)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case cid
+        case projectId = "project_id"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(cid, forKey: .cid)
+        try container.encodeIfPresent(projectId, forKey: .projectId)
+    }
+}
+
+/// Request body for `POST /v1/e2ee/channels/group_info/batch` (`B08`).
+public struct BatchGetGroupInfoRequestBody: Encodable, Equatable, Sendable {
+    public let channels: [BatchGroupInfoChannelRequest]
+
+    public init(channels: [BatchGroupInfoChannelRequest]) {
+        self.channels = channels
+    }
+}
+
+/// Single item in `POST /v1/e2ee/channels/batch_external_join` (`B08`).
+///
+/// Requires a mandatory non-nil lowercase UUID `operation_id`, canonical base64 `commit`,
+/// `group_info`, and optional `group_id`.
+public struct BatchExternalJoinItemRequest: Encodable, Equatable, Sendable {
+    public let cid: String
+    public let projectId: String?
+    public let operationId: String
+    public let epoch: UInt64
+    public let groupGeneration: UInt64
+    public let groupId: [UInt8]?
+    public let commit: [UInt8]
+    public let groupInfo: [UInt8]
+
+    public init(
+        cid: String,
+        projectId: String? = nil,
+        operationId: String,
+        epoch: UInt64,
+        groupGeneration: UInt64 = 0,
+        groupId: Data? = nil,
+        commit: Data,
+        groupInfo: Data
+    ) {
+        self.cid = cid
+        self.projectId = KeyPackageIdempotency.validUuidOrNil(projectId)
+        self.operationId = operationId.lowercased()
+        self.epoch = epoch
+        self.groupGeneration = groupGeneration
+        self.groupId = groupId?.uint8Array
+        self.commit = commit.uint8Array
+        self.groupInfo = groupInfo.uint8Array
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case cid
+        case projectId = "project_id"
+        case operationId = "operation_id"
+        case epoch
+        case groupGeneration = "group_generation"
+        case groupId = "group_id"
+        case commit
+        case groupInfo = "group_info"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(cid, forKey: .cid)
+        try container.encodeIfPresent(projectId, forKey: .projectId)
+        try container.encode(operationId, forKey: .operationId)
+        try container.encode(epoch, forKey: .epoch)
+        try container.encode(groupGeneration, forKey: .groupGeneration)
+        if let groupId {
+            try container.encodeE2eeBytes(groupId, forKey: .groupId)
+        }
+        try container.encodeE2eeBytes(commit, forKey: .commit)
+        try container.encodeE2eeBytes(groupInfo, forKey: .groupInfo)
+    }
+}
+
+/// Request body for `POST /v1/e2ee/channels/batch_external_join` (`B08`).
+public struct BatchExternalJoinRequestBody: Encodable, Equatable, Sendable {
+    public let items: [BatchExternalJoinItemRequest]
+
+    public init(items: [BatchExternalJoinItemRequest]) {
+        self.items = items
+    }
+}
+
+/// Single `(cid, operation_id)` lookup selector for `POST /v1/e2ee/channels/external_join/receipts/batch` (`B08`).
+public struct BatchExternalJoinReceiptQueryItem: Encodable, Equatable, Sendable {
+    public let cid: String
+    public let operationId: String
+    public let projectId: String?
+
+    public init(cid: String, operationId: String, projectId: String? = nil) {
+        self.cid = cid
+        self.operationId = operationId.lowercased()
+        self.projectId = KeyPackageIdempotency.validUuidOrNil(projectId)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case cid
+        case operationId = "operation_id"
+        case projectId = "project_id"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(cid, forKey: .cid)
+        try container.encode(operationId, forKey: .operationId)
+        try container.encodeIfPresent(projectId, forKey: .projectId)
+    }
+}
+
+/// Request body for `POST /v1/e2ee/channels/external_join/receipts/batch` (`B08`).
+public struct BatchExternalJoinReceiptsRequestBody: Encodable, Equatable, Sendable {
+    public let items: [BatchExternalJoinReceiptQueryItem]
+
+    public init(items: [BatchExternalJoinReceiptQueryItem]) {
+        self.items = items
+    }
+}

@@ -5,6 +5,7 @@
 class ChannelRepository {
     let database: DatabaseContainer
     let apiClient: APIClient
+    var syncStartupTelemetry: SyncStartupTelemetry?
 
     init(database: DatabaseContainer, apiClient: APIClient) {
         self.database = database
@@ -173,7 +174,9 @@ class ChannelRepository {
     ///   - cid: The channel identifier.
     ///   - completion: Called when the API call is finished. Called with `Error` if the remote update fails.
     func getGroupInfo(cid: ChannelId, completion: ((Result<GroupInfoPayload, Error>) -> Void)? = nil) {
+        let groupInfoSpan = syncStartupTelemetry?.beginStartupPhase(.groupInfo)
         apiClient.request(endpoint: .getGroupInfo(cid: cid)) { [weak self] result in
+            groupInfoSpan?.end()
             if let error = result.error {
                 completion?(.failure(error))
                 return
@@ -193,7 +196,9 @@ class ChannelRepository {
     ///   - body: The external commit bytes, new epoch, optional projectId and members list.
     ///   - completion: Called when the API call is finished. Called with `Error` if the remote update fails.
     func externalJoin(cid: ChannelId, body: ExternalJoinRequestBody, completion: ((Result<ChannelPayload, Error>) -> Void)? = nil) {
+        let joinSpan = syncStartupTelemetry?.beginStartupPhase(.externalJoin)
         apiClient.request(endpoint: .externalJoin(cid: cid, body: body)) { [weak self] result in
+            joinSpan?.end()
             if let error = result.error {
                 completion?(.failure(error))
                 return

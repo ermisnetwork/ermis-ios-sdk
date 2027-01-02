@@ -140,6 +140,9 @@ enum EndpointPath: Codable {
     case completeMlsRebootstrap(ChannelId)
     case mlsRebootstrapReceipt(ChannelId, String)
     case externalJoin(ChannelId)
+    case batchGroupInfo
+    case batchExternalJoin
+    case batchExternalJoinReceipts
     case e2eSync
     case e2eChannelSync(ChannelId)
     case commitEviction(ChannelId)
@@ -393,6 +396,12 @@ enum EndpointPath: Codable {
             return "v1/e2ee/channels/\(channelId.apiPath)/rebootstrap/operations/\(operationId)"
         case .externalJoin(let channelId):
             return "v1/e2ee/channels/\(channelId.apiPath)/external_join"
+        case .batchGroupInfo:
+            return "v1/e2ee/channels/group_info/batch"
+        case .batchExternalJoin:
+            return "v1/e2ee/channels/batch_external_join"
+        case .batchExternalJoinReceipts:
+            return "v1/e2ee/channels/external_join/receipts/batch"
         case .e2eSync:
             return "sync"
         case .e2eChannelSync(let channelId):

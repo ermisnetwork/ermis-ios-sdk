@@ -141,9 +141,11 @@ class URLSessionWebSocketEngine: NSObject, WebSocketEngine {
             )
             var error: WebSocketEngineError?
             var reasonString: String?
-            // Token expired
+            // Token expired or session unauthorized
             if closeCode.rawValue == 4001 || closeCode.rawValue == 1005 {
                 reasonString = "Token expired"
+            } else if closeCode.rawValue == 4003 {
+                reasonString = "Unauthorized"
             }
 
             if let reasonData = reason, let string = String(data: reasonData,
