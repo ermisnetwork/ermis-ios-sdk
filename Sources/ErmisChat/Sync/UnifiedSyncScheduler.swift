@@ -1624,7 +1624,10 @@ public actor UnifiedSyncScheduler {
         if let apiError {
             let status = apiError.httpStatusCode
             if status == 429 {
-                let retryAfter = Self.parseRetryAfterMs(
+                let jsonRetryMs: Int64? = apiError.retryAfterSeconds.flatMap { secs in
+                    secs > 0 ? max(config.minRetryAfterMs, Int64(min(secs, 86_400)) * 1_000) : nil
+                }
+                let retryAfter = jsonRetryMs ?? Self.parseRetryAfterMs(
                     apiError.retryAfterHeader,
                     nowEpochSeconds: wallClockSeconds(),
                     floorMs: config.minRetryAfterMs

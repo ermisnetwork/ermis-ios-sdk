@@ -160,6 +160,10 @@ struct BatchExternalJoinPreparedCandidate: Sendable {
     let groupInfo: Data
     let commitSha256: String
     let groupInfoSha256: String
+    /// Observed from OpenMLS `ExternalJoinResult.isResync` (`B09`).
+    let isResync: Bool
+    /// Observed from OpenMLS `ExternalJoinResult.removedOwnLeafIndex` (`B09`).
+    let removedOwnLeafIndex: UInt32?
     /// Opaque storage token (e.g. frozen `MlsClient.GroupGenerationMarker` + live `Group` handle).
     let storageContext: AnySendableBox?
 
@@ -171,6 +175,8 @@ struct BatchExternalJoinPreparedCandidate: Sendable {
         groupId: Data?,
         commit: Data,
         groupInfo: Data,
+        isResync: Bool = false,
+        removedOwnLeafIndex: UInt32? = nil,
         storageContext: AnySendableBox? = nil
     ) {
         self.descriptor = descriptor
@@ -182,6 +188,8 @@ struct BatchExternalJoinPreparedCandidate: Sendable {
         self.groupInfo = groupInfo
         self.commitSha256 = SHA256.hash(data: commit).map { String(format: "%02x", $0) }.joined()
         self.groupInfoSha256 = SHA256.hash(data: groupInfo).map { String(format: "%02x", $0) }.joined()
+        self.isResync = isResync
+        self.removedOwnLeafIndex = removedOwnLeafIndex
         self.storageContext = storageContext
     }
 
@@ -198,7 +206,8 @@ struct BatchExternalJoinPreparedCandidate: Sendable {
             groupGeneration: groupGeneration,
             groupId: groupId,
             commit: commit,
-            groupInfo: groupInfo
+            groupInfo: groupInfo,
+            isResync: isResync
         )
     }
 
@@ -713,6 +722,9 @@ enum BatchExternalJoinErrorClassifier {
         guard let apiError = extractApiError(error), apiError.httpStatusCode == 429 else {
             return nil
         }
+        if let jsonSeconds = apiError.retryAfterSeconds, jsonSeconds > 0 {
+            return max(1_000, Int64(min(jsonSeconds, MlsExternalCommitResyncCoordinator.maxCooldownSeconds)) * 1_000)
+        }
         return UnifiedSyncScheduler.parseRetryAfterMs(
             apiError.retryAfterHeader,
             nowEpochSeconds: nowEpochSeconds
@@ -797,6 +809,74 @@ protocol BatchExternalJoinStorageAdapter: Sendable {
         cids: [ChannelId]
     ) async -> (wsConnectedAtStart: Bool, wsDisconnectGenAtStart: UInt64)
     func endBulkBackgroundJoinTracking(cids: [ChannelId]) async
+    func preflightResync(for cid: ChannelId, isResyncRequested: Bool) async -> MlsExternalCommitResyncPreflight
+    func acquireResyncSubmissionSlot(
+        candidate: BatchExternalJoinPreparedCandidate
+    ) async -> MlsExternalCommitResyncSubmissionGate
+    func recordResyncStarted(candidate: BatchExternalJoinPreparedCandidate) async
+    func recordResyncCooldownExceeded(
+        candidate: BatchExternalJoinPreparedCandidate,
+        retryAfterSeconds: UInt64
+    ) async -> MlsExternalCommitResyncRecordResult
+    func recordResyncAttemptRejected(
+        candidate: BatchExternalJoinPreparedCandidate,
+        reason: String
+    ) async -> MlsExternalCommitResyncRecordResult
+    func finalizeFailedResyncSubmission(
+        candidate: BatchExternalJoinPreparedCandidate
+    ) async -> MlsExternalCommitResyncRecordResult
+    func recordResyncAccepted(candidate: BatchExternalJoinPreparedCandidate) async
+    func recordResyncLostResponseRecovered(candidate: BatchExternalJoinPreparedCandidate) async
+}
+
+extension BatchExternalJoinStorageAdapter {
+    func preflightResync(for cid: ChannelId, isResyncRequested: Bool) async -> MlsExternalCommitResyncPreflight {
+        .allowed(currentAttempts: 0)
+    }
+
+    func acquireResyncSubmissionSlot(
+        candidate: BatchExternalJoinPreparedCandidate
+    ) async -> MlsExternalCommitResyncSubmissionGate {
+        .allowed(attemptCount: 0)
+    }
+
+    func recordResyncStarted(candidate: BatchExternalJoinPreparedCandidate) async {}
+
+    func recordResyncCooldownExceeded(
+        candidate: BatchExternalJoinPreparedCandidate,
+        retryAfterSeconds: UInt64
+    ) async -> MlsExternalCommitResyncRecordResult {
+        MlsExternalCommitResyncRecordResult(
+            attemptCount: 1,
+            isDegradedNeedsUserRetry: false,
+            retryAfterSeconds: retryAfterSeconds
+        )
+    }
+
+    func recordResyncAttemptRejected(
+        candidate: BatchExternalJoinPreparedCandidate,
+        reason: String
+    ) async -> MlsExternalCommitResyncRecordResult {
+        MlsExternalCommitResyncRecordResult(
+            attemptCount: 0,
+            isDegradedNeedsUserRetry: false,
+            retryAfterSeconds: nil
+        )
+    }
+
+    func finalizeFailedResyncSubmission(
+        candidate: BatchExternalJoinPreparedCandidate
+    ) async -> MlsExternalCommitResyncRecordResult {
+        MlsExternalCommitResyncRecordResult(
+            attemptCount: 0,
+            isDegradedNeedsUserRetry: false,
+            retryAfterSeconds: nil
+        )
+    }
+
+    func recordResyncAccepted(candidate: BatchExternalJoinPreparedCandidate) async {}
+
+    func recordResyncLostResponseRecovered(candidate: BatchExternalJoinPreparedCandidate) async {}
 }
 
 // MARK: - Run Outcomes & Diagnostics (Zero PII)
@@ -805,6 +885,8 @@ public enum BatchExternalJoinChannelOutcome: Equatable, Sendable {
     case accepted
     case alreadyLoaded
     case fellBackToSingle
+    case cooldownDeferred(retryAfterSeconds: UInt64)
+    case degradedNeedsUserRetry(attemptCount: Int)
     case failedNonRetryable(code: String)
     case failedRetryExhausted(code: String)
     case failedTamperedReceipt
@@ -1019,7 +1101,7 @@ actor BatchExternalJoinCoordinator {
                     guard currentEpoch == startEpoch else {
                         return (cidRaw, .cancelled, 0)
                     }
-                    if await storage.isGroupAlreadyLoaded(cid: descriptor.cid) {
+                    if !descriptor.replaceRetainedGroup, await storage.isGroupAlreadyLoaded(cid: descriptor.cid) {
                         telemetry?.markStartupMilestone(.firstChannelReady)
                         return (cidRaw, .alreadyLoaded, 0)
                     }
@@ -1041,6 +1123,15 @@ actor BatchExternalJoinCoordinator {
                     } catch {
                         if BatchExternalJoinErrorClassifier.isSessionCancelled(error) {
                             return (cidRaw, .cancelled, 0)
+                        }
+                        if let budgetError = error as? ExternalJoinResyncBudgetExhaustedError {
+                            return (cidRaw, .degradedNeedsUserRetry(attemptCount: budgetError.attemptCount), 1)
+                        }
+                        if let cooldownError = error as? ExternalJoinResyncCooldownError {
+                            if cooldownError.isDegradedNeedsUserRetry {
+                                return (cidRaw, .degradedNeedsUserRetry(attemptCount: cooldownError.attemptCount), 1)
+                            }
+                            return (cidRaw, .cooldownDeferred(retryAfterSeconds: cooldownError.retryAfterSeconds), 1)
                         }
                         return (cidRaw, .failedTransportOrStorage(code: "foreground_join_failed"), 1)
                     }
@@ -1119,10 +1210,17 @@ actor BatchExternalJoinCoordinator {
         var unloaded: [BatchExternalJoinChannelDescriptor] = []
         unloaded.reserveCapacity(channels.count)
         for ch in channels {
-            if await storage.isGroupAlreadyLoaded(cid: ch.cid) {
+            if !ch.replaceRetainedGroup, await storage.isGroupAlreadyLoaded(cid: ch.cid) {
                 metrics.outcomes[ch.cid.rawValue] = .alreadyLoaded
-            } else {
+                continue
+            }
+            switch await storage.preflightResync(for: ch.cid, isResyncRequested: ch.replaceRetainedGroup) {
+            case .allowed:
                 unloaded.append(ch)
+            case .cooldownActive(let retryAfterSeconds, _):
+                metrics.outcomes[ch.cid.rawValue] = .cooldownDeferred(retryAfterSeconds: retryAfterSeconds)
+            case .degradedNeedsUserRetry(let attemptCount):
+                metrics.outcomes[ch.cid.rawValue] = .degradedNeedsUserRetry(attemptCount: attemptCount)
             }
         }
         return unloaded
@@ -1147,6 +1245,22 @@ actor BatchExternalJoinCoordinator {
             }
 
             if round > 0 {
+                // B09-PARITY-06: Recheck per-channel resync budget & cooldown BEFORE fetching
+                // fresh GroupInfo or staging any replacement commit in retry rounds.
+                var permittedInRound: [BatchExternalJoinChannelDescriptor] = []
+                permittedInRound.reserveCapacity(activeRoundChannels.count)
+                for ch in activeRoundChannels {
+                    switch await storage.preflightResync(for: ch.cid, isResyncRequested: ch.replaceRetainedGroup) {
+                    case .allowed:
+                        permittedInRound.append(ch)
+                    case .cooldownActive(let retryAfterSeconds, _):
+                        metrics.outcomes[ch.cid.rawValue] = .cooldownDeferred(retryAfterSeconds: retryAfterSeconds)
+                    case .degradedNeedsUserRetry(let attemptCount):
+                        metrics.outcomes[ch.cid.rawValue] = .degradedNeedsUserRetry(attemptCount: attemptCount)
+                    }
+                }
+                activeRoundChannels = permittedInRound
+                guard !activeRoundChannels.isEmpty else { break }
                 metrics.retryRoundsExecuted += 1
             }
 
@@ -1267,6 +1381,20 @@ actor BatchExternalJoinCoordinator {
                 }
                 do {
                     if let candidate = try await storage.prepareCandidate(descriptor: descriptor, groupInfo: gi) {
+                        if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                            switch await storage.preflightResync(for: descriptor.cid, isResyncRequested: true) {
+                            case .allowed:
+                                await storage.recordResyncStarted(candidate: candidate)
+                            case .cooldownActive(let retryAfterSeconds, _):
+                                await storage.discardUncommittedCandidate(candidate: candidate)
+                                metrics.outcomes[cidRaw] = .cooldownDeferred(retryAfterSeconds: retryAfterSeconds)
+                                continue
+                            case .degradedNeedsUserRetry(let attemptCount):
+                                await storage.discardUncommittedCandidate(candidate: candidate)
+                                metrics.outcomes[cidRaw] = .degradedNeedsUserRetry(attemptCount: attemptCount)
+                                continue
+                            }
+                        }
                         preparedCandidates.append(candidate)
                     } else {
                         // Welcome won race while preparing candidate.
@@ -1326,7 +1454,7 @@ actor BatchExternalJoinCoordinator {
                         metrics.outcomes[candidate.descriptor.cid.rawValue] = .cancelled
                     }
 
-                case .completed(let itemResults, let unknownCandidates):
+                case .completed(let itemResults, let unknownCandidates, let dispatchedCandidates):
                     // Immediately launch streaming persistence for this batch's inline results
                     // WITHOUT blocking dispatch of the next batch!
                     let storageAdapter = self.storage
@@ -1344,7 +1472,7 @@ actor BatchExternalJoinCoordinator {
                     let persistTask = Task<BatchSettlementDelta, Never> {
                         var delta = BatchSettlementDelta()
                         let candidateByCid = Dictionary(
-                            uniqueKeysWithValues: joinBatch.map { ($0.descriptor.cid.rawValue, $0) }
+                            uniqueKeysWithValues: dispatchedCandidates.map { ($0.descriptor.cid.rawValue, $0) }
                         )
                         var processedCids = Set<String>()
 
@@ -1372,6 +1500,9 @@ actor BatchExternalJoinCoordinator {
                                             wsConnectedAtStart: tracking.wsConnectedAtStart,
                                             wsDisconnectGenAtStart: tracking.wsDisconnectGenAtStart
                                         )
+                                        if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                                            await storageAdapter.recordResyncAccepted(candidate: candidate)
+                                        }
                                         // 0 GET /receipt polling on happy path!
                                         delta.outcomes[result.cid] = .accepted
                                     } catch {
@@ -1385,13 +1516,47 @@ actor BatchExternalJoinCoordinator {
                             } else {
                                 // status == "error"
                                 let code = result.errorCode ?? "batch_external_join_error"
-                                if let rejected = result.rejectedReceipt {
+                                if code == MlsExternalCommitResyncCoordinator.resyncCooldownExceededReason {
+                                    // B09: Bellboy rejected this item BEFORE mutating DB due to
+                                    // resync cooldown. Discard uncommitted candidate, respect
+                                    // retry_after_seconds, enforce local retry budget, and NEVER
+                                    // fail or delay sibling channels in the batch!
+                                    await storageAdapter.discardUncommittedCandidate(candidate: candidate)
+                                    let retryAfter = MlsExternalCommitResyncCoordinator.clampedCooldownSeconds(
+                                        result.retryAfterSeconds
+                                    )
+                                    let recorded = await storageAdapter.recordResyncCooldownExceeded(
+                                        candidate: candidate,
+                                        retryAfterSeconds: retryAfter
+                                    )
+                                    if recorded.isDegradedNeedsUserRetry {
+                                        delta.outcomes[result.cid] = .degradedNeedsUserRetry(
+                                            attemptCount: recorded.attemptCount
+                                        )
+                                    } else {
+                                        delta.outcomes[result.cid] = .cooldownDeferred(
+                                            retryAfterSeconds: retryAfter
+                                        )
+                                    }
+                                } else if let rejected = result.rejectedReceipt {
                                     if BatchExternalJoinReceiptValidator.validateRejected(
                                         receipt: rejected,
                                         candidate: candidate
                                     ) {
                                         do {
                                             try await storageAdapter.retireRejectedCandidate(candidate: candidate)
+                                            if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                                                let recorded = await storageAdapter.recordResyncAttemptRejected(
+                                                    candidate: candidate,
+                                                    reason: code
+                                                )
+                                                if recorded.isDegradedNeedsUserRetry {
+                                                    delta.outcomes[result.cid] = .degradedNeedsUserRetry(
+                                                        attemptCount: recorded.attemptCount
+                                                    )
+                                                    continue
+                                                }
+                                            }
                                             if result.retryable == true {
                                                 if !isFinalRound {
                                                     delta.retryableCids.append(result.cid)
@@ -1428,7 +1593,7 @@ actor BatchExternalJoinCoordinator {
                         for c in unknownCandidates {
                             unknownByCid[c.descriptor.cid.rawValue] = c
                         }
-                        for c in joinBatch where !processedCids.contains(c.descriptor.cid.rawValue) {
+                        for c in dispatchedCandidates where !processedCids.contains(c.descriptor.cid.rawValue) {
                             unknownByCid[c.descriptor.cid.rawValue] = c
                         }
                         for c in delta.needsUnknownReconciliation {
@@ -1588,7 +1753,8 @@ actor BatchExternalJoinCoordinator {
     private enum BatchDispatchResult {
         case completed(
             results: [BatchExternalJoinItemResult],
-            unknownCandidates: [BatchExternalJoinPreparedCandidate]
+            unknownCandidates: [BatchExternalJoinPreparedCandidate],
+            dispatchedCandidates: [BatchExternalJoinPreparedCandidate]
         )
         case rolloutFallback(BatchExternalJoinFallbackReason)
         case cancelled
@@ -1600,11 +1766,42 @@ actor BatchExternalJoinCoordinator {
         batchIndex: Int,
         round: Int,
         startEpoch: UInt64,
+        isResubmit: Bool = false,
         metrics: inout BatchMetrics
     ) async -> BatchDispatchResult {
+        var dispatchable: [BatchExternalJoinPreparedCandidate] = []
+        dispatchable.reserveCapacity(candidates.count)
+        for candidate in candidates {
+            if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                switch await storage.acquireResyncSubmissionSlot(candidate: candidate) {
+                case .allowed:
+                    dispatchable.append(candidate)
+                case .cooldownActive(let retryAfterSeconds, _):
+                    if !isResubmit {
+                        await storage.discardUncommittedCandidate(candidate: candidate)
+                    }
+                    metrics.outcomes[candidate.descriptor.cid.rawValue] = .cooldownDeferred(
+                        retryAfterSeconds: retryAfterSeconds
+                    )
+                case .degradedNeedsUserRetry(let attemptCount):
+                    if !isResubmit {
+                        await storage.discardUncommittedCandidate(candidate: candidate)
+                    }
+                    metrics.outcomes[candidate.descriptor.cid.rawValue] = .degradedNeedsUserRetry(
+                        attemptCount: attemptCount
+                    )
+                }
+            } else {
+                dispatchable.append(candidate)
+            }
+        }
+        guard !dispatchable.isEmpty else {
+            return .completed(results: [], unknownCandidates: [], dispatchedCandidates: [])
+        }
+
         var collectedResults: [BatchExternalJoinItemResult] = []
         var unknownCandidates: [BatchExternalJoinPreparedCandidate] = []
-        var queue: [[BatchExternalJoinPreparedCandidate]] = [candidates]
+        var queue: [[BatchExternalJoinPreparedCandidate]] = [dispatchable]
         var subBatchSeq = 0
 
         while !queue.isEmpty {
@@ -1664,8 +1861,12 @@ actor BatchExternalJoinCoordinator {
                         continue
                     } else {
                         // Single item still received 413 -> non-retryable payload too large.
+                        // Only discard fresh first-time submissions; unresolved replays must
+                        // keep their prepared receipt & pending marker intact.
                         for c in slice {
-                            await storage.discardUncommittedCandidate(candidate: c)
+                            if !isResubmit {
+                                await storage.discardUncommittedCandidate(candidate: c)
+                            }
                             metrics.outcomes[c.descriptor.cid.rawValue] = .failedNonRetryable(code: "payload_too_large")
                         }
                         continue
@@ -1686,7 +1887,11 @@ actor BatchExternalJoinCoordinator {
             }
         }
 
-        return .completed(results: collectedResults, unknownCandidates: unknownCandidates)
+        return .completed(
+            results: collectedResults,
+            unknownCandidates: unknownCandidates,
+            dispatchedCandidates: dispatchable
+        )
     }
 
     // MARK: - Unknown-Outcome Recovery via POST /external_join/receipts/batch
@@ -1757,6 +1962,9 @@ actor BatchExternalJoinCoordinator {
                                     wsConnectedAtStart: tracking.wsConnectedAtStart,
                                     wsDisconnectGenAtStart: tracking.wsDisconnectGenAtStart
                                 )
+                                if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                                    await storage.recordResyncLostResponseRecovered(candidate: candidate)
+                                }
                                 metrics.outcomes[candidate.descriptor.cid.rawValue] = .accepted
                             } catch {
                                 metrics.outcomes[candidate.descriptor.cid.rawValue] = .failedTransportOrStorage(code: "commit_failed")
@@ -1772,6 +1980,18 @@ actor BatchExternalJoinCoordinator {
                         ) {
                             do {
                                 try await storage.retireRejectedCandidate(candidate: candidate)
+                                if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                                    let recorded = await storage.recordResyncAttemptRejected(
+                                        candidate: candidate,
+                                        reason: item.rejectionReason ?? "rejected"
+                                    )
+                                    if recorded.isDegradedNeedsUserRetry {
+                                        metrics.outcomes[candidate.descriptor.cid.rawValue] = .degradedNeedsUserRetry(
+                                            attemptCount: recorded.attemptCount
+                                        )
+                                        continue
+                                    }
+                                }
                                 if item.retryable != false && !isFinalRound {
                                     output.retryableFreshGiCids.append(candidate.descriptor.cid.rawValue)
                                 } else if item.retryable == false {
@@ -1854,9 +2074,22 @@ actor BatchExternalJoinCoordinator {
                         wsConnectedAtStart: tracking.wsConnectedAtStart,
                         wsDisconnectGenAtStart: tracking.wsDisconnectGenAtStart
                     )
+                    if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                        await storage.recordResyncLostResponseRecovered(candidate: candidate)
+                    }
                     metrics.outcomes[cidRaw] = .accepted
                 case .rejectedHeadConflict:
                     try await storage.retireRejectedCandidate(candidate: candidate)
+                    if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                        let recorded = await storage.recordResyncAttemptRejected(
+                            candidate: candidate,
+                            reason: "head_conflict"
+                        )
+                        if recorded.isDegradedNeedsUserRetry {
+                            metrics.outcomes[cidRaw] = .degradedNeedsUserRetry(attemptCount: recorded.attemptCount)
+                            continue
+                        }
+                    }
                     if !isFinalRound {
                         output.retryableFreshGiCids.append(cidRaw)
                     } else {
@@ -1973,12 +2206,13 @@ actor BatchExternalJoinCoordinator {
                 batchIndex: 10_000 + idx,
                 round: round,
                 startEpoch: startEpoch,
+                isResubmit: true,
                 metrics: &metrics
             )
             await storage.endBulkBackgroundJoinTracking(cids: batch.map(\.descriptor.cid))
 
             switch result {
-            case .completed(let items, let stillUnknown):
+            case .completed(let items, let stillUnknown, _):
                 for item in items {
                     guard let candidate = candidateByCid[item.cid] else { continue }
                     if item.status == "accepted",
@@ -1996,14 +2230,46 @@ actor BatchExternalJoinCoordinator {
                                 wsConnectedAtStart: tracking.wsConnectedAtStart,
                                 wsDisconnectGenAtStart: tracking.wsDisconnectGenAtStart
                             )
+                            if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                                await storage.recordResyncAccepted(candidate: candidate)
+                            }
                             metrics.outcomes[item.cid] = .accepted
                         } catch {
                             metrics.outcomes[item.cid] = .failedTransportOrStorage(code: "commit_failed")
+                        }
+                    } else if item.errorCode == MlsExternalCommitResyncCoordinator.resyncCooldownExceededReason {
+                        // B09-PARITY-15: This is a replay of an already-submitted `operation_id`
+                        // after an ambiguous first POST + `not_found`/`outcome_unknown` receipt.
+                        // An earlier overlapping submission can still commit on Bellboy, so we MUST
+                        // preserve both the prepared local receipt and pending generation marker
+                        // (NEVER call `discardUncommittedCandidate`) while recording server
+                        // cooldown and settling unaffected batch siblings cleanly.
+                        let retryAfter = MlsExternalCommitResyncCoordinator.clampedCooldownSeconds(
+                            item.retryAfterSeconds
+                        )
+                        let recorded = await storage.recordResyncCooldownExceeded(
+                            candidate: candidate,
+                            retryAfterSeconds: retryAfter
+                        )
+                        if recorded.isDegradedNeedsUserRetry {
+                            metrics.outcomes[item.cid] = .degradedNeedsUserRetry(attemptCount: recorded.attemptCount)
+                        } else {
+                            metrics.outcomes[item.cid] = .cooldownDeferred(retryAfterSeconds: retryAfter)
                         }
                     } else if let rejected = item.rejectedReceipt {
                         if BatchExternalJoinReceiptValidator.validateRejected(receipt: rejected, candidate: candidate) {
                             do {
                                 try await storage.retireRejectedCandidate(candidate: candidate)
+                                if candidate.isResync || candidate.descriptor.replaceRetainedGroup {
+                                    let recorded = await storage.recordResyncAttemptRejected(
+                                        candidate: candidate,
+                                        reason: item.errorCode ?? "rejected"
+                                    )
+                                    if recorded.isDegradedNeedsUserRetry {
+                                        metrics.outcomes[item.cid] = .degradedNeedsUserRetry(attemptCount: recorded.attemptCount)
+                                        continue
+                                    }
+                                }
                                 if item.retryable == true && !isFinalRound {
                                     retryFreshGiCids.append(item.cid)
                                 } else if item.retryable == false {
@@ -2018,13 +2284,23 @@ actor BatchExternalJoinCoordinator {
                             metrics.outcomes[item.cid] = .failedTamperedReceipt
                         }
                     } else if item.retryable == false {
-                        await storage.discardUncommittedCandidate(candidate: candidate)
+                        // Preserve unresolved replay candidate unless Bellboy provided a validated
+                        // canonical `rejectedReceipt` (handled above).
                         metrics.outcomes[item.cid] = .failedNonRetryable(code: item.errorCode ?? "resubmit_error")
                     } else {
                         metrics.outcomes[item.cid] = .failedRetryExhausted(code: item.errorCode ?? "resubmit_error")
                     }
                 }
                 for unknown in stillUnknown where metrics.outcomes[unknown.descriptor.cid.rawValue] == nil {
+                    if unknown.isResync || unknown.descriptor.replaceRetainedGroup {
+                        let recorded = await storage.finalizeFailedResyncSubmission(candidate: unknown)
+                        if recorded.isDegradedNeedsUserRetry {
+                            metrics.outcomes[unknown.descriptor.cid.rawValue] = .degradedNeedsUserRetry(
+                                attemptCount: recorded.attemptCount
+                            )
+                            continue
+                        }
+                    }
                     metrics.outcomes[unknown.descriptor.cid.rawValue] = .failedRetryExhausted(code: "unknown_after_resubmit")
                 }
             case .rolloutFallback(let reason):
@@ -2060,7 +2336,7 @@ actor BatchExternalJoinCoordinator {
                 metrics.outcomes[cidRaw] = .cancelled
                 continue
             }
-            if await storage.isGroupAlreadyLoaded(cid: descriptor.cid) {
+            if !descriptor.replaceRetainedGroup, await storage.isGroupAlreadyLoaded(cid: descriptor.cid) {
                 metrics.outcomes[cidRaw] = .alreadyLoaded
                 continue
             }
@@ -2088,6 +2364,14 @@ actor BatchExternalJoinCoordinator {
             } catch {
                 if BatchExternalJoinErrorClassifier.isSessionCancelled(error) {
                     metrics.outcomes[cidRaw] = .cancelled
+                } else if let budgetError = error as? ExternalJoinResyncBudgetExhaustedError {
+                    metrics.outcomes[cidRaw] = .degradedNeedsUserRetry(attemptCount: budgetError.attemptCount)
+                } else if let cooldownError = error as? ExternalJoinResyncCooldownError {
+                    if cooldownError.isDegradedNeedsUserRetry {
+                        metrics.outcomes[cidRaw] = .degradedNeedsUserRetry(attemptCount: cooldownError.attemptCount)
+                    } else {
+                        metrics.outcomes[cidRaw] = .cooldownDeferred(retryAfterSeconds: cooldownError.retryAfterSeconds)
+                    }
                 } else {
                     metrics.outcomes[cidRaw] = .failedTransportOrStorage(code: "single_fallback_failed")
                 }

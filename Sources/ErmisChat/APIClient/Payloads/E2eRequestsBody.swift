@@ -207,6 +207,8 @@ public struct ExternalJoinRequestBody: Encodable {
     public let projectId: String?
     /// Two member IDs used to compute `channel_id` via hash (Messaging channels only).
     public let members: [String]?
+    /// Additive hint observed from OpenMLS `ExternalJoinResult.isResync` (`B09`).
+    public let isResync: Bool?
 
     public init(
         commit: Data,
@@ -216,7 +218,8 @@ public struct ExternalJoinRequestBody: Encodable {
         groupGeneration: Int = 0,
         groupId: Data? = nil,
         projectId: String? = nil,
-        members: [String]? = nil
+        members: [String]? = nil,
+        isResync: Bool? = nil
     ) {
         self.commit = commit.uint8Array
         self.groupInfo = groupInfo.uint8Array
@@ -226,6 +229,7 @@ public struct ExternalJoinRequestBody: Encodable {
         self.groupId = groupId?.uint8Array
         self.projectId = projectId
         self.members = members
+        self.isResync = isResync
     }
 
     enum CodingKeys: String, CodingKey {
@@ -237,6 +241,7 @@ public struct ExternalJoinRequestBody: Encodable {
         case groupId = "group_id"
         case projectId = "project_id"
         case members
+        case isResync = "is_resync"
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -251,6 +256,7 @@ public struct ExternalJoinRequestBody: Encodable {
         }
         try container.encodeIfPresent(projectId, forKey: .projectId)
         try container.encodeIfPresent(members, forKey: .members)
+        try container.encodeIfPresent(isResync, forKey: .isResync)
     }
 }
 
@@ -748,6 +754,8 @@ public struct BatchExternalJoinItemRequest: Encodable, Equatable, Sendable {
     public let groupId: [UInt8]?
     public let commit: [UInt8]
     public let groupInfo: [UInt8]
+    /// Additive hint observed from OpenMLS `ExternalJoinResult.isResync` (`B09`).
+    public let isResync: Bool?
 
     public init(
         cid: String,
@@ -757,7 +765,8 @@ public struct BatchExternalJoinItemRequest: Encodable, Equatable, Sendable {
         groupGeneration: UInt64 = 0,
         groupId: Data? = nil,
         commit: Data,
-        groupInfo: Data
+        groupInfo: Data,
+        isResync: Bool? = nil
     ) {
         self.cid = cid
         self.projectId = KeyPackageIdempotency.validUuidOrNil(projectId)
@@ -767,6 +776,7 @@ public struct BatchExternalJoinItemRequest: Encodable, Equatable, Sendable {
         self.groupId = groupId?.uint8Array
         self.commit = commit.uint8Array
         self.groupInfo = groupInfo.uint8Array
+        self.isResync = isResync
     }
 
     enum CodingKeys: String, CodingKey {
@@ -778,6 +788,7 @@ public struct BatchExternalJoinItemRequest: Encodable, Equatable, Sendable {
         case groupId = "group_id"
         case commit
         case groupInfo = "group_info"
+        case isResync = "is_resync"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -792,6 +803,7 @@ public struct BatchExternalJoinItemRequest: Encodable, Equatable, Sendable {
         }
         try container.encodeE2eeBytes(commit, forKey: .commit)
         try container.encodeE2eeBytes(groupInfo, forKey: .groupInfo)
+        try container.encodeIfPresent(isResync, forKey: .isResync)
     }
 }
 

@@ -58,6 +58,8 @@ enum MlsProcessedProtocolMessage: Equatable {
 public class MlsClient {
     public static let deviceIdKey = MlsDeviceIdStore.deviceIdKey
     public static let cursorKey = "ermis_e2e_sync_cursor"
+    /// Standardized 30-day KeyPackage lifetime default aligned with OpenMLS Wave 0 (`B09`, KP Health v2).
+    public static let defaultKeyPackageLifetimeSeconds: UInt64 = 2_592_000
 
     var archiveCaptureHandler: ((String, UInt64, Group, String) -> Void)?
     private var archiveScopesByGroupId: [Data: (String, UInt64)] = [:]
@@ -244,6 +246,8 @@ public class MlsClient {
         var candidateBaseMarker: Data? = nil
         var candidateBaseEpoch: UInt64? = nil
         var candidateFenceVersion: Int? = nil
+        var isResync: Bool? = nil
+        var removedOwnLeafIndex: UInt32? = nil
 
         init(
             cid: String,
@@ -252,7 +256,9 @@ public class MlsClient {
             epoch: UInt64,
             status: String,
             operationId: String?,
-            providerPath: String? = nil
+            providerPath: String? = nil,
+            isResync: Bool? = nil,
+            removedOwnLeafIndex: UInt32? = nil
         ) {
             self.cid = cid
             self.generation = generation
@@ -261,6 +267,8 @@ public class MlsClient {
             self.status = status
             self.operationId = operationId
             self.providerPath = providerPath
+            self.isResync = isResync
+            self.removedOwnLeafIndex = removedOwnLeafIndex
         }
     }
 
@@ -1503,10 +1511,17 @@ public class MlsClient {
             return try identity.ownsKeyPackageRef(provider: provider, reference: ref)
         }
     }
-    func generateKeyPackageBatch(count: Int) throws -> [(Data, Data)] {
+    func generateKeyPackageBatch(
+        count: Int,
+        lifetimeSecs: UInt64? = MlsClient.defaultKeyPackageLifetimeSeconds
+    ) throws -> [(Data, Data)] {
         assertMutationExecutor()
         guard (1...100).contains(count), let identity, let provider else { throw ClientError.MlsNoIdentityError() }
-        return try identity.keyPackages(provider: provider, count: UInt32(count)).map { (try $0.toBytes(), try $0.hashRef(provider: provider)) }
+        return try identity.keyPackagesWithLifetime(
+            provider: provider,
+            count: UInt32(count),
+            lifetimeSecs: lifetimeSecs
+        ).map { (try $0.toBytes(), try $0.hashRef(provider: provider)) }
     }
 
     func keyPackageUploadProviderId() throws -> String {
@@ -1515,11 +1530,24 @@ public class MlsClient {
         return try provider.keyPackageUploadProviderId()
     }
 
-    func prepareKeyPackageUpload(id: String, scope: String, nativeProviderId: String, count: Int) throws -> [(Data, Data)] {
+    func prepareKeyPackageUpload(
+        id: String,
+        scope: String,
+        nativeProviderId: String,
+        count: Int,
+        lifetimeSecs: UInt64? = MlsClient.defaultKeyPackageLifetimeSeconds
+    ) throws -> [(Data, Data)] {
         assertMutationExecutor()
         guard (1...100).contains(count), let identity, let provider, try provider.loadIdentity() == identity.toBytes() else { throw ClientError.MlsNoIdentityError() }
         let scopeHash = SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined()
-        let bytes = try identity.prepareKeyPackageUpload(provider: provider, operationId: id, scope: scopeHash, expectedProviderId: nativeProviderId, count: UInt32(count))
+        let bytes = try identity.prepareKeyPackageUploadWithLifetime(
+            provider: provider,
+            operationId: id,
+            scope: scopeHash,
+            expectedProviderId: nativeProviderId,
+            count: UInt32(count),
+            lifetimeSecs: lifetimeSecs
+        )
         guard bytes.count == count, bytes.allSatisfy({ validateKeyPackageBytes(data: $0) }) else { throw MlsKeyPackageBatchInvalid() }
         return try bytes.map { ($0, try KeyPackage.fromBytes(data: $0).hashRef(provider: provider)) }
     }
@@ -1533,7 +1561,19 @@ public class MlsClient {
         return try bytes.map { ($0, try KeyPackage.fromBytes(data: $0).hashRef(provider: provider)) }
     }
 
-    func getKeyPackage() -> Data? {
+    /// Creates a KeyPackage using OpenMLS Wave 0's configurable lifetime API (default 30 days = `2_592_000s`).
+    func createKeyPackageWithLifetime(
+        lifetimeSecs: UInt64? = MlsClient.defaultKeyPackageLifetimeSeconds
+    ) throws -> KeyPackage {
+        assertMutationExecutor()
+        guard let provider else { throw ClientError.MlsNoProviderError() }
+        guard let identity else { throw ClientError.MlsNoIdentityError() }
+        return try identity.keyPackageWithLifetime(provider: provider, lifetimeSecs: lifetimeSecs)
+    }
+
+    func getKeyPackage(
+        lifetimeSecs: UInt64? = MlsClient.defaultKeyPackageLifetimeSeconds
+    ) -> Data? {
         assertMutationExecutor()
         guard let provider else {
             return nil
@@ -1541,18 +1581,28 @@ public class MlsClient {
         guard let identity else {
             return nil
         }
-        guard let keyPackage = try? identity.keyPackage(provider: provider) else { return nil }
+        guard let keyPackage = try? identity.keyPackageWithLifetime(
+            provider: provider,
+            lifetimeSecs: lifetimeSecs
+        ) else { return nil }
         return try? keyPackage.toBytes()
     }
 
-    func getKeyPackage(count: Int) throws -> [Data] {
+    func getKeyPackage(
+        count: Int,
+        lifetimeSecs: UInt64? = MlsClient.defaultKeyPackageLifetimeSeconds
+    ) throws -> [Data] {
         assertMutationExecutor()
         guard (1...100).contains(count) else {
             throw ClientError.Unexpected("MLS KeyPackage count must be between 1 and 100.")
         }
         guard let provider else { throw ClientError.MlsNoProviderError() }
         guard let identity else { throw ClientError.MlsNoIdentityError() }
-        let keyPackages = try identity.keyPackages(provider: provider, count: UInt32(count))
+        let keyPackages = try identity.keyPackagesWithLifetime(
+            provider: provider,
+            count: UInt32(count),
+            lifetimeSecs: lifetimeSecs
+        )
         return try keyPackages.map { try $0.toBytes() }
     }
 
@@ -2236,9 +2286,17 @@ public class MlsClient {
         generationIdentities[path] = createdIdentity
         externalJoinCandidateContexts[cid] = (result.group, createdCandidate, createdIdentity)
         providerStateLock.unlock()
-        var checkpoint = GroupGenerationMarker(cid: cid, generation: generation,
-            groupId: result.group.groupId(), epoch: result.group.epoch(), status: "external_join_prepared",
-            operationId: nil, providerPath: path)
+        var checkpoint = GroupGenerationMarker(
+            cid: cid,
+            generation: generation,
+            groupId: result.group.groupId(),
+            epoch: result.group.epoch(),
+            status: "external_join_prepared",
+            operationId: nil,
+            providerPath: path,
+            isResync: result.isResync,
+            removedOwnLeafIndex: result.removedOwnLeafIndex
+        )
         checkpoint.candidateBaseMarker = baseMarker
         checkpoint.candidateBaseEpoch = baseEpoch
         checkpoint.candidateFenceVersion = 1
@@ -2277,7 +2335,8 @@ public class MlsClient {
             throw ClientError.Unexpected("External join candidate is not operational")
         }
         try saveGenerationMarker(.init(cid: cid, generation: expected.generation, groupId: expected.groupId,
-            epoch: expected.epoch, status: "active", operationId: nil, providerPath: expected.providerPath))
+            epoch: expected.epoch, status: "active", operationId: nil, providerPath: expected.providerPath,
+            isResync: expected.isResync, removedOwnLeafIndex: expected.removedOwnLeafIndex))
         if let path = expected.providerPath {
             providerStateLock.lock()
             providerContextByGroupId[group.groupId()] = path
@@ -2303,7 +2362,13 @@ public class MlsClient {
         providerStateLock.lock()
         externalJoinCandidateContexts[cid] = (group, context.provider, context.identity)
         providerStateLock.unlock()
-        return ExternalJoinResult(group: group, commit: commit)
+        let resolvedIsResync = marker.isResync ?? (json["is_resync"] as? Bool) ?? false
+        return ExternalJoinResult(
+            group: group,
+            commit: commit,
+            isResync: resolvedIsResync,
+            removedOwnLeafIndex: marker.removedOwnLeafIndex
+        )
     }
 
     func generateDeviceIdIfNeeded(for userId: String) {
@@ -2386,6 +2451,38 @@ public class MlsClient {
         receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: group.groupId())
         let (provider, identity) = try generationContext(for: group)
         try group.commitMemberRemovals(provider: provider, sender: identity, removeUserIds: removeUserIds)
+    }
+
+    /// Commits targeted ghost-leaf eviction by `SHA-256(signature_key)` (OpenMLS Wave 0 / B11B precursor).
+    ///
+    /// Preserves non-mutating idempotency: when all targeted hashes are already absent (`commitBundle == nil`),
+    /// local MLS group state is NOT saved or mutated and `notFoundHashes` lists every absent hash.
+    func commitGroupChangesWithSignatureKeyHashes(
+        in cid: String,
+        removeUserIds: [String] = [],
+        removeSignatureKeyHashes: [Data],
+        addMembers: [KeyPackage] = [],
+        forceSelfUpdate: Bool = false
+    ) throws -> CommitGroupChangesResult {
+        assertMutationExecutor()
+        let group = try loadGroup(with: cid)
+        if group.hasPendingCommit() {
+            throw ClientError.Unexpected("MLS mutation pending; reconcile server ACK before retry")
+        }
+        let (provider, identity) = try generationContext(for: group)
+        let result = try group.commitGroupChangesWithSignatureKeyHashes(
+            provider: provider,
+            sender: identity,
+            removeUserIds: removeUserIds,
+            removeSignatureKeyHashes: removeSignatureKeyHashes,
+            addMembers: addMembers,
+            forceSelfUpdate: forceSelfUpdate
+        )
+        if result.commitBundle != nil {
+            receiveCheckpointStore?.invalidateForOutbound(cid: cid, groupId: group.groupId())
+            try group.saveState(provider: provider)
+        }
+        return result
     }
 }
 

@@ -612,6 +612,7 @@ public enum E2eeChannelReadiness: String, Equatable, Sendable {
     case historyIncomplete = "history_incomplete"
     case clientUpgradeRequired = "client_upgrade_required"
     case infrastructureRetryable = "infrastructure_retryable"
+    case degradedNeedsUserRetry = "degraded_needs_user_retry"
     case ready
     case needsRetry
     case failed
@@ -625,6 +626,12 @@ enum E2eeMlsRebootstrapFailureClassifier {
     static func readiness(for error: Error) -> E2eeChannelReadiness {
         if isMlsDeviceUnauthorized(error) {
             return .manualInterventionRequired
+        }
+        if error is ExternalJoinResyncBudgetExhaustedError {
+            return .degradedNeedsUserRetry
+        }
+        if let cooldown = error as? ExternalJoinResyncCooldownError {
+            return cooldown.isDegradedNeedsUserRetry ? .degradedNeedsUserRetry : .infrastructureRetryable
         }
         let apiError: ErmisApiError?
         if let direct = error as? ErmisApiError {
@@ -782,6 +789,9 @@ class E2eRepository: EventsControllerDelegate {
     let mlsClient: MlsClient
     let apiClient: APIClient
     let keyPackageIdempotency = KeyPackageConsumeIdempotencyCoordinator()
+    /// Per-channel External Commit Resync cooldown, retry budget (`maxResyncAttempts = 3`),
+    /// and privacy-safe structured telemetry coordinator (`B09`).
+    let resyncCoordinator = MlsExternalCommitResyncCoordinator()
     lazy var mlsBootstrapCoordinator = MlsBootstrapOperationCoordinator(
         defaults: mlsClient.userDefaults
     )
@@ -2815,9 +2825,17 @@ class E2eRepository: EventsControllerDelegate {
         for (cidString, state) in readinessByCid where E2eeSelfHealingPolicy.shouldAutoHealReadiness(state) {
             candidates.insert(cidString)
         }
-        let excludedStates: Set<E2eeChannelReadiness> = [.manualInterventionRequired, .clientUpgradeRequired]
+        let excludedStates: Set<E2eeChannelReadiness> = [
+            .manualInterventionRequired,
+            .clientUpgradeRequired,
+            .degradedNeedsUserRetry
+        ]
         candidates = candidates.filter { cidString in
             if let state = readinessByCid[cidString], excludedStates.contains(state) {
+                return false
+            }
+            if resyncCoordinator.isDegradedNeedsUserRetry(cid: cidString),
+               mlsClient.loadPendingGenerationJoin(cid: cidString)?.externalJoinBody == nil {
                 return false
             }
             return true
@@ -4458,7 +4476,8 @@ class E2eRepository: EventsControllerDelegate {
         guard let state = trackedReadiness(for: scopeCid) else { return false }
         switch state {
         case .needsRetry, .failed, .infrastructureRetryable,
-             .manualInterventionRequired, .clientUpgradeRequired, .waitingForRepair:
+             .manualInterventionRequired, .clientUpgradeRequired,
+             .waitingForRepair, .degradedNeedsUserRetry:
             return true
         default:
             return false
@@ -4479,6 +4498,10 @@ class E2eRepository: EventsControllerDelegate {
         let catchupTarget = bootstrapCatchupTargetEpochs[groupCid]
         let state = readinessByCid[groupCid]
         readinessLock.unlock()
+        if resyncCoordinator.isDegradedNeedsUserRetry(cid: groupCid),
+           !(state.map { [.ready, .recovered, .historyIncomplete].contains($0) } ?? false) {
+            return .degradedNeedsUserRetry
+        }
         if let catchupTarget {
             let localEpoch = (try? mlsClient.loadGroup(with: groupCid).epoch()) ?? 0
             if localEpoch < catchupTarget {
@@ -4487,11 +4510,64 @@ class E2eRepository: EventsControllerDelegate {
         }
         if let state {
             if [.ready, .recovered, .historyIncomplete].contains(state),
-               mlsClient.hasNonOperationalGroup(cid: groupCid) { return .needsRetry }
+               mlsClient.hasNonOperationalGroup(cid: groupCid) {
+                return resyncCoordinator.isDegradedNeedsUserRetry(cid: groupCid)
+                    ? .degradedNeedsUserRetry : .needsRetry
+            }
             return state
         }
         return mlsClient.isGroupLoaded(cid: groupCid)
             && !mlsClient.hasNonOperationalGroup(cid: groupCid) ? .ready : .restoring
+    }
+
+    /// Returns the current per-channel External Commit Resync budget & cooldown snapshot (`B09`).
+    func resyncState(for cid: ChannelId) -> MlsChannelResyncBudgetState {
+        resyncCoordinator.state(for: mlsGroupCid(for: cid).rawValue)
+    }
+
+    /// Resets the local per-channel External Commit Resync retry budget (`B09`).
+    ///
+    /// By default (`clearCooldown == false`), respects any active server `Retry-After` cooldown
+    /// and leaves `.degradedNeedsUserRetry` intact until cooldown elapses. Pass `clearCooldown: true`
+    /// only for explicit forced resets (e.g. session reset).
+    @discardableResult
+    func resetExternalCommitResyncBudget(for cid: ChannelId, clearCooldown: Bool = false) -> Bool {
+        let groupCid = mlsGroupCid(for: cid).rawValue
+        let cleared = resyncCoordinator.resetBudget(
+            for: groupCid,
+            clearCooldown: clearCooldown,
+            endpoint: "user_retry"
+        )
+        if cleared, trackedReadiness(for: groupCid) == .degradedNeedsUserRetry {
+            setReadiness(.needsRetry, for: groupCid)
+        }
+        return cleared
+    }
+
+    /// Explicit user-initiated retry for a channel in `.degradedNeedsUserRetry` (`B09`).
+    ///
+    /// Respects any active server `Retry-After` cooldown (`clearCooldown: false`): while
+    /// `now < cooldownUntil`, issues 0 fresh Resync POSTs and leaves `.degradedNeedsUserRetry`
+    /// intact (while keeping receipt-only recovery of an already-staged checkpoint free).
+    func retryExternalCommitResync(
+        for cid: ChannelId,
+        completion: @escaping (E2eeChannelReadiness) -> Void
+    ) {
+        let groupCid = mlsGroupCid(for: cid)
+        let hasPendingCandidate = mlsClient.loadPendingGenerationJoin(cid: groupCid.rawValue)?.externalJoinBody != nil
+        let cleared = resyncCoordinator.resetBudget(
+            for: groupCid.rawValue,
+            clearCooldown: false,
+            endpoint: "user_retry"
+        )
+        if cleared, trackedReadiness(for: groupCid.rawValue) == .degradedNeedsUserRetry {
+            setReadiness(.needsRetry, for: groupCid.rawValue)
+        }
+        guard cleared || hasPendingCandidate else {
+            completion(readiness(for: groupCid))
+            return
+        }
+        ensureE2eeReady(for: groupCid, userInitiatedRetry: true, completion: completion)
     }
 
     private func activePrioritySyncCid(in candidates: Set<String>) -> String? {
@@ -4555,12 +4631,31 @@ class E2eRepository: EventsControllerDelegate {
 
     func ensureE2eeReady(
         for cid: ChannelId,
+        userInitiatedRetry: Bool = false,
         completion: @escaping (E2eeChannelReadiness) -> Void
     ) {
         let groupCid = mlsGroupCid(for: cid)
         readinessLock.lock(); activeBootstrapCid = groupCid.rawValue; dormantBootstrapScopes.remove(groupCid.rawValue); readinessLock.unlock()
         parallelSyncScheduler.setActiveScope(groupCid.rawValue)
+        let hasPendingCandidate = mlsClient.loadPendingGenerationJoin(cid: groupCid.rawValue)?.externalJoinBody != nil
+        if userInitiatedRetry {
+            if resyncCoordinator.remainingCooldownSeconds(for: groupCid.rawValue) != nil {
+                _ = resyncCoordinator.resetBudget(for: groupCid.rawValue, clearCooldown: false, endpoint: "user_retry")
+                if !hasPendingCandidate {
+                    completion(readiness(for: groupCid))
+                    return
+                }
+            } else if resyncCoordinator.isDegradedNeedsUserRetry(cid: groupCid.rawValue) {
+                if resyncCoordinator.resetBudget(for: groupCid.rawValue, clearCooldown: false, endpoint: "user_retry") {
+                    setReadiness(.needsRetry, for: groupCid.rawValue)
+                }
+            }
+        }
         let current = readiness(for: groupCid)
+        if current == .degradedNeedsUserRetry && !userInitiatedRetry && !hasPendingCandidate {
+            completion(.degradedNeedsUserRetry)
+            return
+        }
         if current == .ready || current == .recovered || current == .historyIncomplete {
             syncStartupTelemetry?.markStartupMilestone(.firstChannelReady)
             triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
@@ -4573,7 +4668,11 @@ class E2eRepository: EventsControllerDelegate {
             Task { await scheduler.promotePendingScope(cid: groupCid.rawValue, to: .p0Critical) }
         }
         let controlBlocked = (try? installedRecoveryControl(cid: groupCid.rawValue))?.control.action == .manualInterventionRequired
-        if E2eeSelfHealingPolicy.shouldEscalateManualRetry(current, manualInterventionRequired: controlBlocked) {
+        if E2eeSelfHealingPolicy.shouldEscalateManualRetry(
+            current,
+            manualInterventionRequired: controlBlocked,
+            userInitiatedRetry: userInitiatedRetry
+        ) {
             resetAutoHealState()
             syncLock.lock()
             realtimeGapScopes.remove(groupCid.rawValue)
@@ -4590,9 +4689,12 @@ class E2eRepository: EventsControllerDelegate {
                         return
                     }
                     let updated = self.readiness(for: groupCid)
-                    if updated == .ready || updated == .recovered || updated == .historyIncomplete {
-                        self.syncStartupTelemetry?.markStartupMilestone(.firstChannelReady)
-                        self.triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
+                    if updated == .ready || updated == .recovered || updated == .historyIncomplete
+                        || updated == .degradedNeedsUserRetry {
+                        if updated != .degradedNeedsUserRetry {
+                            self.syncStartupTelemetry?.markStartupMilestone(.firstChannelReady)
+                            self.triggerForegroundPostConnectSyncIfNeeded(for: groupCid.rawValue)
+                        }
                         completion(updated)
                         return
                     }
@@ -4665,7 +4767,7 @@ class E2eRepository: EventsControllerDelegate {
             self.mutationExecutor.enqueue(scopeIds: [raw], priority: .high) { [weak self] in
                 guard let self, self.sessionProgress.owns(owner), (try? assertOwner()) != nil else { return }
                 let state = self.trackedReadiness(for: raw)
-                if state == .clientUpgradeRequired || state == .manualInterventionRequired {
+                if state == .clientUpgradeRequired || state == .manualInterventionRequired || state == .degradedNeedsUserRetry {
                     self.setReadiness(state ?? .needsRetry, for: raw)
                 } else if let user = self.mlsClient.userId,
                           (try? self.durableInboxStore.loadPendingPrefix(accountId: user, scopeCid: raw, limit: 1).isEmpty) == true,
@@ -4727,7 +4829,7 @@ class E2eRepository: EventsControllerDelegate {
         return retainedReplayBlockedCids.contains(cid)
     }
 
-    private func setRetainedReplayBlock(_ cid: String, blocked: Bool) {
+    func setRetainedReplayBlock(_ cid: String, blocked: Bool) {
         retainedReplayLock.lock()
         defer { retainedReplayLock.unlock() }
         if blocked { retainedReplayBlockedCids.insert(cid) }
@@ -4750,8 +4852,41 @@ class E2eRepository: EventsControllerDelegate {
 
     private func recoverRetainedGroupIfBehind(cid: ChannelId, completion: @escaping () -> Void) {
         guard mlsRolloutControls.historicalReplayEnabled,
-              !hasLocalJoinReceipt(for: cid.rawValue),
-              loadMlsRebootstrapCheckpoint(cid: cid.rawValue) == nil,
+              loadMlsRebootstrapCheckpoint(cid: cid.rawValue) == nil else {
+            completion(); return
+        }
+        // B09: Lost-response recovery of an already-staged External Commit Resync candidate MUST
+        // reconcile via canonical receipt without creating a duplicate resync, while bounding any
+        // resumed `outcome_unknown` POST replay to the 3-attempt resync budget.
+        if let pendingMarker = mlsClient.loadPendingGenerationJoin(cid: cid.rawValue),
+           pendingMarker.externalJoinBody != nil {
+            _ = recoverExternalJoinIfNeeded(
+                cid: cid,
+                replaceRetainedGroup: pendingMarker.isResync ?? true
+            ) { [weak self] error in
+                guard let self else { completion(); return }
+                if error == nil {
+                    self.setRetainedReplayBlock(cid.rawValue, blocked: false)
+                    self.scheduleDurableDrain(cid: cid, cidString: cid.rawValue, resetProtocolBlock: true)
+                    self.performE2eChannelSync(cids: [cid.rawValue], telemetryTrigger: .postExternalJoin) {
+                        self.reDecryptPendingMessages(in: cid, trigger: "retained_recovery")
+                        self.setReadiness(self.bootstrapCompletionState(for: cid), for: cid.rawValue)
+                        completion()
+                    }
+                    return
+                }
+                if self.resyncCoordinator.isDegradedNeedsUserRetry(cid: cid.rawValue) {
+                    self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                }
+                completion()
+            }
+            return
+        }
+        if resyncCoordinator.isDegradedNeedsUserRetry(cid: cid.rawValue) {
+            setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+            completion(); return
+        }
+        guard !hasLocalJoinReceipt(for: cid.rawValue),
               let group = try? mlsClient.loadGroup(with: cid.rawValue) else {
             completion(); return
         }
@@ -4798,6 +4933,11 @@ class E2eRepository: EventsControllerDelegate {
                             completion()
                         }
                         return
+                    }
+                    if self.resyncCoordinator.isDegradedNeedsUserRetry(cid: cid.rawValue)
+                        || error is ExternalJoinResyncBudgetExhaustedError
+                        || (error as? ExternalJoinResyncCooldownError)?.isDegradedNeedsUserRetry == true {
+                        self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
                     }
                     completion()
                 }
@@ -5380,7 +5520,17 @@ class E2eRepository: EventsControllerDelegate {
                         "[E2E] state=external_join_failed \(PrivacySafeLogMetadata.errorFields(error))",
                         subsystems: .mls
                     )
-                    self.finishBootstrap(cid: cid, state: .failed)
+                    let failureState: E2eeChannelReadiness
+                    if self.resyncCoordinator.isDegradedNeedsUserRetry(cid: cid.rawValue)
+                        || error is ExternalJoinResyncBudgetExhaustedError
+                        || (error as? ExternalJoinResyncCooldownError)?.isDegradedNeedsUserRetry == true {
+                        failureState = .degradedNeedsUserRetry
+                    } else if error is ExternalJoinResyncCooldownError {
+                        failureState = .infrastructureRetryable
+                    } else {
+                        failureState = .failed
+                    }
+                    self.finishBootstrap(cid: cid, state: failureState)
                     return
                 }
                 self.emitMlsRolloutMetric(
@@ -6046,6 +6196,9 @@ class E2eRepository: EventsControllerDelegate {
             return state
         }
         guard observedScopeMembership(cid.rawValue) == true else { return blocked("membership") }
+        if resyncCoordinator.isDegradedNeedsUserRetry(cid: cid.rawValue) {
+            return blocked("resync_budget_exhausted", .degradedNeedsUserRetry)
+        }
         guard hasVerifiedLiveSync(cid.rawValue) else { return blocked("live_sync", .infrastructureRetryable) }
         if isScopeBlocked(cid.rawValue) { return blocked("protocol") }
         if let store = try? mlsClient.membershipMutationStore(),
@@ -6125,8 +6278,12 @@ class E2eRepository: EventsControllerDelegate {
         }
         return cids.filter { cid in
             let raw = cid.rawValue
+            if mlsClient.loadPendingGenerationJoin(cid: raw)?.externalJoinBody != nil {
+                return observedScopeMembership(raw) == true && loadMlsRebootstrapCheckpoint(cid: raw) == nil
+            }
             guard hasVerifiedLiveSync(raw),
                   observedScopeMembership(raw) == true,
+                  !resyncCoordinator.isDegradedNeedsUserRetry(cid: raw),
                   !hasLocalJoinReceipt(for: raw),
                   loadMlsRebootstrapCheckpoint(cid: raw) == nil,
                   let group = try? mlsClient.loadGroup(with: raw) else {
@@ -6362,8 +6519,15 @@ class E2eRepository: EventsControllerDelegate {
             state = .needsRetry
         }
         guard sessionProgress.owns(owner) else { return }
+        let inProgressStates: Set<E2eeChannelReadiness> = [.restoring, .syncing, .joining, .rebootstrapping]
         if state != .manualInterventionRequired, isTerminalDeviceUnauthorized(cid: cidString) {
             state = .manualInterventionRequired
+        } else if !successStates.contains(state),
+                  !inProgressStates.contains(state),
+                  state != .manualInterventionRequired,
+                  state != .clientUpgradeRequired,
+                  resyncCoordinator.isDegradedNeedsUserRetry(cid: cidString) {
+            state = .degradedNeedsUserRetry
         }
         readinessLock.lock()
         let previousState = readinessByCid.updateValue(state, forKey: cidString)
@@ -6375,6 +6539,7 @@ class E2eRepository: EventsControllerDelegate {
             .infrastructureRetryable,
             .waitingForRepair,
             .manualInterventionRequired,
+            .degradedNeedsUserRetry,
             .needsRetry,
             .failed,
         ]
@@ -13249,11 +13414,42 @@ class E2eRepository: EventsControllerDelegate {
     ) {
         let assertOwner = captureHistorySessionOwner()
         let identity = mlsClient.identity
+        let finalize: (Error?) -> Void = { [weak self] error in
+            if let self, let error {
+                let alreadyAccounted = error is ExternalJoinResyncCooldownError
+                    || error is ExternalJoinResyncBudgetExhaustedError
+                    || error is ExternalJoinHeadConflict
+                let hasPendingCandidate = self.mlsClient.loadPendingGenerationJoin(cid: cid.rawValue)?.externalJoinBody != nil
+                if replaceRetainedGroup && !alreadyAccounted && !hasPendingCandidate {
+                    let recorded = self.resyncCoordinator.recordFailure(
+                        cid: cid.rawValue,
+                        isResync: true,
+                        removedOwnLeafIndex: self.resyncCoordinator.state(for: cid.rawValue).lastRemovedOwnLeafIndex,
+                        endpoint: "single"
+                    )
+                    if recorded.isDegradedNeedsUserRetry {
+                        self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                    }
+                } else if self.resyncCoordinator.isDegradedNeedsUserRetry(cid: cid.rawValue) {
+                    self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                }
+            }
+            completion(error)
+        }
         attemptExternalJoin(cid: cid, retriesRemaining: retriesRemaining,
                             requiresActiveMemberRecovery: requiresActiveMemberRecovery,
                             replaceRetainedGroup: replaceRetainedGroup) { [weak self] error in
             guard let self, let head = error as? ExternalJoinHeadConflict else {
-                completion(error)
+                finalize(error)
+                return
+            }
+            if self.resyncCoordinator.isDegradedNeedsUserRetry(cid: cid.rawValue) {
+                self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                finalize(ExternalJoinResyncBudgetExhaustedError(
+                    cid: cid.rawValue,
+                    attemptCount: self.resyncCoordinator.state(for: cid.rawValue).attemptCount,
+                    maxAttempts: MlsExternalCommitResyncCoordinator.maxResyncAttempts
+                ))
                 return
             }
             let scope = cid.rawValue
@@ -13269,7 +13465,7 @@ class E2eRepository: EventsControllerDelegate {
             self.attemptExternalJoin(cid: cid, retriesRemaining: 0,
                                      requiresActiveMemberRecovery: requiresActiveMemberRecovery,
                                      replaceRetainedGroup: replaceRetainedGroup, refresh: retry,
-                                     completion: completion)
+                                     completion: finalize)
         }
     }
 
@@ -13320,8 +13516,14 @@ class E2eRepository: EventsControllerDelegate {
             } catch { completion(error); return }
             trace.info(stage: "external_join_retry_scheduled", source: "external_join",
                        reason: "head_conflict", localEpoch: refresh.head.attemptedEpoch)
-        } else if (!replaceRetainedGroup || hasLocalJoinReceipt(for: cid.rawValue)),
-           recoverExternalJoinIfNeeded(cid: cid, completion: completion) {
+        } else if (!replaceRetainedGroup
+            || hasLocalJoinReceipt(for: cid.rawValue)
+            || mlsClient.loadPendingGenerationJoin(cid: cid.rawValue)?.externalJoinBody != nil),
+           recoverExternalJoinIfNeeded(
+               cid: cid,
+               replaceRetainedGroup: replaceRetainedGroup,
+               completion: completion
+           ) {
             trace.info(
                 stage: "external_join_recovery_selected",
                 source: "recovery",
@@ -13330,6 +13532,33 @@ class E2eRepository: EventsControllerDelegate {
                 retriesRemaining: retriesRemaining
             )
             return
+        }
+        // B09 / B09-PARITY-06: Enforce local per-channel resync cooldown and retry budget BEFORE
+        // fetching GroupInfo for ANY fresh resync attempt — including head-conflict refreshes —
+        // as well as any channel with an active cooldown / degraded gate.
+        // Lost-response recovery above has already bypassed this gate cleanly.
+        if replaceRetainedGroup || resyncCoordinator.hasActiveRestriction(cid: cid.rawValue) {
+            switch resyncCoordinator.preflight(cid: cid.rawValue, endpoint: "single", isLostResponseRecovery: false) {
+            case .allowed:
+                break
+            case .degradedNeedsUserRetry(let attempts):
+                setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                completion(ExternalJoinResyncBudgetExhaustedError(
+                    cid: cid.rawValue,
+                    attemptCount: attempts,
+                    maxAttempts: MlsExternalCommitResyncCoordinator.maxResyncAttempts
+                ))
+                return
+            case .cooldownActive(let remainingSeconds, let attempts):
+                completion(ExternalJoinResyncCooldownError(
+                    cid: cid.rawValue,
+                    retryAfterSeconds: remainingSeconds,
+                    attemptCount: attempts,
+                    isDegradedNeedsUserRetry: false,
+                    source: "local_cooldown"
+                ))
+                return
+            }
         }
         trace.info(
             stage: "group_info_requested",
@@ -13481,9 +13710,17 @@ class E2eRepository: EventsControllerDelegate {
                         return
                     }
                     log.debug(
-                        "[E2E] state=external_join_group_created epoch=\(externalJoinResult.group.epoch())",
+                        "[E2E] state=external_join_group_created epoch=\(externalJoinResult.group.epoch()) is_resync=\(externalJoinResult.isResync)",
                         subsystems: .mls
                     )
+                    if externalJoinResult.isResync || replaceRetainedGroup {
+                        self.resyncCoordinator.recordResyncStarted(
+                            cid: cid.rawValue,
+                            isResync: externalJoinResult.isResync,
+                            removedOwnLeafIndex: externalJoinResult.removedOwnLeafIndex,
+                            endpoint: "single"
+                        )
+                    }
                     trace.info(
                         stage: "external_join_group_created",
                         source: "external_join",
@@ -13499,6 +13736,7 @@ class E2eRepository: EventsControllerDelegate {
                         groupGeneration: groupInfo.groupGeneration,
                         groupId: groupInfo.groupId.map { Data($0) },
                         freshlyPrepared: true,
+                        replaceRetainedGroup: replaceRetainedGroup,
                         externalJoinSpan: externalJoinSpan,
                         completion: completion
                     )
@@ -13558,6 +13796,7 @@ class E2eRepository: EventsControllerDelegate {
     /// Returns `true` when the call completed (or is completing) without a fresh request.
     private func recoverExternalJoinIfNeeded(
         cid: ChannelId,
+        replaceRetainedGroup: Bool = false,
         completion: @escaping (Error?) -> Void
     ) -> Bool {
         let trace = E2eeJoinTrace.Context(cid: cid.rawValue)
@@ -13585,7 +13824,15 @@ class E2eRepository: EventsControllerDelegate {
                 guard let candidate = try performMlsMutation(cidString: cid.rawValue, { try self.mlsClient.resumeExternalJoinCandidate(cid: cid.rawValue) }) else {
                     throw ClientError.Unexpected("External join checkpoint unavailable")
                 }
-                requestExternalJoin(to: cid, externalJoinResult: candidate, groupGeneration: Int(marker.generation), groupId: marker.groupId, freshlyPrepared: false, completion: completion)
+                requestExternalJoin(
+                    to: cid,
+                    externalJoinResult: candidate,
+                    groupGeneration: Int(marker.generation),
+                    groupId: marker.groupId,
+                    freshlyPrepared: false,
+                    replaceRetainedGroup: replaceRetainedGroup || (marker.isResync == true),
+                    completion: completion
+                )
             } catch { completion(error) }
             return true
         }
@@ -13706,8 +13953,15 @@ class E2eRepository: EventsControllerDelegate {
                     let candidate = try performMlsMutation(cidString: cid.rawValue, { try self.mlsClient.resumeExternalJoinCandidate(cid: cid.rawValue) }) else {
                     throw ClientError.Unexpected("External join candidate unavailable")
                 }
-                requestExternalJoin(to: cid, externalJoinResult: candidate, groupGeneration: Int(marker.generation),
-                    groupId: marker.groupId, freshlyPrepared: false, completion: completion)
+                requestExternalJoin(
+                    to: cid,
+                    externalJoinResult: candidate,
+                    groupGeneration: Int(marker.generation),
+                    groupId: marker.groupId,
+                    freshlyPrepared: false,
+                    replaceRetainedGroup: replaceRetainedGroup || (marker.isResync == true),
+                    completion: completion
+                )
             } catch { completion(error) }
             return true
         case .prepared, .finalized:
@@ -13738,6 +13992,7 @@ class E2eRepository: EventsControllerDelegate {
         groupGeneration: Int,
         groupId: Data?,
         freshlyPrepared: Bool = false,
+        replaceRetainedGroup: Bool = false,
         externalJoinSpan: StartupPhaseToken? = nil,
         completion: @escaping (Error?) -> Void
     ) {
@@ -13835,8 +14090,18 @@ class E2eRepository: EventsControllerDelegate {
                                            operationId: mlsClient.loadPendingGenerationJoin(cid: cid.rawValue)?.operationId ?? UUID().uuidString.lowercased(),
                                            groupGeneration: groupGeneration,
                                            groupId: groupId,
-                                           projectId: cid.projectId)
-        submitAtomicExternalJoin(cid: cid, body: body, freshlyPrepared: freshlyPrepared) { [weak self] result in
+                                           projectId: cid.projectId,
+                                           isResync: externalJoinResult.isResync)
+        let isResyncFlow = externalJoinResult.isResync || replaceRetainedGroup
+        let removedOwnLeafIndex = externalJoinResult.removedOwnLeafIndex
+        submitAtomicExternalJoin(
+            cid: cid,
+            body: body,
+            freshlyPrepared: freshlyPrepared,
+            replaceRetainedGroup: replaceRetainedGroup,
+            isResync: externalJoinResult.isResync,
+            removedOwnLeafIndex: removedOwnLeafIndex
+        ) { [weak self] result in
             guard let self else {
                 return
             }
@@ -13895,6 +14160,26 @@ class E2eRepository: EventsControllerDelegate {
                         }
                     }
                     normalizeHistoricalApplications(cid: cid)
+                    if !freshlyPrepared {
+                        if isResyncFlow || self.resyncCoordinator.state(for: cid.rawValue).attemptCount > 0 {
+                            self.resyncCoordinator.recordLostResponseRecovered(
+                                cid: cid.rawValue,
+                                isResync: externalJoinResult.isResync,
+                                removedOwnLeafIndex: removedOwnLeafIndex,
+                                endpoint: "single"
+                            )
+                        }
+                    } else if isResyncFlow {
+                        self.resyncCoordinator.recordSuccess(
+                            cid: cid.rawValue,
+                            isResync: externalJoinResult.isResync,
+                            removedOwnLeafIndex: removedOwnLeafIndex,
+                            endpoint: "single"
+                        )
+                    }
+                    if self.trackedReadiness(for: cid.rawValue) == .degradedNeedsUserRetry {
+                        self.setReadiness(.syncing, for: cid.rawValue)
+                    }
                     trace.info(
                         stage: "external_commit_merged",
                         source: "external_join",
@@ -14080,6 +14365,9 @@ class E2eRepository: EventsControllerDelegate {
         cid: ChannelId,
         body: ExternalJoinRequestBody,
         freshlyPrepared: Bool,
+        replaceRetainedGroup: Bool = false,
+        isResync: Bool = false,
+        removedOwnLeafIndex: UInt32? = nil,
         completion: @escaping (Result<AtomicJoinAcceptance, Error>) -> Void
     ) {
         do {
@@ -14110,6 +14398,49 @@ class E2eRepository: EventsControllerDelegate {
             let commitSha256 = hash(commit)
             let giSha256 = hash(gi)
             let expectedGroupId: Data? = frozen.generation > 0 ? frozen.groupId : nil
+            let observedIsResync = frozen.isResync ?? isResync
+            let observedLeaf = frozen.removedOwnLeafIndex ?? removedOwnLeafIndex
+            let isResyncSubmission = observedIsResync || replaceRetainedGroup
+            let dispatchStateLock = NSLock()
+            var submissionSlotConsumed = false
+            var failureAccounted = false
+
+            let markSubmissionSlotConsumed: () -> Void = {
+                dispatchStateLock.lock()
+                submissionSlotConsumed = true
+                dispatchStateLock.unlock()
+            }
+            let consumeFailureAccountingIfNeeded: () -> Bool = {
+                dispatchStateLock.lock()
+                defer { dispatchStateLock.unlock() }
+                guard submissionSlotConsumed, !failureAccounted else { return false }
+                failureAccounted = true
+                return true
+            }
+            let markFailureAccountedAndReadSlot: () -> Bool = {
+                dispatchStateLock.lock()
+                defer { dispatchStateLock.unlock() }
+                let hadSlot = submissionSlotConsumed
+                failureAccounted = true
+                return hadSlot
+            }
+
+            let completeFailure: (Error) -> Void = { [weak self] error in
+                if let self, isResyncSubmission, consumeFailureAccountingIfNeeded() {
+                    let recorded = self.resyncCoordinator.recordFailure(
+                        cid: cid.rawValue,
+                        isResync: observedIsResync,
+                        removedOwnLeafIndex: observedLeaf,
+                        consumeAttempt: false,
+                        endpoint: "single"
+                    )
+                    if recorded.isDegradedNeedsUserRetry {
+                        self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                    }
+                }
+                completion(.failure(error))
+            }
+
             let receiptEndpoint = Endpoint<AtomicJoinReceipt>(
                 path: .mlsControl("v1/e2ee/channels/\(cid.apiPath)/external_join/operations/\(operation)"),
                 method: .get,
@@ -14139,6 +14470,38 @@ class E2eRepository: EventsControllerDelegate {
                                 throw ClientError("External join rejection retirement failed")
                             }
                         }
+                        let hadSlot = markFailureAccountedAndReadSlot()
+                        if isResyncSubmission {
+                            if hadSlot {
+                                // Current call dispatched a POST (slot already consumed): record
+                                // failure telemetry & degrade if attemptCount reached maxAttempts
+                                // without double-charging the attempt counter.
+                                let recorded = self.resyncCoordinator.recordFailure(
+                                    cid: cid.rawValue,
+                                    isResync: observedIsResync,
+                                    removedOwnLeafIndex: observedLeaf,
+                                    consumeAttempt: false,
+                                    endpoint: "single"
+                                )
+                                if recorded.isDegradedNeedsUserRetry {
+                                    self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                                    throw ExternalJoinResyncBudgetExhaustedError(
+                                        cid: cid.rawValue,
+                                        attemptCount: recorded.attemptCount,
+                                        maxAttempts: MlsExternalCommitResyncCoordinator.maxResyncAttempts
+                                    )
+                                }
+                            } else if self.resyncCoordinator.isDegradedNeedsUserRetry(cid: cid.rawValue) {
+                                // Pre-send receipt lookup is 100% free (0 attempts consumed); if
+                                // budget is already exhausted, block launching a replacement POST.
+                                self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                                throw ExternalJoinResyncBudgetExhaustedError(
+                                    cid: cid.rawValue,
+                                    attemptCount: self.resyncCoordinator.state(for: cid.rawValue).attemptCount,
+                                    maxAttempts: MlsExternalCommitResyncCoordinator.maxResyncAttempts
+                                )
+                            }
+                        }
                         throw ExternalJoinHeadConflict(generation: frozen.generation, attemptedEpoch: frozen.epoch,
                                                        groupId: frozen.generation == 0 ? nil : frozen.groupId)
                     }
@@ -14151,7 +14514,7 @@ class E2eRepository: EventsControllerDelegate {
                     }
                     log.info("session_join operation_id=\(operation.lowercased()) stage=accepted", subsystems: .mls)
                     completion(.success((candidate: frozen, initialCursor: receipt.initialCursor)))
-                } catch { completion(.failure(error)) }
+                } catch { completeFailure(error) }
             }
 
             let fetchReceiptFallback: () -> Void = { [weak self] in
@@ -14163,7 +14526,7 @@ class E2eRepository: EventsControllerDelegate {
                         fallbackReceiptSpan?.end()
                         settle(receiptResult)
                     }
-                } catch { completion(.failure(error)) }
+                } catch { completeFailure(error) }
             }
 
             let submitPost: () -> Void = { [weak self] in
@@ -14171,6 +14534,39 @@ class E2eRepository: EventsControllerDelegate {
                     try current()
                     guard !gi.isEmpty, gi.count <= 1024 * 1024 else {
                         throw ClientError.Unexpected("Invalid external join GroupInfo size")
+                    }
+                    // B09-PARITY-10: Gate and charge EVERY actual resync POST submission (both
+                    // fresh and resumed `outcome_unknown` replay) BEFORE HTTP dispatch. If blocked
+                    // by budget exhaustion or active cooldown, preserve the persisted candidate
+                    // checkpoint untouched so a later canonical `accepted` receipt still recovers
+                    // with 0 extra POSTs.
+                    if isResyncSubmission, let self {
+                        switch self.resyncCoordinator.acquireSubmissionSlot(
+                            cid: cid.rawValue,
+                            isResync: observedIsResync,
+                            removedOwnLeafIndex: observedLeaf,
+                            endpoint: "single"
+                        ) {
+                        case .allowed:
+                            markSubmissionSlotConsumed()
+                        case .degradedNeedsUserRetry(let attempts):
+                            self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                            completion(.failure(ExternalJoinResyncBudgetExhaustedError(
+                                cid: cid.rawValue,
+                                attemptCount: attempts,
+                                maxAttempts: MlsExternalCommitResyncCoordinator.maxResyncAttempts
+                            )))
+                            return
+                        case .cooldownActive(let remainingSeconds, let attempts):
+                            completion(.failure(ExternalJoinResyncCooldownError(
+                                cid: cid.rawValue,
+                                retryAfterSeconds: remainingSeconds,
+                                attemptCount: attempts,
+                                isDegradedNeedsUserRetry: false,
+                                source: "local_cooldown"
+                            )))
+                            return
+                        }
                     }
                     log.info("session_join operation_id=\(operation.lowercased()) stage=submit", subsystems: .mls)
                     self?.apiClient.request(
@@ -14183,6 +14579,57 @@ class E2eRepository: EventsControllerDelegate {
                     ) { postResult in
                         do {
                             try current()
+                            if case .failure(let postError) = postResult,
+                               let self,
+                               let retryAfterSeconds = MlsExternalCommitResyncCoordinator.extractCooldownRetryAfterSeconds(
+                                   from: postError,
+                                   nowEpochSeconds: Int64(self.resyncCoordinator.nowEpochSeconds())
+                               ) {
+                                // B09 / B09-PARITY-15: Only retire the prepared local receipt and
+                                // pending generation marker when Bellboy rejected a FRESH
+                                // first-time submission (`isFreshSubmission == true`) before DB
+                                // mutation. When a resumed candidate (`!isFreshSubmission`) replays
+                                // after `outcome_unknown` and hits HTTP 429, an earlier overlapping
+                                // submission of the same `operation_id` can still commit on Bellboy
+                                // — MUST preserve both durable records so canonical `accepted`
+                                // receipt-only recovery can still settle without another POST!
+                                if isFreshSubmission, let deviceOwner {
+                                    try? self.performMlsMutation(cidString: cid.rawValue) {
+                                        try? current()
+                                        try? self.durableInboxStore.discardLocalJoinReceipt(
+                                            accountId: account,
+                                            scopeCid: cid.rawValue,
+                                            expected: .init(
+                                                commitHash: Data(SHA256.hash(data: commit)),
+                                                epoch: frozen.epoch,
+                                                requestDeviceId: deviceOwner,
+                                                status: .prepared
+                                            )
+                                        )
+                                        _ = self.mlsClient.removePendingGenerationJoin(cid: cid.rawValue, expected: frozen)
+                                    }
+                                }
+                                let hadSlot = markFailureAccountedAndReadSlot()
+                                let recorded = self.resyncCoordinator.recordCooldownExceeded(
+                                    cid: cid.rawValue,
+                                    isResync: observedIsResync,
+                                    removedOwnLeafIndex: observedLeaf,
+                                    retryAfterSeconds: retryAfterSeconds,
+                                    consumeAttempt: !hadSlot,
+                                    endpoint: "single"
+                                )
+                                if recorded.isDegradedNeedsUserRetry {
+                                    self.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+                                }
+                                completion(.failure(ExternalJoinResyncCooldownError(
+                                    cid: cid.rawValue,
+                                    retryAfterSeconds: retryAfterSeconds,
+                                    attemptCount: recorded.attemptCount,
+                                    isDegradedNeedsUserRetry: recorded.isDegradedNeedsUserRetry,
+                                    source: "server_429"
+                                )))
+                                return
+                            }
                             if case .success(let response) = postResult,
                                let inlineReceipt = response.externalJoinReceipt,
                                let validated = Self.validatedInlineExternalJoinAcceptance(
@@ -14207,9 +14654,9 @@ class E2eRepository: EventsControllerDelegate {
                                 return
                             }
                             fetchReceiptFallback()
-                        } catch { completion(.failure(error)) }
+                        } catch { completeFailure(error) }
                     }
-                } catch { completion(.failure(error)) }
+                } catch { completeFailure(error) }
             }
 
             if isFreshSubmission {
@@ -14224,7 +14671,7 @@ class E2eRepository: EventsControllerDelegate {
                         let receipt = try first.get()
                         if receipt.state != "outcome_unknown" { settle(first); return }
                         submitPost()
-                    } catch { completion(.failure(error)) }
+                    } catch { completeFailure(error) }
                 }
             }
         } catch { completion(.failure(error)) }
@@ -15080,6 +15527,7 @@ class E2eRepository: EventsControllerDelegate {
         realtimeGapGate.reset()
         bootstrapQueue.reset()
         keyPackageIdempotency.clear()
+        resyncCoordinator.resetAll()
         // B02-IOS-06: Preserve durable staged bootstraps across runtime reset / restart so native
         // pending commits remain reconcilable; clear only in-flight tokens!
         mlsBootstrapCoordinator.clearActiveInFlightOnly()
@@ -15501,12 +15949,15 @@ enum E2eeSelfHealingPolicy {
 
     static func shouldEscalateManualRetry(
         _ state: E2eeChannelReadiness?,
-        manualInterventionRequired: Bool = false
+        manualInterventionRequired: Bool = false,
+        userInitiatedRetry: Bool = false
     ) -> Bool {
         guard !manualInterventionRequired, let state else { return false }
         switch state {
         case .needsRetry, .infrastructureRetryable, .failed, .waitingForRepair:
             return true
+        case .degradedNeedsUserRetry:
+            return userInitiatedRetry
         case .ready, .recovered, .historyIncomplete, .manualInterventionRequired,
              .clientUpgradeRequired, .restoring, .syncing, .joining, .rebootstrapping:
             return false
@@ -16084,11 +16535,12 @@ extension E2eRepository {
             let needsWelcomeFirst = bootstrapQueue.needsInvitationSync(cid)
                 || membershipMayHaveBeenAcceptedOffline(cid, accountId: accountId)
             let isDeviceUnauthorized = isTerminalDeviceUnauthorized(cid: raw)
+            let isResyncDegraded = resyncCoordinator.isDegradedNeedsUserRetry(cid: raw)
             let controlBlocked = (try? installedRecoveryControl(cid: raw))?.control.action == .manualInterventionRequired
 
             if alreadyLoaded || hasPendingJoin || hasRebootstrap || hasReceipt
                 || hasPendingDurableEvents || needsWelcomeFirst
-                || isDeviceUnauthorized || controlBlocked {
+                || isDeviceUnauthorized || isResyncDegraded || controlBlocked {
                 singleLegacy.append(cid)
             } else {
                 batchEligible.append(cid)
@@ -16153,6 +16605,10 @@ extension E2eRepository {
                 if [.ready, .recovered, .historyIncomplete].contains(state) {
                     syncStartupTelemetry?.markStartupMilestone(.firstChannelReady)
                 }
+            case .cooldownDeferred:
+                finishBootstrap(cid: cid, state: .infrastructureRetryable, advanceQueue: false)
+            case .degradedNeedsUserRetry:
+                finishBootstrap(cid: cid, state: .degradedNeedsUserRetry, advanceQueue: false)
             case .failedNonRetryable:
                 finishBootstrap(cid: cid, state: .failed, advanceQueue: false)
             case .failedRetryExhausted, .failedTamperedReceipt, .failedTransportOrStorage:
@@ -16320,6 +16776,10 @@ extension E2eRepository {
         }
     }
 
+    func makeBatchExternalJoinStorageAdapter() -> BatchExternalJoinStorageAdapter {
+        LiveBatchExternalJoinStorageAdapter(repository: self)
+    }
+
     private final class LiveBatchExternalJoinStorageAdapter: BatchExternalJoinStorageAdapter, @unchecked Sendable {
         private weak var repository: E2eRepository?
 
@@ -16364,7 +16824,15 @@ extension E2eRepository {
                       repository.mlsClient.identity === identityOwner else {
                     throw ClientError.Unexpected("External join owner changed")
                 }
-                if !descriptor.replaceRetainedGroup && repository.mlsClient.isGroupLoaded(cid: cid.rawValue) {
+                if descriptor.replaceRetainedGroup {
+                    guard descriptor.requiresActiveMemberRecovery,
+                          let retained = try? repository.mlsClient.loadGroup(with: cid.rawValue),
+                          let giEpoch = groupInfo.epoch,
+                          (repository.hasRetainedReplayBlock(cid.rawValue) && retained.epoch() < giEpoch)
+                            || (repository.mlsClient.hasNonOperationalGroup(cid: cid.rawValue) && retained.epoch() <= giEpoch) else {
+                        throw ClientError.Unexpected("Retained recovery is not authorized.")
+                    }
+                } else if repository.mlsClient.isGroupLoaded(cid: cid.rawValue) {
                     return nil
                 }
                 let joinResult = try repository.mlsClient.externalJoinIsolated(
@@ -16387,7 +16855,8 @@ extension E2eRepository {
                     operationId: operationId,
                     groupGeneration: Int(groupGen),
                     groupId: expectedGroupId,
-                    projectId: descriptor.projectId
+                    projectId: descriptor.projectId,
+                    isResync: joinResult.isResync
                 )
                 marker.externalJoinBody = try JSONEncoder.ermis.encode(requestBody)
                 try repository.mlsClient.savePendingGenerationJoin(marker)
@@ -16416,6 +16885,8 @@ extension E2eRepository {
                     groupId: expectedGroupId,
                     commit: joinResult.commit,
                     groupInfo: inlineGi,
+                    isResync: joinResult.isResync,
+                    removedOwnLeafIndex: joinResult.removedOwnLeafIndex,
                     storageContext: AnySendableBox(box)
                 )
             }
@@ -16511,6 +16982,10 @@ extension E2eRepository {
             }
 
             repository.normalizeHistoricalApplications(cid: cid)
+            if candidate.descriptor.replaceRetainedGroup || candidate.isResync {
+                repository.setRetainedReplayBlock(cid.rawValue, blocked: false)
+                repository.reDecryptPendingMessages(in: cid, trigger: "retained_recovery")
+            }
             repository.syncLock.lock()
             repository.recentlyExternalJoinedScopes.insert(cid.rawValue)
             if let acceptanceCursor, acceptanceCursor.overlapAnchorCursor() != nil {
@@ -16584,6 +17059,144 @@ extension E2eRepository {
             for cid in cids {
                 repository.endBulkBackgroundJoinTracking(for: cid)
             }
+        }
+
+        func preflightResync(
+            for cid: ChannelId,
+            isResyncRequested: Bool
+        ) async -> MlsExternalCommitResyncPreflight {
+            guard let repository else { return .allowed(currentAttempts: 0) }
+            guard isResyncRequested || repository.resyncCoordinator.hasActiveRestriction(cid: cid.rawValue) else {
+                return .allowed(currentAttempts: 0)
+            }
+            let result = repository.resyncCoordinator.preflight(
+                cid: cid.rawValue,
+                endpoint: "batch",
+                isLostResponseRecovery: false
+            )
+            if case .degradedNeedsUserRetry = result {
+                repository.setReadiness(.degradedNeedsUserRetry, for: cid.rawValue)
+            }
+            return result
+        }
+
+        func acquireResyncSubmissionSlot(
+            candidate: BatchExternalJoinPreparedCandidate
+        ) async -> MlsExternalCommitResyncSubmissionGate {
+            guard let repository else { return .allowed(attemptCount: 0) }
+            let gate = repository.resyncCoordinator.acquireSubmissionSlot(
+                cid: candidate.descriptor.cid.rawValue,
+                isResync: candidate.isResync,
+                removedOwnLeafIndex: candidate.removedOwnLeafIndex,
+                endpoint: "batch"
+            )
+            if case .degradedNeedsUserRetry = gate {
+                repository.setReadiness(.degradedNeedsUserRetry, for: candidate.descriptor.cid.rawValue)
+            }
+            return gate
+        }
+
+        func recordResyncStarted(candidate: BatchExternalJoinPreparedCandidate) async {
+            guard let repository else { return }
+            repository.resyncCoordinator.recordResyncStarted(
+                cid: candidate.descriptor.cid.rawValue,
+                isResync: candidate.isResync,
+                removedOwnLeafIndex: candidate.removedOwnLeafIndex,
+                endpoint: "batch"
+            )
+        }
+
+        func recordResyncCooldownExceeded(
+            candidate: BatchExternalJoinPreparedCandidate,
+            retryAfterSeconds: UInt64
+        ) async -> MlsExternalCommitResyncRecordResult {
+            guard let repository else {
+                return MlsExternalCommitResyncRecordResult(
+                    attemptCount: 1,
+                    isDegradedNeedsUserRetry: false,
+                    retryAfterSeconds: retryAfterSeconds
+                )
+            }
+            let recorded = repository.resyncCoordinator.recordCooldownExceeded(
+                cid: candidate.descriptor.cid.rawValue,
+                isResync: candidate.isResync,
+                removedOwnLeafIndex: candidate.removedOwnLeafIndex,
+                retryAfterSeconds: retryAfterSeconds,
+                consumeAttempt: false,
+                endpoint: "batch"
+            )
+            if recorded.isDegradedNeedsUserRetry {
+                repository.setReadiness(.degradedNeedsUserRetry, for: candidate.descriptor.cid.rawValue)
+            }
+            return recorded
+        }
+
+        func recordResyncAttemptRejected(
+            candidate: BatchExternalJoinPreparedCandidate,
+            reason: String
+        ) async -> MlsExternalCommitResyncRecordResult {
+            guard let repository else {
+                return MlsExternalCommitResyncRecordResult(
+                    attemptCount: 1,
+                    isDegradedNeedsUserRetry: false,
+                    retryAfterSeconds: nil
+                )
+            }
+            _ = reason
+            let recorded = repository.resyncCoordinator.recordFailure(
+                cid: candidate.descriptor.cid.rawValue,
+                isResync: candidate.isResync,
+                removedOwnLeafIndex: candidate.removedOwnLeafIndex,
+                consumeAttempt: false,
+                endpoint: "batch"
+            )
+            if recorded.isDegradedNeedsUserRetry {
+                repository.setReadiness(.degradedNeedsUserRetry, for: candidate.descriptor.cid.rawValue)
+            }
+            return recorded
+        }
+
+        func finalizeFailedResyncSubmission(
+            candidate: BatchExternalJoinPreparedCandidate
+        ) async -> MlsExternalCommitResyncRecordResult {
+            guard let repository else {
+                return MlsExternalCommitResyncRecordResult(
+                    attemptCount: 0,
+                    isDegradedNeedsUserRetry: false,
+                    retryAfterSeconds: nil
+                )
+            }
+            let recorded = repository.resyncCoordinator.recordFailure(
+                cid: candidate.descriptor.cid.rawValue,
+                isResync: candidate.isResync,
+                removedOwnLeafIndex: candidate.removedOwnLeafIndex,
+                consumeAttempt: false,
+                endpoint: "batch"
+            )
+            if recorded.isDegradedNeedsUserRetry {
+                repository.setReadiness(.degradedNeedsUserRetry, for: candidate.descriptor.cid.rawValue)
+            }
+            return recorded
+        }
+
+        func recordResyncAccepted(candidate: BatchExternalJoinPreparedCandidate) async {
+            guard let repository else { return }
+            repository.resyncCoordinator.recordSuccess(
+                cid: candidate.descriptor.cid.rawValue,
+                isResync: candidate.isResync,
+                removedOwnLeafIndex: candidate.removedOwnLeafIndex,
+                endpoint: "batch"
+            )
+        }
+
+        func recordResyncLostResponseRecovered(candidate: BatchExternalJoinPreparedCandidate) async {
+            guard let repository else { return }
+            repository.resyncCoordinator.recordLostResponseRecovered(
+                cid: candidate.descriptor.cid.rawValue,
+                isResync: candidate.isResync,
+                removedOwnLeafIndex: candidate.removedOwnLeafIndex,
+                endpoint: "batch"
+            )
         }
     }
 }

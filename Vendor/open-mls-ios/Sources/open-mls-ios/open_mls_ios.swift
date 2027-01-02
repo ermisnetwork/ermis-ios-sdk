@@ -562,6 +562,8 @@ public protocol GroupProtocol : AnyObject {
 
     func commitGroupChanges(provider: Provider, sender: Identity, removeUserIds: [String], addMembers: [KeyPackage], forceSelfUpdate: Bool) throws  -> CommitBundle
 
+    func commitGroupChangesWithSignatureKeyHashes(provider: Provider, sender: Identity, removeUserIds: [String], removeSignatureKeyHashes: [Data], addMembers: [KeyPackage], forceSelfUpdate: Bool) throws  -> CommitGroupChangesResult
+
     func commitMemberAddWithRemovals(provider: Provider, sender: Identity, removeUserIds: [String], addMembers: [KeyPackage]) throws  -> CommitBundle
 
     func commitMemberRemovals(provider: Provider, sender: Identity, removeUserIds: [String]) throws  -> CommitBundle
@@ -813,6 +815,19 @@ open func commitGroupChanges(provider: Provider, sender: Identity, removeUserIds
         FfiConverterTypeProvider.lower(provider),
         FfiConverterTypeIdentity.lower(sender),
         FfiConverterSequenceString.lower(removeUserIds),
+        FfiConverterSequenceTypeKeyPackage.lower(addMembers),
+        FfiConverterBool.lower(forceSelfUpdate),$0
+    )
+})
+}
+
+open func commitGroupChangesWithSignatureKeyHashes(provider: Provider, sender: Identity, removeUserIds: [String], removeSignatureKeyHashes: [Data], addMembers: [KeyPackage], forceSelfUpdate: Bool)throws  -> CommitGroupChangesResult {
+    return try  FfiConverterTypeCommitGroupChangesResult.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
+    uniffi_openmls_uniffi_fn_method_group_commit_group_changes_with_signature_key_hashes(self.uniffiClonePointer(),
+        FfiConverterTypeProvider.lower(provider),
+        FfiConverterTypeIdentity.lower(sender),
+        FfiConverterSequenceString.lower(removeUserIds),
+        FfiConverterSequenceData.lower(removeSignatureKeyHashes),
         FfiConverterSequenceTypeKeyPackage.lower(addMembers),
         FfiConverterBool.lower(forceSelfUpdate),$0
     )
@@ -1269,7 +1284,11 @@ public protocol IdentityProtocol : AnyObject {
 
     func keyPackage(provider: Provider) throws  -> KeyPackage
 
+    func keyPackageWithLifetime(provider: Provider, lifetimeSecs: UInt64?) throws  -> KeyPackage
+
     func keyPackages(provider: Provider, count: UInt32) throws  -> [KeyPackage]
+
+    func keyPackagesWithLifetime(provider: Provider, count: UInt32, lifetimeSecs: UInt64?) throws  -> [KeyPackage]
 
     func lorRequestSignature(contextJson: String) throws  -> Data
 
@@ -1278,6 +1297,8 @@ public protocol IdentityProtocol : AnyObject {
     func prepareApplicationSend(provider: Provider, operationId: String, scope: String, expectedProviderId: String, groupId: Data, plaintext: Data, aad: Data) throws  -> ApplicationSendArtifact
 
     func prepareKeyPackageUpload(provider: Provider, operationId: String, scope: String, expectedProviderId: String, count: UInt32) throws  -> [Data]
+
+    func prepareKeyPackageUploadWithLifetime(provider: Provider, operationId: String, scope: String, expectedProviderId: String, count: UInt32, lifetimeSecs: UInt64?) throws  -> [Data]
 
     func recoverApplicationSend(provider: Provider, operationId: String, scope: String) throws  -> ApplicationSendArtifact?
 
@@ -1379,11 +1400,30 @@ open func keyPackage(provider: Provider)throws  -> KeyPackage {
 })
 }
 
+open func keyPackageWithLifetime(provider: Provider, lifetimeSecs: UInt64?)throws  -> KeyPackage {
+    return try  FfiConverterTypeKeyPackage.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
+    uniffi_openmls_uniffi_fn_method_identity_key_package_with_lifetime(self.uniffiClonePointer(),
+        FfiConverterTypeProvider.lower(provider),
+        FfiConverterOptionUInt64.lower(lifetimeSecs),$0
+    )
+})
+}
+
 open func keyPackages(provider: Provider, count: UInt32)throws  -> [KeyPackage] {
     return try  FfiConverterSequenceTypeKeyPackage.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
     uniffi_openmls_uniffi_fn_method_identity_key_packages(self.uniffiClonePointer(),
         FfiConverterTypeProvider.lower(provider),
         FfiConverterUInt32.lower(count),$0
+    )
+})
+}
+
+open func keyPackagesWithLifetime(provider: Provider, count: UInt32, lifetimeSecs: UInt64?)throws  -> [KeyPackage] {
+    return try  FfiConverterSequenceTypeKeyPackage.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
+    uniffi_openmls_uniffi_fn_method_identity_key_packages_with_lifetime(self.uniffiClonePointer(),
+        FfiConverterTypeProvider.lower(provider),
+        FfiConverterUInt32.lower(count),
+        FfiConverterOptionUInt64.lower(lifetimeSecs),$0
     )
 })
 }
@@ -1427,6 +1467,19 @@ open func prepareKeyPackageUpload(provider: Provider, operationId: String, scope
         FfiConverterString.lower(scope),
         FfiConverterString.lower(expectedProviderId),
         FfiConverterUInt32.lower(count),$0
+    )
+})
+}
+
+open func prepareKeyPackageUploadWithLifetime(provider: Provider, operationId: String, scope: String, expectedProviderId: String, count: UInt32, lifetimeSecs: UInt64?)throws  -> [Data] {
+    return try  FfiConverterSequenceData.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
+    uniffi_openmls_uniffi_fn_method_identity_prepare_key_package_upload_with_lifetime(self.uniffiClonePointer(),
+        FfiConverterTypeProvider.lower(provider),
+        FfiConverterString.lower(operationId),
+        FfiConverterString.lower(scope),
+        FfiConverterString.lower(expectedProviderId),
+        FfiConverterUInt32.lower(count),
+        FfiConverterOptionUInt64.lower(lifetimeSecs),$0
     )
 })
 }
@@ -1543,6 +1596,10 @@ public protocol KeyPackageProtocol : AnyObject {
 
     func hashRef(provider: Provider) throws  -> Data
 
+    func lifetimeNotAfter()  -> UInt64
+
+    func lifetimeNotBefore()  -> UInt64
+
     func toBytes() throws  -> Data
 
 }
@@ -1609,6 +1666,20 @@ open func hashRef(provider: Provider)throws  -> Data {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeMlsError.lift) {
     uniffi_openmls_uniffi_fn_method_keypackage_hash_ref(self.uniffiClonePointer(),
         FfiConverterTypeProvider.lower(provider),$0
+    )
+})
+}
+
+open func lifetimeNotAfter() -> UInt64 {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_openmls_uniffi_fn_method_keypackage_lifetime_not_after(self.uniffiClonePointer(),$0
+    )
+})
+}
+
+open func lifetimeNotBefore() -> UInt64 {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_openmls_uniffi_fn_method_keypackage_lifetime_not_before(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -2533,6 +2604,80 @@ public func FfiConverterTypeCommitBundle_lower(_ value: CommitBundle) -> RustBuf
 }
 
 
+public struct CommitGroupChangesResult {
+    public var commitBundle: CommitBundle?
+    public var removedHashes: [Data]
+    public var notFoundHashes: [Data]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(commitBundle: CommitBundle?, removedHashes: [Data], notFoundHashes: [Data]) {
+        self.commitBundle = commitBundle
+        self.removedHashes = removedHashes
+        self.notFoundHashes = notFoundHashes
+    }
+}
+
+
+
+extension CommitGroupChangesResult: Equatable, Hashable {
+    public static func ==(lhs: CommitGroupChangesResult, rhs: CommitGroupChangesResult) -> Bool {
+        if lhs.commitBundle != rhs.commitBundle {
+            return false
+        }
+        if lhs.removedHashes != rhs.removedHashes {
+            return false
+        }
+        if lhs.notFoundHashes != rhs.notFoundHashes {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(commitBundle)
+        hasher.combine(removedHashes)
+        hasher.combine(notFoundHashes)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCommitGroupChangesResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CommitGroupChangesResult {
+        return
+            try CommitGroupChangesResult(
+                commitBundle: FfiConverterOptionTypeCommitBundle.read(from: &buf),
+                removedHashes: FfiConverterSequenceData.read(from: &buf),
+                notFoundHashes: FfiConverterSequenceData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CommitGroupChangesResult, into buf: inout [UInt8]) {
+        FfiConverterOptionTypeCommitBundle.write(value.commitBundle, into: &buf)
+        FfiConverterSequenceData.write(value.removedHashes, into: &buf)
+        FfiConverterSequenceData.write(value.notFoundHashes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCommitGroupChangesResult_lift(_ buf: RustBuffer) throws -> CommitGroupChangesResult {
+    return try FfiConverterTypeCommitGroupChangesResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCommitGroupChangesResult_lower(_ value: CommitGroupChangesResult) -> RustBuffer {
+    return FfiConverterTypeCommitGroupChangesResult.lower(value)
+}
+
+
 public struct ExportedEpochArchiveV2 {
     public var archiveBytes: Data
     public var snapshotBytes: Data
@@ -2610,12 +2755,16 @@ public func FfiConverterTypeExportedEpochArchiveV2_lower(_ value: ExportedEpochA
 public struct ExternalJoinResult {
     public var group: Group
     public var commit: Data
+    public var isResync: Bool
+    public var removedOwnLeafIndex: UInt32?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(group: Group, commit: Data) {
+    public init(group: Group, commit: Data, isResync: Bool = false, removedOwnLeafIndex: UInt32? = nil) {
         self.group = group
         self.commit = commit
+        self.isResync = isResync
+        self.removedOwnLeafIndex = removedOwnLeafIndex
     }
 }
 
@@ -2629,13 +2778,17 @@ public struct FfiConverterTypeExternalJoinResult: FfiConverterRustBuffer {
         return
             try ExternalJoinResult(
                 group: FfiConverterTypeGroup.read(from: &buf),
-                commit: FfiConverterData.read(from: &buf)
+                commit: FfiConverterData.read(from: &buf),
+                isResync: FfiConverterBool.read(from: &buf),
+                removedOwnLeafIndex: FfiConverterOptionUInt32.read(from: &buf)
         )
     }
 
     public static func write(_ value: ExternalJoinResult, into buf: inout [UInt8]) {
         FfiConverterTypeGroup.write(value.group, into: &buf)
         FfiConverterData.write(value.commit, into: &buf)
+        FfiConverterBool.write(value.isResync, into: &buf)
+        FfiConverterOptionUInt32.write(value.removedOwnLeafIndex, into: &buf)
     }
 }
 
@@ -3751,6 +3904,30 @@ fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = UInt64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -3839,6 +4016,30 @@ fileprivate struct FfiConverterOptionTypeApplicationSendArtifact: FfiConverterRu
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeApplicationSendArtifact.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeCommitBundle: FfiConverterRustBuffer {
+    typealias SwiftType = CommitBundle?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCommitBundle.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCommitBundle.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -4342,6 +4543,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_openmls_uniffi_checksum_method_group_commit_group_changes() != 41476) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_openmls_uniffi_checksum_method_group_commit_group_changes_with_signature_key_hashes() != 48921) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_openmls_uniffi_checksum_method_group_commit_member_add_with_removals() != 41295) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4477,7 +4681,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_openmls_uniffi_checksum_method_identity_key_package() != 32486) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_openmls_uniffi_checksum_method_identity_key_package_with_lifetime() != 15122) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_openmls_uniffi_checksum_method_identity_key_packages() != 40854) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_openmls_uniffi_checksum_method_identity_key_packages_with_lifetime() != 65023) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_openmls_uniffi_checksum_method_identity_lor_request_signature() != 30284) {
@@ -4490,6 +4700,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_openmls_uniffi_checksum_method_identity_prepare_key_package_upload() != 53900) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_openmls_uniffi_checksum_method_identity_prepare_key_package_upload_with_lifetime() != 58493) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_openmls_uniffi_checksum_method_identity_recover_application_send() != 52180) {
@@ -4511,6 +4724,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_openmls_uniffi_checksum_method_keypackage_hash_ref() != 59021) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_openmls_uniffi_checksum_method_keypackage_lifetime_not_after() != 23144) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_openmls_uniffi_checksum_method_keypackage_lifetime_not_before() != 36819) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_openmls_uniffi_checksum_method_keypackage_to_bytes() != 38341) {

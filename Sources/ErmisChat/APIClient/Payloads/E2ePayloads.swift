@@ -1513,6 +1513,8 @@ struct BatchExternalJoinItemResult: Decodable, Sendable {
     let rejectedReceipt: BatchExternalJoinRejectedReceiptPayload?
     let errorCode: String?
     let expectedEpoch: UInt64?
+    /// Optional cooldown retry delay returned on `error_code == "resync_cooldown_exceeded"` (`B09`).
+    let retryAfterSeconds: UInt64?
     let message: String?
     let retryable: Bool?
 
@@ -1525,6 +1527,7 @@ struct BatchExternalJoinItemResult: Decodable, Sendable {
         case rejectedReceipt = "rejected_receipt"
         case errorCode = "error_code"
         case expectedEpoch = "expected_epoch"
+        case retryAfterSeconds = "retry_after_seconds"
         case message
         case retryable
     }
@@ -1538,6 +1541,7 @@ struct BatchExternalJoinItemResult: Decodable, Sendable {
         rejectedReceipt: BatchExternalJoinRejectedReceiptPayload? = nil,
         errorCode: String? = nil,
         expectedEpoch: UInt64? = nil,
+        retryAfterSeconds: UInt64? = nil,
         message: String? = nil,
         retryable: Bool? = nil
     ) {
@@ -1549,6 +1553,7 @@ struct BatchExternalJoinItemResult: Decodable, Sendable {
         self.rejectedReceipt = rejectedReceipt
         self.errorCode = errorCode
         self.expectedEpoch = expectedEpoch
+        self.retryAfterSeconds = retryAfterSeconds
         self.message = message
         self.retryable = retryable
     }
