@@ -271,4 +271,211 @@ final class MlsRequestProofAuthorizerTests: XCTestCase {
         XCTAssertEqual(requests, 0)
     }
 
+    // MARK: - DEC084 B08 Batch External Join Proof Signing & 8 MiB Body Cap Tests
+
+    func testBatchExternalJoinAndReceiptsRoutesSignWithOperation4JwtProjectIdAndExactTarget() throws {
+        let provider = Provider(), identity = try Identity(provider: provider, userId: "proof-user")
+        let project = "00000000-0000-4000-8000-000000000084"
+        let device = "proof-device", registration = UUID().uuidString.lowercased()
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [FixtureProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel(); FixtureProtocol.handler = nil; FixtureProtocol.statusCode = 200 }
+
+        var registrationCount = 0
+        FixtureProtocol.statusCode = 200
+        FixtureProtocol.handler = { _ in
+            registrationCount += 1
+            return try JSONSerialization.data(withJSONObject: [
+                "registration": [
+                    "active": true,
+                    "registration_id": registration,
+                    "generation": 0,
+                    "device_id": device
+                ]
+            ])
+        }
+
+        let authorizer = MlsRequestProofAuthorizer(session: session) {
+            MlsRequestProofOwner(
+                userId: "proof-user",
+                deviceId: device,
+                publicKey: identity.signaturePublicKey(),
+                assertCurrent: {},
+                registrationSignature: { try identity.deviceRegistrationSignature(deviceId: $0, projectId: $1, issuedAt: $2) },
+                sign: { try identity.lorRequestSignature(contextJson: $0) }
+            )
+        }
+
+        let authHeader = try fixtureAuthorization(project: project)
+        let batchPaths = [
+            "/v1/e2ee/channels/batch_external_join",
+            "/v1/e2ee/channels/external_join/receipts/batch"
+        ]
+
+        for routePath in batchPaths {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: "https://mls-proof.invalid\(routePath)")))
+            request.httpMethod = "POST"
+            let body = Data(#"{"items":[{"cid":"team:\#(project):ch1"}]}"#.utf8)
+            request.httpBody = body
+            request.setValue(device, forHTTPHeaderField: "X-Device-ID")
+            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+
+            let done = expectation(description: "batch proof \(routePath)")
+            authorizer.authorize(request) { result in
+                defer { done.fulfill() }
+                do {
+                    let signed = try result.get()
+                    var encoded = try XCTUnwrap(signed.value(forHTTPHeaderField: "X-Ermis-MLS-Proof"))
+                    encoded = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                    encoded += String(repeating: "=", count: (4 - encoded.count % 4) % 4)
+                    let envelope = try XCTUnwrap(
+                        JSONSerialization.jsonObject(with: XCTUnwrap(Data(base64Encoded: encoded))) as? [String: Any]
+                    )
+                    let context = try XCTUnwrap(envelope["context"] as? [String: Any])
+                    XCTAssertEqual(context["operation"] as? Int, 4, "B08 batch route must map to Operation::ExternalJoin (4)")
+                    XCTAssertEqual(context["project_id"] as? String, project.lowercased(), "project_id must come from JWT")
+                    XCTAssertEqual(context["target"] as? String, routePath, "target must match exact batch path")
+                    XCTAssertEqual(
+                        context["body_sha256"] as? String,
+                        SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+                    )
+                    XCTAssertEqual(Data(base64Encoded: try XCTUnwrap(envelope["signature"] as? String))?.count, 64)
+                    XCTAssertEqual(signed.httpBody, body)
+                } catch {
+                    XCTFail("Expected batch proof authorization to succeed for \(routePath): \(error)")
+                }
+            }
+            wait(for: [done], timeout: 5)
+        }
+        XCTAssertEqual(registrationCount, 1, "Both batch routes must share cached registration for the same JWT project_id")
+
+        // Verify POST /v1/e2ee/channels/group_info/batch does NOT attach X-Ermis-MLS-Proof.
+        var giRequest = URLRequest(url: try XCTUnwrap(URL(string: "https://mls-proof.invalid/v1/e2ee/channels/group_info/batch")))
+        giRequest.httpMethod = "POST"
+        giRequest.httpBody = Data(#"{"channels":[]}"#.utf8)
+        giRequest.setValue(device, forHTTPHeaderField: "X-Device-ID")
+        giRequest.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        let giDone = expectation(description: "group_info batch unsigned")
+        authorizer.authorize(giRequest) { result in
+            defer { giDone.fulfill() }
+            do {
+                let passthrough = try result.get()
+                XCTAssertNil(passthrough.value(forHTTPHeaderField: "X-Ermis-MLS-Proof"))
+            } catch {
+                XCTFail("group_info/batch should pass through unsigned: \(error)")
+            }
+        }
+        wait(for: [giDone], timeout: 5)
+    }
+
+    func testBatchExternalJoinAccepts4MiBAnd8MiBButRejectsOver8MiBWhileNonBatchPreserves3MiBCap() throws {
+        let provider = Provider(), identity = try Identity(provider: provider, userId: "proof-user")
+        let project = "00000000-0000-4000-8000-000000000084"
+        let device = "proof-device", registration = UUID().uuidString.lowercased()
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [FixtureProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel(); FixtureProtocol.handler = nil; FixtureProtocol.statusCode = 200 }
+
+        FixtureProtocol.statusCode = 200
+        FixtureProtocol.handler = { _ in
+            try JSONSerialization.data(withJSONObject: [
+                "registration": [
+                    "active": true,
+                    "registration_id": registration,
+                    "generation": 0,
+                    "device_id": device
+                ]
+            ])
+        }
+
+        let authorizer = MlsRequestProofAuthorizer(session: session) {
+            MlsRequestProofOwner(
+                userId: "proof-user",
+                deviceId: device,
+                publicKey: identity.signaturePublicKey(),
+                assertCurrent: {},
+                registrationSignature: { try identity.deviceRegistrationSignature(deviceId: $0, projectId: $1, issuedAt: $2) },
+                sign: { try identity.lorRequestSignature(contextJson: $0) }
+            )
+        }
+        let authHeader = try fixtureAuthorization(project: project)
+
+        let body4MiB = Data(repeating: 0x41, count: 4 * 1024 * 1024)
+        let body8MiB = Data(repeating: 0x42, count: 8 * 1024 * 1024)
+        let bodyOver8MiB = Data(repeating: 0x43, count: 8 * 1024 * 1024 + 1)
+
+        // 1. 4 MiB ACCEPTED on both batch routes.
+        for routePath in ["/v1/e2ee/channels/batch_external_join", "/v1/e2ee/channels/external_join/receipts/batch"] {
+            var req = URLRequest(url: try XCTUnwrap(URL(string: "https://mls-proof.invalid\(routePath)")))
+            req.httpMethod = "POST"
+            req.httpBody = body4MiB
+            req.setValue(device, forHTTPHeaderField: "X-Device-ID")
+            req.setValue(authHeader, forHTTPHeaderField: "Authorization")
+
+            let done = expectation(description: "4MiB accepted on \(routePath)")
+            authorizer.authorize(req) { result in
+                defer { done.fulfill() }
+                switch result {
+                case .success(let signed):
+                    XCTAssertNotNil(signed.value(forHTTPHeaderField: "X-Ermis-MLS-Proof"))
+                case .failure(let error):
+                    XCTFail("4 MiB must be accepted on batch route \(routePath), got \(error)")
+                }
+            }
+            wait(for: [done], timeout: 10)
+        }
+
+        // 2. Exact 8 MiB ACCEPTED on batch_external_join.
+        do {
+            var req = URLRequest(url: try XCTUnwrap(URL(string: "https://mls-proof.invalid/v1/e2ee/channels/batch_external_join")))
+            req.httpMethod = "POST"
+            req.httpBody = body8MiB
+            req.setValue(device, forHTTPHeaderField: "X-Device-ID")
+            req.setValue(authHeader, forHTTPHeaderField: "Authorization")
+
+            let done = expectation(description: "8MiB boundary accepted")
+            authorizer.authorize(req) { result in
+                defer { done.fulfill() }
+                XCTAssertNotNil(try? result.get().value(forHTTPHeaderField: "X-Ermis-MLS-Proof"))
+            }
+            wait(for: [done], timeout: 10)
+        }
+
+        // 3. > 8 MiB (8 MiB + 1 byte) REJECTED on both batch routes.
+        for routePath in ["/v1/e2ee/channels/batch_external_join", "/v1/e2ee/channels/external_join/receipts/batch"] {
+            var req = URLRequest(url: try XCTUnwrap(URL(string: "https://mls-proof.invalid\(routePath)")))
+            req.httpMethod = "POST"
+            req.httpBody = bodyOver8MiB
+            req.setValue(device, forHTTPHeaderField: "X-Device-ID")
+            req.setValue(authHeader, forHTTPHeaderField: "Authorization")
+
+            let done = expectation(description: ">8MiB rejected on \(routePath)")
+            authorizer.authorize(req) { result in
+                defer { done.fulfill() }
+                if case .success = result {
+                    XCTFail("> 8 MiB body must be rejected on \(routePath)")
+                }
+            }
+            wait(for: [done], timeout: 10)
+        }
+
+        // 4. Non-batch single /external_join preserves existing 3 MiB ceiling (rejects 4 MiB).
+        do {
+            var req = URLRequest(url: try XCTUnwrap(URL(string: "https://mls-proof.invalid/v1/e2ee/channels/team/\(project):scope/external_join")))
+            req.httpMethod = "POST"
+            req.httpBody = body4MiB
+            req.setValue(device, forHTTPHeaderField: "X-Device-ID")
+            req.setValue(authHeader, forHTTPHeaderField: "Authorization")
+
+            let done = expectation(description: "4MiB rejected on non-batch external_join")
+            authorizer.authorize(req) { result in
+                defer { done.fulfill() }
+                if case .success = result {
+                    XCTFail("4 MiB body must remain rejected on non-batch single /external_join (3 MiB cap)")
+                }
+            }
+            wait(for: [done], timeout: 10)
+        }
+    }
+
 }

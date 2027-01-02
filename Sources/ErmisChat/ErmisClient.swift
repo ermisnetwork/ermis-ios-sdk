@@ -71,6 +71,12 @@ public class ErmisClient {
 
     private let archiveOwnerLock = NSLock()
     public var sessionSyncProgress: SessionSyncProgress { e2eRepository.sessionProgress }
+    /// Opt-in sync & startup baseline telemetry collector (`CP05_5`, `#15-metrics`).
+    /// Zero default log spam; use `addObserver`, `snapshot()`, `exportJSON()`, or `reset()`.
+    public let syncStartupTelemetry = SyncStartupTelemetry()
+    private let telemetryLifecycleLock = NSLock()
+    private var hasPreviouslyConnectedInSession = false
+    private var hasPendingLoginAuthSession = false
 
     public var archiveRecovery: E2eeArchiveRecovery? {
         archiveOwnerLock.lock(); defer { archiveOwnerLock.unlock() }
@@ -189,6 +195,9 @@ public class ErmisClient {
     let walletRepository: WalletRepository
 
     let e2eRepository: E2eRepository
+
+    /// Shared unified sync scheduler coordinating global sync, channel sync, and E2EE scope sync (`B07`).
+    public let unifiedSyncScheduler: UnifiedSyncScheduler
 
     let mlsClient: MlsClient
 
@@ -435,12 +444,16 @@ public class ErmisClient {
             }
         )
 
+        let unifiedSyncScheduler = UnifiedSyncScheduler(config: config.unifiedSyncSchedulerConfig)
         let e2eRepository = environment.e2eRepositoryBuilder(
             databaseContainer,
             eventNotificationCenter,
             mlsClient,
             apiClient
         )
+        e2eRepository.unifiedSyncScheduler = unifiedSyncScheduler
+        e2eRepository.unifiedSyncSchedulerEnabled = config.unifiedSyncSchedulerEnabled
+        e2eRepository.batchExternalJoinConfig = config.batchExternalJoinConfig
         e2eRepository.mlsRolloutControls = config.e2eeMlsRolloutControls
         
         let messageRepository = environment.messageRepositoryBuilder(
@@ -460,6 +473,7 @@ public class ErmisClient {
             databaseContainer,
             apiClient
         )
+        syncRepository.unifiedSyncScheduler = unifiedSyncScheduler
         let webSocketClient = factory.makeWebSocketClient(
             requestEncoder: webSocketEncoder,
             urlSessionConfiguration: urlSessionConfiguration,
@@ -503,6 +517,7 @@ public class ErmisClient {
         self.syncRepository = syncRepository
         self.walletRepository = walletRepository
         self.e2eRepository = e2eRepository
+        self.unifiedSyncScheduler = unifiedSyncScheduler
         self.notificationTokenProvider = notificationTokenProvider
         self.mlsClient = mlsClient
         self.e2eeAttachmentTransferCoordinator = e2eeAttachmentTransferCoordinator
@@ -517,6 +532,12 @@ public class ErmisClient {
         self.messageRepository.isNetworkAvailable = { [weak self] in
             self?.internetConnection?.status != .unavailable
         }
+
+        apiClient.syncStartupTelemetry = syncStartupTelemetry
+        mlsClient.syncStartupTelemetry = syncStartupTelemetry
+        e2eRepository.syncStartupTelemetry = syncStartupTelemetry
+        messageRepository.syncStartupTelemetry = syncStartupTelemetry
+        channelRepository.syncStartupTelemetry = syncStartupTelemetry
 
         authRepository.delegate = self
         apiClientEncoder.connectionProviderDelegate = self
@@ -643,6 +664,9 @@ public class ErmisClient {
         )
         e2eeAttachmentTransferCoordinator?.start()
 
+        if let userId = currentUserId, !userId.isEmpty {
+            syncStartupTelemetry.beginStartupSession(mode: .warm)
+        }
         if config.shouldInitializeMls, let userId = currentUserId {
             do {
                 try mlsClient.setup(with: userId)
@@ -736,6 +760,38 @@ public class ErmisClient {
         )
     }
 
+    /// Overlaps native OpenMLS provider initialization concurrently with `channel_query`
+    /// (`POST /channels`) using structured concurrency (`async let`) to trim non-join cold-login
+    /// latency while recording overlapping `CP05_5` `.wasmOrNativeInit` and `.channelQuery` spans (`B08`).
+    func prepareStartupOverlappingMlsInitAndChannelQuery(
+        userId: String,
+        query: ChannelListQuery
+    ) async throws -> ChannelListPayload {
+        let shouldInitMls = config.shouldInitializeMls
+        let mls = self.mlsClient
+        let authRepo = self.authenticationRepository
+        let api = self.apiClient
+        let telemetry = self.syncStartupTelemetry
+
+        return try await BatchExternalJoinCoordinator.overlapProviderInitAndChannelQuery(
+            telemetry: telemetry,
+            initializeProvider: {
+                guard shouldInitMls else { return }
+                try await Task.detached(priority: .userInitiated) {
+                    try mls.setup(with: userId)
+                    authRepo.configureDeviceIdStore(mls.deviceIdStore)
+                }.value
+            },
+            fetchChannelQuery: {
+                try await withCheckedThrowingContinuation { continuation in
+                    api.requestChannelMetadata(query: query) { result in
+                        continuation.resume(with: result)
+                    }
+                }
+            }
+        )
+    }
+
     public func setProjecId(_ projectId: String) {
         let changed = self.projectId != projectId
         self.projectId = projectId
@@ -773,9 +829,21 @@ public class ErmisClient {
         refreshTokenHelper: ErmisRefreshTokenHelper,
         completion: ((Error?) -> Void)? = nil
     ) {
+        let isWarm = (currentUserId == userInfo.id) || mlsClient.hasExistingDatabase(for: userInfo.id)
+        telemetryLifecycleLock.lock()
+        let continuingPendingLogin = hasPendingLoginAuthSession
+        hasPendingLoginAuthSession = false
+        hasPreviouslyConnectedInSession = false
+        telemetryLifecycleLock.unlock()
+        if !continuingPendingLogin {
+            syncStartupTelemetry.beginStartupSession(mode: isWarm ? .warm : .cold)
+        }
+        let connectAuthSpan = syncStartupTelemetry.beginStartupPhase(.auth)
+
         updateToken(refreshTokenHelper.token, userInfo: userInfo)
 
         guard let tokenProvider = getTokenProvider(refreshTokenHelper) else {
+            connectAuthSpan.end()
             let error = ClientError("Unknow Error")
             completion?(error)
             return
@@ -785,6 +853,7 @@ public class ErmisClient {
             userInfo: userInfo,
             tokenProvider: tokenProvider,
             completion: { [weak self] error in
+                connectAuthSpan.end()
                 log.info("mls_auth_checkpoint stage=connect result=\(error == nil ? "accepted" : "rejected")", subsystems: .mls)
                 if let error { log.info(ErmisAuthenticationDiagnostics.marker(for: error), subsystems: .mls) }
                 if error == nil, let self {
@@ -851,8 +920,23 @@ public class ErmisClient {
                                           completion: completion)
     }
 
+    private func beginLoginAuthSpan() -> StartupPhaseToken {
+        telemetryLifecycleLock.lock()
+        let shouldStart = !hasPendingLoginAuthSession
+        hasPendingLoginAuthSession = true
+        telemetryLifecycleLock.unlock()
+        if shouldStart {
+            syncStartupTelemetry.beginStartupSession(mode: .cold)
+        }
+        return syncStartupTelemetry.beginStartupPhase(.auth)
+    }
+
     public func login(with email: String, password: String, apiKey: String, completion: @escaping ((Result<AuthenticationPayload, Error>) -> Void)) {
-        authenticationRepository.login(with: email, password: password, apiKey: apiKey, completion: completion)
+        let authSpan = beginLoginAuthSpan()
+        authenticationRepository.login(with: email, password: password, apiKey: apiKey) { result in
+            authSpan.end()
+            completion(result)
+        }
     }
 
     public func getOtp(with body: GetOtpRequestBody,
@@ -865,11 +949,14 @@ public class ErmisClient {
                       otp: String,
                       apiKey: String,
                       completion: @escaping ((Result<AuthenticationPayload, Error>) -> Void)) {
+        let authSpan = beginLoginAuthSpan()
         authenticationRepository.login(with: .init(identifier: identifier,
                                                    otp: otp,
                                                    method: method,
-                                                   apiKey: apiKey),
-                                       completion: completion)
+                                                   apiKey: apiKey)) { result in
+            authSpan.end()
+            completion(result)
+        }
     }
 
     public func loginFirebasePhone(token: String, apiKey: String,
@@ -880,18 +967,27 @@ public class ErmisClient {
     public func loginGoogle(with googleIdToken: String,
                       apiKey: String,
                       completion: @escaping ((Result<AuthenticationPayload, Error>) -> Void)) {
-        authenticationRepository.loginGoogle(with: googleIdToken, apiKey: apiKey, completion: completion)
+        let authSpan = beginLoginAuthSpan()
+        authenticationRepository.loginGoogle(with: googleIdToken, apiKey: apiKey) { result in
+            authSpan.end()
+            completion(result)
+        }
     }
 
     public func loginApple(with token: String,
                            apiKey: String,
                            completion: @escaping ((Result<AuthenticationPayload, Error>) -> Void)) {
-        authenticationRepository.loginApple(with: token, apiKey: apiKey, completion: completion)
+        let authSpan = beginLoginAuthSpan()
+        authenticationRepository.loginApple(with: token, apiKey: apiKey) { result in
+            authSpan.end()
+            completion(result)
+        }
     }
     /// Disconnects the chat client from the chat servers. No further updates from the servers
     /// are received.
     public func disconnect(completion: @escaping () -> Void) {
         apiClient.clearServerCapabilitiesCache()
+        e2eRepository.cancelSyncForSessionBoundary(reason: "disconnect")
         connectionRepository.disconnect(source: .userInitiated) {
             log.info("The `ErmisClient` has been disconnected.", subsystems: .webSocket)
             completion()
@@ -911,6 +1007,10 @@ public class ErmisClient {
         localDataPolicy: LogoutLocalDataPolicy,
         completion: @escaping () -> Void
     ) {
+        telemetryLifecycleLock.lock()
+        hasPreviouslyConnectedInSession = false
+        hasPendingLoginAuthSession = false
+        telemetryLifecycleLock.unlock()
         let transferAccountId = currentUserId
         // Full originals are foreground-only plaintext files. They are never part of the
         // durable upload store, so tear them down independently from account-scoped background
@@ -919,6 +1019,7 @@ public class ErmisClient {
             await self?.e2eeAttachmentOriginalDownloadCoordinator.shutdown()
         }
         do { try e2eRepository.archiveRecovery?.stop() } catch { log.error("archive_recovery stage=logout_clear_failed", subsystems: .mls) }
+        e2eRepository.cancelSyncForSessionBoundary(reason: "logout")
         authenticationRepository.logOutUser()
         // Stop tracking active components
         activeChannelControllers.removeAllObjects()
@@ -2028,6 +2129,9 @@ extension ErmisClient: AuthenticationRepositoryDelegate {
         _ = archiveRecovery
         switch state {
         case .firstConnection, .newUser:
+            if case .newUser = state {
+                e2eRepository.cancelSyncForSessionBoundary(reason: "account_switch")
+            }
             e2eRepository.loginTime = Date()
             createBackgroundWorkers()
         case .newToken:
@@ -2045,6 +2149,30 @@ extension ErmisClient: AuthenticationRepositoryDelegate {
 
 extension ErmisClient: ConnectionStateDelegate {
     func webSocketClient(_ client: WebSocketClient, didUpdateConnectionState state: WebSocketConnectionState) {
+        switch state {
+        case .connecting:
+            telemetryLifecycleLock.lock()
+            let isReconnect = hasPreviouslyConnectedInSession
+            telemetryLifecycleLock.unlock()
+            if isReconnect {
+                syncStartupTelemetry.beginStartupSession(mode: .reconnect)
+            }
+        case .connected:
+            telemetryLifecycleLock.lock()
+            let wasPreviouslyConnected = hasPreviouslyConnectedInSession
+            hasPreviouslyConnectedInSession = true
+            telemetryLifecycleLock.unlock()
+            if wasPreviouslyConnected, syncStartupTelemetry.currentSessionMode != .reconnect {
+                syncStartupTelemetry.beginStartupSession(mode: .reconnect)
+            }
+        case .disconnected(let source):
+            if let wsError = source.serverError?.underlyingError as? WebSocketEngineError,
+               wsError.code == 4003 {
+                e2eRepository.cancelSyncForSessionBoundary(reason: "ws_4003_unauthorized")
+            }
+        case .initialized, .waitingForConnectionId, .disconnecting:
+            break
+        }
         connectionRepository.handleConnectionUpdate(
             state: state,
             onExpiredToken: { [weak repository = authenticationRepository, weak client] in

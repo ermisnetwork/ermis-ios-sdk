@@ -62,6 +62,10 @@ struct ChannelPayload {
     let topics: [ChannelPayload]?
     let users: [String: UserProfileSnapshotPayload]?
     var metadataComplete = true
+    /// Additive inline canonical receipt returned on `POST /v1/e2ee/channels/{type}/{id}/external_join` `200 OK` (`B06`).
+    let externalJoinReceipt: InlineExternalJoinReceiptPayload?
+    /// Additive server-authored canonical acceptance cursor returned on `POST /v1/e2ee/channels/{type}/{id}/external_join` `200 OK` (`B06`).
+    let acceptanceCursor: ExternalJoinAcceptanceCursorPayload?
 
     init(
         channel: ChannelDetailPayload,
@@ -75,7 +79,9 @@ struct ChannelPayload {
         isPinned: Bool?,
         topics: [ChannelPayload]?,
         users: [String: UserProfileSnapshotPayload]? = nil,
-        metadataComplete: Bool = true
+        metadataComplete: Bool = true,
+        externalJoinReceipt: InlineExternalJoinReceiptPayload? = nil,
+        acceptanceCursor: ExternalJoinAcceptanceCursorPayload? = nil
     ) {
         self.channel = channel
         self.watcherCount = watcherCount
@@ -89,6 +95,8 @@ struct ChannelPayload {
         self.topics = topics
         self.users = users
         self.metadataComplete = metadataComplete
+        self.externalJoinReceipt = externalJoinReceipt
+        self.acceptanceCursor = acceptanceCursor
     }
 }
 
@@ -115,12 +123,16 @@ extension ChannelPayload: Decodable {
         case isPinned = "is_pinned"
         case topics
         case users
+        case externalJoinReceipt = "external_join_receipt"
+        case acceptanceCursor = "acceptance_cursor"
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let topics = try container.decodeArrayIfPresentIgnoringFailures([ChannelPayload].self, forKey: .topics)
         let users = try container.decodeIfPresent([String: UserProfileSnapshotPayload].self, forKey: .users)
+        let externalJoinReceipt = (try? container.decodeIfPresent(InlineExternalJoinReceiptPayload.self, forKey: .externalJoinReceipt)) ?? nil
+        let acceptanceCursor = (try? container.decodeIfPresent(ExternalJoinAcceptanceCursorPayload.self, forKey: .acceptanceCursor)) ?? nil
 
         self.init(
             channel: try container.decode(ChannelDetailPayload.self, forKey: .channel),
@@ -133,7 +145,9 @@ extension ChannelPayload: Decodable {
             isHidden: try container.decodeIfPresent(Bool.self, forKey: .hidden),
             isPinned: try container.decodeIfPresent(Bool.self, forKey: .isPinned),
             topics: topics,
-            users: users
+            users: users,
+            externalJoinReceipt: externalJoinReceipt,
+            acceptanceCursor: acceptanceCursor
         )
         if container.contains(.topics), try !container.decodeNil(forKey: .topics) {
             metadataComplete = try container.nestedUnkeyedContainer(forKey: .topics).count == topics?.count

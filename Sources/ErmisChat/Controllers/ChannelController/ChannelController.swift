@@ -1562,8 +1562,9 @@ private extension ChannelController {
                     return
                 }
                 switch result {
-                case .success:
+                case .success(let payload):
                     self.state = .remoteDataFetched
+                    self.recordFirstChannelReadyIfNonE2ee(for: payload)
                     self.callback { completion?(nil) }
                 case let .failure(error):
                     self.state = .remoteDataFetchFailed(ClientError(with: error))
@@ -1617,8 +1618,9 @@ private extension ChannelController {
 
                     let error: Error?
                     switch result {
-                    case .success:
+                    case .success(let payload):
                         self.state = .remoteDataFetched
+                        self.recordFirstChannelReadyIfNonE2ee(for: payload)
                         error = nil
                     case let .failure(err):
                         self.state = .remoteDataFetchFailed(ClientError(with: err))
@@ -1639,6 +1641,25 @@ private extension ChannelController {
                 }
             }
         )
+    }
+
+    private func recordFirstChannelReadyIfNonE2ee(for payload: ChannelPayload) {
+        guard !payload.channel.mlsEnabled, channelQuery.mlsEnabled != true else {
+            return
+        }
+        guard payload.channel.parentcid != nil else {
+            client.syncStartupTelemetry.markStartupMilestone(.firstChannelReady)
+            return
+        }
+        let cid = payload.channel.cid
+        let viewContext = client.databaseContainer.viewContext
+        let telemetry = client.syncStartupTelemetry
+        viewContext.perform {
+            let isE2ee = ChannelDTO.load(cid: cid, context: viewContext)?.isE2eeEnabled == true
+            if !isE2ee {
+                telemetry.markStartupMilestone(.firstChannelReady)
+            }
+        }
     }
 
     func refreshAfterConnectionUpdate(_ event: ConnectionStatusUpdated) {

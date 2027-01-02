@@ -17,21 +17,34 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
         /// (`usable_count`, `expiring_count`, `expiry_unknown_count`, `earliest_expiry_at`, `pool_status`,
         /// `recommended_action`, `next_check_after_seconds`) (`B05`).
         public let kpHealthV2: Bool
+        /// When `true`, `POST /v1/e2ee/channels/{type}/{id}/external_join` `200 OK` returns additive
+        /// inline canonical `external_join_receipt` and `acceptance_cursor` fields (`B06`).
+        public let inlineExternalJoinReceipt: Bool
+        /// When `true`, Bellboy supports the 3 DEC084 Batch External Join endpoints (`B08`):
+        /// `POST /v1/e2ee/channels/group_info/batch`, `POST /v1/e2ee/channels/batch_external_join`,
+        /// and `POST /v1/e2ee/channels/external_join/receipts/batch`.
+        public let batchExternalJoin: Bool
 
         public init(
             selfRemoveImplicit: Bool = false,
             e2eeInviteJoinMode: Bool = false,
-            kpHealthV2: Bool = false
+            kpHealthV2: Bool = false,
+            inlineExternalJoinReceipt: Bool = false,
+            batchExternalJoin: Bool = false
         ) {
             self.selfRemoveImplicit = selfRemoveImplicit
             self.e2eeInviteJoinMode = e2eeInviteJoinMode
             self.kpHealthV2 = kpHealthV2
+            self.inlineExternalJoinReceipt = inlineExternalJoinReceipt
+            self.batchExternalJoin = batchExternalJoin
         }
 
         enum CodingKeys: String, CodingKey {
             case selfRemoveImplicit = "self_remove_implicit"
             case e2eeInviteJoinMode = "e2ee_invite_join_mode"
             case kpHealthV2 = "kp_health_v2"
+            case inlineExternalJoinReceipt = "inline_external_join_receipt"
+            case batchExternalJoin = "batch_external_join"
         }
 
         public init(from decoder: Decoder) throws {
@@ -39,6 +52,8 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
             selfRemoveImplicit = try container.decodeIfPresent(Bool.self, forKey: .selfRemoveImplicit) ?? false
             e2eeInviteJoinMode = try container.decodeIfPresent(Bool.self, forKey: .e2eeInviteJoinMode) ?? false
             kpHealthV2 = try container.decodeIfPresent(Bool.self, forKey: .kpHealthV2) ?? false
+            inlineExternalJoinReceipt = try container.decodeIfPresent(Bool.self, forKey: .inlineExternalJoinReceipt) ?? false
+            batchExternalJoin = try container.decodeIfPresent(Bool.self, forKey: .batchExternalJoin) ?? false
         }
     }
 
@@ -53,7 +68,13 @@ public struct ServerCapabilitiesPayload: Decodable, Equatable {
     /// Conservative fallback used on 404, missing fields, decode failure, or network errors.
     public static let fallback = ServerCapabilitiesPayload(
         apiVersion: 1,
-        features: Features(selfRemoveImplicit: false, e2eeInviteJoinMode: false, kpHealthV2: false),
+        features: Features(
+            selfRemoveImplicit: false,
+            e2eeInviteJoinMode: false,
+            kpHealthV2: false,
+            inlineExternalJoinReceipt: false,
+            batchExternalJoin: false
+        ),
         clientVersionPolicyEnabled: false,
         clientVersion: nil
     )

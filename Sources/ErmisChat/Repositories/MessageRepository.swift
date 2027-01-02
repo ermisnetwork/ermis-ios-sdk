@@ -18,6 +18,7 @@ class MessageRepository {
     let database: DatabaseContainer
     let apiClient: APIClient
     let e2eRepository: E2eRepository
+    var syncStartupTelemetry: SyncStartupTelemetry?
     var isNetworkAvailable: () -> Bool = { true }
     var onOutgoingIntentSettled: ((ChannelId) -> Void)?
     private let reconcileLock = NSLock()
@@ -422,6 +423,9 @@ class MessageRepository {
                                     if outgoingIntent != nil {
                                         self.onOutgoingIntentSettled?(cid)
                                     }
+                                    if isEncrypted {
+                                        self.syncStartupTelemetry?.markStartupMilestone(.firstSendReady)
+                                    }
                                     completion(.success(message))
                                 } catch {
                                     releaseActiveSend()
@@ -492,7 +496,7 @@ class MessageRepository {
                                     outgoingIntent = nil
                                     settledTerminally = true
                                     if E2eeMessageEpochStaleRejection.parse(error) != nil {
-                                        self.e2eRepository.performE2eChannelSync(cid: cid)
+                                        self.e2eRepository.performE2eChannelSync(cid: cid, telemetryTrigger: .sendBlocked)
                                     }
                                 }
                             }
@@ -628,6 +632,7 @@ class MessageRepository {
                                 )
                             }
                             self.onOutgoingIntentSettled?(cid)
+                            self.syncStartupTelemetry?.markStartupMilestone(.firstSendReady)
                         }
                         self.reconcileNext(rest)
                     }
@@ -644,7 +649,7 @@ class MessageRepository {
                         try? self.e2eRepository.rejectUndeliveredOutgoingSend(activeRecord)
                         self.onOutgoingIntentSettled?(cid)
                         if usedFallback && E2eeMessageEpochStaleRejection.parse(error) != nil {
-                            self.e2eRepository.performE2eChannelSync(cid: cid)
+                            self.e2eRepository.performE2eChannelSync(cid: cid, telemetryTrigger: .sendBlocked)
                         }
                     }
                     self.reconcileNext(rest)
